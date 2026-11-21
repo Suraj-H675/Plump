@@ -163,6 +163,20 @@ final class VirtualSdBackupStore {
             }
             return checked;
         } catch (IOException | RuntimeException failure) {
+            if (Files.isDirectory(published, LinkOption.NOFOLLOW_LINKS)) {
+                try {
+                    Snapshot readable = verify(published, identity);
+                    if (head.id.equals(readable.sourceGenerationId) &&
+                            head.imageSha256.equals(readable.imageSha256))
+                        throw new IOException("Published backup independently reads correctly, " +
+                                "but directory synchronization or final confirmation failed; " +
+                                "preserve and verify again before relying on it", failure);
+                } catch (IOException evidence) {
+                    if (evidence.getMessage() != null && evidence.getMessage().startsWith(
+                            "Published backup independently reads correctly")) throw evidence;
+                    failure.addSuppressed(evidence);
+                }
+            }
             throw failure instanceof IOException ? (IOException) failure :
                     new IOException("Backup failed without publication confirmation", failure);
         }
@@ -170,13 +184,43 @@ final class VirtualSdBackupStore {
 
     /** Read-only independent validation; accepts no links, extra files or future formats. */
     synchronized Snapshot verify(Path directory, CheckpointStore.Identity expected) throws IOException {
+        return verifyDirectory(directory, expected, false);
+    }
+
+    /** Import staging can be inspected before claiming a completed backup. */
+    synchronized Snapshot verifyStaged(Path stage, CheckpointStore.Identity expected) throws IOException {
+        return verifyDirectory(stage, expected, true);
+    }
+
+    static String manifestBackupId(byte[] metadata) throws IOException {
+        Map<String, String> fields = decode(metadata);
+        if (!FORMAT.equals(fields.get("format")) || !"1".equals(fields.get("version")) ||
+                !"complete".equals(fields.get("status")))
+            throw new IOException("Unrecognized portable backup manifest");
+        String id = fields.get("backup_id");
+        try {
+            if (id == null || !UUID.fromString(id).toString().equals(id))
+                throw new IOException("Invalid portable backup identity");
+        } catch (IllegalArgumentException invalid) {
+            throw new IOException("Invalid portable backup UUID", invalid);
+        }
+        return id;
+    }
+
+    Path rootDirectory() { return root; }
+    VirtualSdGenerationStore.DirectorySync syncDirectory() { return sync; }
+
+    private Snapshot verifyDirectory(Path directory, CheckpointStore.Identity expected,
+                                     boolean staged) throws IOException {
         if (expected == null || !directory.toAbsolutePath().normalize().startsWith(root))
             throw new IOException("Backup is outside the approved local root");
         Path selected = directory.toAbsolutePath().normalize();
         safeDir(root, false);
         safeDir(selected, false);
+        String prefix = staged ? ".stage-" : "backup-";
         if (!selected.getParent().equals(root) ||
-                !selected.getFileName().toString().matches("backup-[0-9a-f-]{36}"))
+                !selected.getFileName().toString().matches("[.]?(" +
+                        (staged ? "stage-" : "backup-") + ")[0-9a-f-]{36}"))
             throw new IOException("Unpublished or foreign backup directory");
         exactChildren(selected, Set.of(FILE, "melonDS DS"));
         exactChildren(selected.resolve("melonDS DS"), Set.of("dldi_sd_card.bin"));
@@ -187,7 +231,7 @@ final class VirtualSdBackupStore {
         Map<String,String> values = decode(Files.readAllBytes(metadata));
         if (!FORMAT.equals(values.get("format")) || !"1".equals(values.get("version")) ||
                 !"complete".equals(values.get("status")) ||
-                !selected.getFileName().toString().equals("backup-" + values.get("backup_id")))
+                !selected.getFileName().toString().equals(prefix + values.get("backup_id")))
             throw new IOException("Backup format or publication marker is invalid");
         try {
             UUID.fromString(values.get("backup_id"));

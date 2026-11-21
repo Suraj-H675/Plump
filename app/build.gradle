@@ -46,6 +46,7 @@ android {
         buildConfigField 'boolean', 'E4_SLICE', 'false'
         buildConfigField 'boolean', 'E4B_JOURNEY', 'false'
         buildConfigField 'boolean', 'E4C_HISTORY', 'false'
+        buildConfigField 'boolean', 'E4D_PORTABLE', 'false'
         buildConfigField 'String', 'E4_EXPECTED_PACKAGE', '""'
         buildConfigField 'String', 'E4_CORE_SHA256', '""'
         buildConfigField 'String', 'E4_BASELINE_SHA256', '""'
@@ -142,6 +143,34 @@ android {
             buildConfigField 'String', 'E4_BASELINE_SHA256', '"' + verifiedE3BaselineSha + '"'
             externalNativeBuild { cmake { cppFlags '-DPLUMP_E3_DLDI_TEST=1' } }
         }
+        // E4D: two distinct disposable UIDs prove backup survives uninstall.
+        // No production package, JNI core revision or shared app-private storage changes.
+        e4export {
+            dimension 'mode'
+            applicationId 'dev.plump.emulator.e4export'
+            versionNameSuffix '-e4d-export-cc0'
+            buildConfigField 'boolean', 'E4_SLICE', 'true'
+            buildConfigField 'boolean', 'E4B_JOURNEY', 'true'
+            buildConfigField 'boolean', 'E4C_HISTORY', 'true'
+            buildConfigField 'boolean', 'E4D_PORTABLE', 'true'
+            buildConfigField 'String', 'E4_EXPECTED_PACKAGE', '"dev.plump.emulator.e4export"'
+            buildConfigField 'String', 'E4_CORE_SHA256', '"' + verifiedE4CoreSha + '"'
+            buildConfigField 'String', 'E4_BASELINE_SHA256', '"' + verifiedE3BaselineSha + '"'
+            externalNativeBuild { cmake { cppFlags '-DPLUMP_E3_DLDI_TEST=1' } }
+        }
+        e4recover {
+            dimension 'mode'
+            applicationId 'dev.plump.emulator.e4recover'
+            versionNameSuffix '-e4d-recover-cc0'
+            buildConfigField 'boolean', 'E4_SLICE', 'true'
+            buildConfigField 'boolean', 'E4B_JOURNEY', 'true'
+            buildConfigField 'boolean', 'E4C_HISTORY', 'true'
+            buildConfigField 'boolean', 'E4D_PORTABLE', 'true'
+            buildConfigField 'String', 'E4_EXPECTED_PACKAGE', '"dev.plump.emulator.e4recover"'
+            buildConfigField 'String', 'E4_CORE_SHA256', '"' + verifiedE4CoreSha + '"'
+            buildConfigField 'String', 'E4_BASELINE_SHA256', '"' + verifiedE3BaselineSha + '"'
+            externalNativeBuild { cmake { cppFlags '-DPLUMP_E3_DLDI_TEST=1' } }
+        }
     }
     // The existing accepted production core files never change or get
     // overwritten. The experimental flavor uses a separately verified,
@@ -172,6 +201,14 @@ android {
             assets.srcDirs = ['build/e4slice-core/assets']
         }
         e4history {
+            jniLibs.srcDirs = ['build/e4slice-core/jniLibs']
+            assets.srcDirs = ['build/e4slice-core/assets']
+        }
+        e4export {
+            jniLibs.srcDirs = ['build/e4slice-core/jniLibs']
+            assets.srcDirs = ['build/e4slice-core/assets']
+        }
+        e4recover {
             jniLibs.srcDirs = ['build/e4slice-core/jniLibs']
             assets.srcDirs = ['build/e4slice-core/assets']
         }
@@ -361,6 +398,14 @@ tasks.configureEach {
             name == 'mergeE4historyReleaseJniLibFolders' ||
             name == 'mergeE4historyDebugAssets' ||
             name == 'mergeE4historyReleaseAssets') {
+        dependsOn tasks.named('verifyAndStageE4SliceInputs')
+    }
+    if (name in ['mergeE4exportDebugJniLibFolders',
+                 'mergeE4exportReleaseJniLibFolders',
+                 'mergeE4exportDebugAssets', 'mergeE4exportReleaseAssets',
+                 'mergeE4recoverDebugJniLibFolders',
+                 'mergeE4recoverReleaseJniLibFolders',
+                 'mergeE4recoverDebugAssets', 'mergeE4recoverReleaseAssets']) {
         dependsOn tasks.named('verifyAndStageE4SliceInputs')
     }
 }

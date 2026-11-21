@@ -39,6 +39,8 @@ import java.util.concurrent.locks.LockSupport;
 /** P3 technical slice: two real DS screens; isolated from the accepted GBA host. */
 public final class DsActivity extends Activity {
     private static final int REQUEST_ROM = 63;
+    private static final int REQUEST_SAF_EXPORT = 64;
+    private static final int REQUEST_SAF_IMPORT = 65;
     private static final int MAX_ROM = 64 * 1024 * 1024;
     private final AtomicBoolean running = new AtomicBoolean();
     private final AtomicInteger audioUnderruns = new AtomicInteger();
@@ -70,6 +72,9 @@ public final class DsActivity extends Activity {
     private volatile E4CAction e4CAction = E4CAction.OPEN;
     private volatile String e4CRequestedBranch = "canonical";
     private volatile String e4CRequestedBackup;
+    private volatile String e4DPendingBackupId;
+    private volatile String e4DPendingBackupRom;
+    private volatile String e4DImportRom;
     private volatile boolean e4Switching;
     private volatile boolean e4Destroyed;
     private String e4LastOutcome;
@@ -163,7 +168,7 @@ public final class DsActivity extends Activity {
         super.onCreate(state);
         if (BuildConfig.E4_SLICE && !E4SdBridge.allowlistedPackage(getPackageName(),
                 BuildConfig.E4_EXPECTED_PACKAGE, BuildConfig.E4B_JOURNEY,
-                BuildConfig.E4C_HISTORY)) {
+                BuildConfig.E4C_HISTORY, BuildConfig.E4D_PORTABLE)) {
             finish(); // A debug build may not reuse this entry point in any other package.
             return;
         }
@@ -191,11 +196,19 @@ public final class DsActivity extends Activity {
         open.setOnClickListener(v -> {
             if (BuildConfig.E4_SLICE) {
                 new android.app.AlertDialog.Builder(this).setTitle("Licensed CC0 DS games")
-                        .setItems(BuildConfig.E4C_HISTORY ?
-                                        new String[]{"DLDI Alpha", "DLDI Beta", "History & backups"} :
-                                        new String[]{"DLDI Alpha", "DLDI Beta"},
+                        .setItems(BuildConfig.E4D_PORTABLE ?
+                                        new String[]{"DLDI Alpha", "DLDI Beta", "History & backups",
+                                                "Import portable backup · Alpha",
+                                                "Import portable backup · Beta"} :
+                                        BuildConfig.E4C_HISTORY ?
+                                                new String[]{"DLDI Alpha", "DLDI Beta", "History & backups"} :
+                                                new String[]{"DLDI Alpha", "DLDI Beta"},
                                 (dialog, index) -> {
-                                    if (BuildConfig.E4C_HISTORY && index == 2) openE4CHistoryMenu();
+                                    if (BuildConfig.E4D_PORTABLE && index >= 3)
+                                        chooseE4DImport(index == 3 ?
+                                                E3DiagnosticFatRecord.ROM_SHA256 :
+                                                E3DiagnosticFatRecord.BETA_ROM_SHA256);
+                                    else if (BuildConfig.E4C_HISTORY && index == 2) openE4CHistoryMenu();
                                     else openE4Fixture(index == 0 ? "alpha" : "beta",
                                             E4CAction.OPEN, "canonical", null);
                                 })
@@ -451,6 +464,14 @@ public final class DsActivity extends Activity {
             message("Select a DS ROM. After Activity or process recreation, native cartridge save is the fallback; exact-frame resume is unavailable.");
             if (BuildConfig.E4_SLICE) {
                 message("CC0 DS — isolated storage. Gameplay changes remain unsaved until Save completes.");
+                if (BuildConfig.E4D_PORTABLE &&
+                        E4SdBridge.E4D_RECOVER_PACKAGE.equals(getPackageName())) {
+                    // A fresh recovery UID must NOT auto-create a canonical
+                    // native SD before the user picks a portable backup.
+                    message("Fresh recovery installation: Games → Import portable backup. " +
+                            "No canonical native save has been created.");
+                    return;
+                }
                 // A fresh *disposable-package* launch may select either pinned
                 // CC0 ROM without first allocating an unrelated game's image.
                 // This is never consulted by the production Plump package.
@@ -538,6 +559,29 @@ public final class DsActivity extends Activity {
 
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
+        if (BuildConfig.E4D_PORTABLE &&
+                (request == REQUEST_SAF_EXPORT || request == REQUEST_SAF_IMPORT)) {
+            Uri selected = result == RESULT_OK && data != null ? data.getData() : null;
+            if (selected == null) {
+                if (request == REQUEST_SAF_EXPORT) {
+                    e4DPendingBackupId = null;
+                    e4DPendingBackupRom = null;
+                } else e4DImportRom = null;
+                message("Portable document selection canceled; no backup or restore was claimed");
+                return;
+            }
+            if (request == REQUEST_SAF_EXPORT) {
+                String id = e4DPendingBackupId;
+                String rom = e4DPendingBackupRom;
+                e4DPendingBackupId = e4DPendingBackupRom = null;
+                if (id != null && rom != null) runE4DExport(rom, id, selected);
+            } else {
+                String rom = e4DImportRom;
+                e4DImportRom = null;
+                if (rom != null) runE4DImport(rom, selected);
+            }
+            return;
+        }
         if (request != REQUEST_ROM || result != RESULT_OK || data == null || data.getData() == null || !coreReady) return;
         byte[] bytes;
         try { bytes = readRom(data.getData()); }
@@ -597,7 +641,15 @@ public final class DsActivity extends Activity {
         String label = E3DiagnosticFatRecord.ROM_SHA256.equals(rom) ? "alpha" : "beta";
         String branch = e4Active.branchId;
         new android.app.AlertDialog.Builder(this).setTitle("Local DS save history — " + e4GameName(rom))
-                .setItems(new String[]{
+                .setItems(BuildConfig.E4D_PORTABLE ? new String[]{
+                        "Fork from verified canonical save",
+                        "Export native SD backup to local SAF file",
+                        "Restore an app-private backup into a NEW branch",
+                        "Open an existing saved branch",
+                        "Return to canonical save",
+                        "Check incompatible other-game restore",
+                        "Inspect retention (no deletion)"
+                } : new String[]{
                         "Fork from verified canonical save",
                         "Back up this native SD generation",
                         "Restore a backup into a NEW branch",
@@ -629,6 +681,89 @@ public final class DsActivity extends Activity {
                         }, "Plump-E4C-retention-inspection").start();
                     }
                 }).show();
+    }
+
+    private void launchE4DExportPicker(String rom, String backupId) {
+        if (!BuildConfig.E4D_PORTABLE || e4Destroyed ||
+                e4DPendingBackupId != null) return;
+        e4DPendingBackupId = backupId;
+        e4DPendingBackupRom = rom;
+        Intent picker = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+        picker.addCategory(Intent.CATEGORY_OPENABLE);
+        picker.setType("application/zip");
+        picker.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION |
+                Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+        picker.putExtra(Intent.EXTRA_TITLE, "Plump-E4D-" +
+                e4GameName(rom) + "-" + backupId + ".zip");
+        startActivityForResult(picker, REQUEST_SAF_EXPORT);
+    }
+
+    private void chooseE4DImport(String rom) {
+        if (!BuildConfig.E4D_PORTABLE || e4Destroyed || e4Switching ||
+                loaded || e4Active != null) {
+            message("Close the current game before importing a separate native-SD history");
+            return;
+        }
+        e4DImportRom = rom;
+        Intent picker = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        picker.addCategory(Intent.CATEGORY_OPENABLE);
+        picker.setType("application/zip");
+        picker.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        startActivityForResult(picker, REQUEST_SAF_IMPORT);
+    }
+
+    private void runE4DExport(String rom, String backupId, Uri selected) {
+        if (e4Switching || e4Bridge == null || e4Destroyed) return;
+        e4Switching = true;
+        message("Streaming native SD to selected document and verifying provider readback…");
+        new Thread(() -> {
+            try {
+                VirtualSdPortableBackup.Export exported =
+                        e4Bridge.exportToSelectedDocument(rom, backupId, selected);
+                if (exported.status == VirtualSdPortableBackup.Readback.VERIFIED_AFTER_CLEAN_WRITE)
+                    message("Local SAF backup verified by reopening provider; power-loss durability is unproven");
+                else
+                    message("SAF document reads back correctly, but provider write reported an error; " +
+                            "do not treat this as a confirmed durable backup");
+            } catch (IOException | RuntimeException failure) {
+                E4JourneyEvidence.record(this, "SAF_EXPORT_NOT_VERIFIED reason=" +
+                        failure.getClass().getSimpleName());
+                message("SAF backup is NOT verified. No success claimed; inspect the selected document");
+            } finally {
+                e4Switching = false;
+            }
+        }, "Plump-E4D-SAF-export").start();
+    }
+
+    private void runE4DImport(String rom, Uri selected) {
+        if (e4Switching || e4Bridge == null || e4Destroyed || loaded || e4Active != null) {
+            message("Import blocked by an active game or storage operation");
+            return;
+        }
+        e4Switching = true;
+        message("Validating selected portable document into isolated private staging…");
+        new Thread(() -> {
+            String branch = null;
+            try {
+                branch = e4Bridge.importSelectedDocumentAsNewBranch(rom, selected);
+            } catch (IOException | RuntimeException failure) {
+                E4JourneyEvidence.record(this, "SAF_IMPORT_REJECTED game=" + e4GameName(rom) +
+                        " reason=" + failure.getClass().getSimpleName());
+                message("Import rejected or incomplete. Canonical and existing branches were not replaced");
+            } finally {
+                e4Switching = false;
+            }
+            if (branch != null) {
+                String provenBranch = branch;
+                runOnUiThread(() -> {
+                    if (!e4Destroyed && !loaded && e4Bridge != null) {
+                        message("Portable backup verified; opening separate recovered native-SD branch…");
+                        openE4Fixture(E3DiagnosticFatRecord.ROM_SHA256.equals(rom) ? "alpha" : "beta",
+                                E4CAction.OPEN, provenBranch, null);
+                    }
+                });
+            }
+        }, "Plump-E4D-SAF-import").start();
     }
 
     private void chooseE4CBackup(String rom, String label, boolean incompatibleCheck) {
@@ -895,6 +1030,18 @@ public final class DsActivity extends Activity {
             if (foreground && !sessionOwner.resume(hostToken))
                 e4Update(new E4JourneyStatus(E4JourneyStatus.State.RECOVERY_REQUIRED,
                         e4GameName(identity), 0, 0, "Run could not resume after storage check"));
+            if (BuildConfig.E4D_PORTABLE && e4DPendingBackupId != null) {
+                String backupId = e4DPendingBackupId;
+                String backupRom = e4DPendingBackupRom;
+                // The source private backup is fully verified before SAF
+                // selection; the provider file is never called durable yet.
+                runOnUiThread(() -> {
+                    if (!e4Destroyed) {
+                        e4DPendingBackupId = null;
+                        launchE4DExportPicker(backupRom, backupId);
+                    }
+                });
+            }
             return;
         }
         GameSaveStore.Recovery prior = recovery[0];
@@ -920,7 +1067,7 @@ public final class DsActivity extends Activity {
         if (!BuildConfig.E4_SLICE || e4Bridge == null || !e4Switching ||
                 !E4SdBridge.allowlistedPackage(getPackageName(),
                         BuildConfig.E4_EXPECTED_PACKAGE, BuildConfig.E4B_JOURNEY,
-                        BuildConfig.E4C_HISTORY))
+                        BuildConfig.E4C_HISTORY, BuildConfig.E4D_PORTABLE))
             return "E4 package gate failed";
         try {
             if (BuildConfig.E4B_JOURNEY && e4DenyBetaOnce &&
@@ -939,6 +1086,10 @@ public final class DsActivity extends Activity {
                 else if (e4CAction == E4CAction.EXPORT) {
                     VirtualSdBackupStore.Snapshot backup = e4Bridge.export(romSha, branch);
                     android.util.Log.i("PlumpE4C", "E4C_VERIFIED_BACKUP " + backup.id);
+                    if (BuildConfig.E4D_PORTABLE) {
+                        e4DPendingBackupId = backup.id;
+                        e4DPendingBackupRom = romSha;
+                    }
                 }
                 e4Active = e4Bridge.prepare(romSha, branch);
             } else e4Active = e4Bridge.prepare(romSha);

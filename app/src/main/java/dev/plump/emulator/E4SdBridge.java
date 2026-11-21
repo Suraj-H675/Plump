@@ -1,6 +1,7 @@
 package dev.plump.emulator;
 
 import android.content.Context;
+import android.net.Uri;
 import android.os.Build;
 import android.os.StatFs;
 import android.os.storage.StorageManager;
@@ -38,12 +39,20 @@ final class E4SdBridge {
     static final String E4A_PACKAGE = "dev.plump.emulator.e4slice";
     static final String E4B_PACKAGE = "dev.plump.emulator.e4journey";
     static final String E4C_PACKAGE = "dev.plump.emulator.e4history";
+    static final String E4D_EXPORT_PACKAGE = "dev.plump.emulator.e4export";
+    static final String E4D_RECOVER_PACKAGE = "dev.plump.emulator.e4recover";
     static boolean allowlistedPackage(String packageName, String expected, boolean e4b) {
         return allowlistedPackage(packageName, expected, e4b, false);
     }
     static boolean allowlistedPackage(String packageName, String expected, boolean e4b, boolean e4c) {
+        return allowlistedPackage(packageName, expected, e4b, e4c, false);
+    }
+    static boolean allowlistedPackage(String packageName, String expected,
+                                      boolean e4b, boolean e4c, boolean e4d) {
         return expected != null && expected.equals(packageName) &&
-                (e4c ? E4C_PACKAGE.equals(packageName) :
+                (e4d ? (e4b && e4c && (E4D_EXPORT_PACKAGE.equals(packageName) ||
+                        E4D_RECOVER_PACKAGE.equals(packageName))) :
+                        e4c ? E4C_PACKAGE.equals(packageName) :
                         e4b ? E4B_PACKAGE.equals(packageName) : E4A_PACKAGE.equals(packageName));
     }
     static final long IMAGE_BYTES = VirtualSdFat16Validator.IMAGE_BYTES;
@@ -131,7 +140,7 @@ final class E4SdBridge {
         app = context.getApplicationContext();
         if (!BuildConfig.E4_SLICE || !allowlistedPackage(app.getPackageName(),
                 BuildConfig.E4_EXPECTED_PACKAGE, BuildConfig.E4B_JOURNEY,
-                BuildConfig.E4C_HISTORY) ||
+                BuildConfig.E4C_HISTORY, BuildConfig.E4D_PORTABLE) ||
                 !BuildConfig.E4_CORE_SHA256.matches("[0-9a-f]{64}") ||
                 !BuildConfig.E4_BASELINE_SHA256.matches("[0-9a-f]{64}"))
             throw new IOException("E4A storage is restricted to the disposable CC0 test package");
@@ -311,6 +320,67 @@ final class E4SdBridge {
         return new VirtualSdBackupStore(root.resolve("rom-" + romSha).resolve("exports"),
                 E4SdBridge::syncDirectory,
                 new VirtualSdFat16Validator(), IMAGE_BYTES, VirtualSdBackupStore.NO_FAULT);
+    }
+
+    /** Called only after an E4D owner-finalized close and verified private export. */
+    synchronized VirtualSdPortableBackup.Export exportToSelectedDocument(
+            String romSha, String backupId, Uri selected) throws IOException {
+        if (!BuildConfig.E4D_PORTABLE) throw new IOException("Portable SAF export is test-gated");
+        requireContentUri(selected);
+        VirtualSdBackupStore archive = backups(romSha);
+        VirtualSdBackupStore.Snapshot source = archive.verify(
+                archive.rootDirectory().resolve("backup-" + canonicalUuid(backupId)), identity(romSha));
+        requireBudget(IMAGE_BYTES);
+        if (freeBytes() < FREE_FLOOR + IMAGE_BYTES)
+            throw new IOException("SAF verification would cross the phone's storage safety floor");
+        OutputStream output;
+        try { output = app.getContentResolver().openOutputStream(selected, "wt"); }
+        catch (SecurityException denied) { throw new IOException("Selected SAF provider denied write access", denied); }
+        if (output == null) throw new IOException("Selected SAF document is not writable");
+        VirtualSdPortableBackup.Export result = VirtualSdPortableBackup.export(output,
+                () -> app.getContentResolver().openInputStream(selected),
+                archive, source, identity(romSha),
+                root.resolve("portable-verification"), VirtualSdPortableBackup.NO_FAULT);
+        E4JourneyEvidence.record(app, "SAF_EXPORT_PROVIDER_READBACK status=" + result.status +
+                " backup=" + result.verified.snapshot.id + " zipBytes=" +
+                result.verified.archiveBytes + " zipSha256=" + result.verified.archiveSha256 +
+                " imageSha256=" + result.verified.snapshot.imageSha256);
+        return result;
+    }
+
+    /** The SAF URI is an untrusted stream; no existing branch is writable during import. */
+    synchronized String importSelectedDocumentAsNewBranch(String romSha, Uri selected) throws IOException {
+        if (!BuildConfig.E4D_PORTABLE) throw new IOException("Portable SAF import is test-gated");
+        requireContentUri(selected);
+        identity(romSha);
+        requireBudget(IMAGE_BYTES);
+        if (freeBytes() < FREE_FLOOR + IMAGE_BYTES * 3)
+            throw new IOException("Import staging and restored branch exceed safety floor");
+        VirtualSdPortableBackup.Verified verified;
+        try (InputStream source = app.getContentResolver().openInputStream(selected)) {
+            if (source == null) throw new IOException("Selected SAF document has no readable content");
+            verified = VirtualSdPortableBackup.receive(source, backups(romSha),
+                    identity(romSha), root.resolve("portable-import"),
+                    true, VirtualSdPortableBackup.NO_FAULT);
+        } catch (SecurityException denied) {
+            throw new IOException("Selected SAF provider revoked read access", denied);
+        }
+        E4JourneyEvidence.record(app, "SAF_IMPORT_VERIFIED backup=" + verified.snapshot.id +
+                " zipSha256=" + verified.archiveSha256 + " imageSha256=" +
+                verified.snapshot.imageSha256 + " sourceBranch=" +
+                verified.snapshot.sourceBranchId + " sourceSeq=" +
+                verified.snapshot.sourceSequence);
+        String branch = restoreAsNewBranch(romSha, verified.snapshot.id);
+        E4JourneyEvidence.record(app, "SAF_IMPORT_NEW_BRANCH branch=" + branch +
+                " sourceBackup=" + verified.snapshot.id +
+                " imageSha256=" + verified.snapshot.imageSha256);
+        return branch;
+    }
+
+    private static void requireContentUri(Uri selected) throws IOException {
+        if (selected == null || !"content".equals(selected.getScheme()) ||
+                selected.getAuthority() == null)
+            throw new IOException("A user-selected SAF content URI is required");
     }
 
     /** Fork only a verified canonical HEAD, never an emulator state or live writer. */

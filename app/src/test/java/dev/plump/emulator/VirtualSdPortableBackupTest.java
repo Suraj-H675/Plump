@@ -1,0 +1,353 @@
+package dev.plump.emulator;
+
+import org.junit.Rule;
+import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
+
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.FilterOutputStream;
+import java.io.IOException;
+import java.io.OutputStream;
+import java.security.MessageDigest;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.util.Arrays;
+import java.util.UUID;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
+
+import static org.junit.Assert.*;
+
+public final class VirtualSdPortableBackupTest {
+    private static final long BYTES = 1024 * 1024;
+    private static final CheckpointStore.Identity ID = new CheckpointStore.Identity(
+            "ds", "a".repeat(64), "melondsds-libretro", "c".repeat(40),
+            "d".repeat(40), "b".repeat(64), "x86_64", 1);
+    @Rule public final TemporaryFolder temp = new TemporaryFolder();
+
+    @Test public void streamingPortableRoundtripThenIndependentNativeBranchCommit() throws Exception {
+        Path root = temp.newFolder().toPath();
+        VirtualSdBackupStore source = backups(root.resolve("original/exports"));
+        VirtualSdGenerationStore canonical = store(root.resolve("original/canonical"), "canonical");
+        VirtualSdGenerationStore.Generation first = canonical.initialize(image(root.resolve("original/seed.bin")));
+        VirtualSdGenerationStore.Generation advanced = nativeCommit(canonical, (byte) 88);
+        VirtualSdBackupStore.Snapshot exported = source.export(canonical, ID, "canonical");
+        assertEquals(advanced.imageSha256, exported.imageSha256);
+
+        ByteArrayOutputStream provider = new ByteArrayOutputStream();
+        VirtualSdPortableBackup.Export received = VirtualSdPortableBackup.export(
+                provider, () -> new ByteArrayInputStream(provider.toByteArray()),
+                source, exported, ID, root.resolve("old-private-verification"),
+                VirtualSdPortableBackup.NO_FAULT);
+        assertEquals(VirtualSdPortableBackup.Readback.VERIFIED_AFTER_CLEAN_WRITE, received.status);
+        assertNotNull(received.verified.archiveSha256);
+        assertTrue(received.verified.archiveBytes > 50);
+        assertEquals(advanced.imageSha256, received.verified.snapshot.imageSha256);
+        assertFalse(Files.exists(root.resolve("original/exports/.stage-" + exported.id)));
+
+        // Model a removed source installation: only the independent portable ZIP
+        // bytes cross the boundary, never the old source/canonical directories.
+        byte[] portable = provider.toByteArray();
+        VirtualSdBackupStore fresh = backups(root.resolve("fresh-install/exports"));
+        VirtualSdPortableBackup.Verified imported = VirtualSdPortableBackup.receive(
+                new ByteArrayInputStream(portable), fresh, ID,
+                root.resolve("fresh-install/private-staging"), true,
+                VirtualSdPortableBackup.NO_FAULT);
+        assertEquals(received.verified.archiveSha256, imported.archiveSha256);
+        assertEquals(exported.id, imported.snapshot.id);
+        String newBranch = UUID.randomUUID().toString();
+        VirtualSdGenerationStore restored = store(
+                root.resolve("fresh-install/branches/branch-" + newBranch), newBranch);
+        VirtualSdGenerationStore.Generation recovered = fresh.restoreIntoNewBranch(
+                imported.snapshot.directory, ID, newBranch, restored);
+        assertEquals(exported.imageSha256, recovered.imageSha256);
+        assertEquals(advanced.id, recovered.parentGenerationId);
+        assertEquals("canonical", recovered.parentBranchId);
+        VirtualSdGenerationStore.Generation continued = nativeCommit(restored, (byte) 127);
+        assertEquals(2, continued.sequence);
+        assertNotEquals(recovered.imageSha256, continued.imageSha256);
+        assertEquals(first.imageSha256, hash(first.imageFile));
+        assertEquals(advanced.id, canonical.currentForWrite().id);
+    }
+
+    @Test public void corruptTruncatedAndUnknownZipEntriesNeverBecomeImportAuthority() throws Exception {
+        Path root = temp.newFolder().toPath();
+        byte[] good = validPortable(root);
+        VirtualSdBackupStore destination = backups(root.resolve("new/exports"));
+        byte[] corrupt = good.clone();
+        // Change compressed payload data rather than a harmless ZIP timestamp.
+        corrupt[good.length / 2] ^= 1;
+        int candidate = 0;
+        for (byte[] invalid : new byte[][]{
+                Arrays.copyOf(good, good.length - 18),
+                corrupt,
+                new byte[]{'P', 'K', 3, 4, 0, 0},
+                extraEntryZip(),
+                pathTraversalZip()
+        }) {
+            try {
+                VirtualSdPortableBackup.receive(new ByteArrayInputStream(invalid), destination, ID,
+                        root.resolve("new/private"), true, VirtualSdPortableBackup.NO_FAULT);
+                fail("Malformed portable candidate unexpectedly imported: " + candidate);
+            } catch (IOException expected) { /* import correctly refused */ }
+            candidate++;
+        }
+        assertEquals(0, committedBackupCount(root.resolve("new/exports")));
+    }
+
+    @Test public void wrongRomOrCoreRejectsBeforeAnyNewNativeGeneration() throws Exception {
+        Path root = temp.newFolder().toPath();
+        byte[] good = validPortable(root);
+        VirtualSdBackupStore dest = backups(root.resolve("wrong/exports"));
+        CheckpointStore.Identity wrongGame = new CheckpointStore.Identity("ds", "f".repeat(64),
+                ID.coreId, ID.coreRevision, ID.coreFrontendRevision, ID.coreBinarySha256, ID.abi,
+                ID.libretroApi);
+        CheckpointStore.Identity wrongCore = new CheckpointStore.Identity("ds", ID.romSha256,
+                ID.coreId, ID.coreRevision, ID.coreFrontendRevision, "e".repeat(64), ID.abi,
+                ID.libretroApi);
+        for (CheckpointStore.Identity rejected : new CheckpointStore.Identity[]{wrongGame, wrongCore}) {
+            assertThrows(IOException.class, () -> VirtualSdPortableBackup.receive(
+                    new ByteArrayInputStream(good), dest, rejected,
+                    root.resolve("wrong/private"), true, VirtualSdPortableBackup.NO_FAULT));
+        }
+        assertEquals(0, committedBackupCount(root.resolve("wrong/exports")));
+    }
+
+    @Test public void permissionRevocationAndCanceledExportDoNotClaimSuccess() throws Exception {
+        Path root = temp.newFolder().toPath();
+        VirtualSdBackupStore store = backups(root.resolve("source/exports"));
+        VirtualSdGenerationStore canonical = store(root.resolve("source/canonical"), "canonical");
+        VirtualSdGenerationStore.Generation good =
+                canonical.initialize(image(root.resolve("source/seed.bin")));
+        assertThrows(IOException.class, () -> VirtualSdPortableBackup.receive(
+                new ByteArrayInputStream(new byte[0]), backups(root.resolve("cancel/exports")),
+                ID, root.resolve("cancel/work"), true, VirtualSdPortableBackup.NO_FAULT));
+        assertEquals(good.id, canonical.currentForWrite().id);
+    }
+
+    @Test public void writeCloseErrorWithFullyReadableProviderIsReportedAsUncertain() throws Exception {
+        Path root = temp.newFolder().toPath();
+        VirtualSdBackupStore source = backups(root.resolve("source/exports"));
+        VirtualSdGenerationStore canonical = store(root.resolve("source/canonical"), "canonical");
+        canonical.initialize(image(root.resolve("source/seed.img")));
+        VirtualSdBackupStore.Snapshot backup = source.export(canonical, ID, "canonical");
+        ByteArrayOutputStream raw = new ByteArrayOutputStream();
+        OutputStream closeFails = new FilterOutputStream(raw) {
+            @Override public void close() throws IOException {
+                super.close();
+                throw new IOException("Provider close reported an uncertain write result");
+            }
+        };
+        VirtualSdPortableBackup.Export result = VirtualSdPortableBackup.export(
+                closeFails, () -> new ByteArrayInputStream(raw.toByteArray()),
+                source, backup, ID, root.resolve("private-check"), VirtualSdPortableBackup.NO_FAULT);
+        assertEquals(VirtualSdPortableBackup.Readback.READABLE_AFTER_WRITE_ERROR, result.status);
+        assertNotNull(result.writeError);
+        assertEquals(backup.imageSha256, result.verified.snapshot.imageSha256);
+    }
+
+    @Test public void exportReadbackRevocationAndMidCopyCancellationFailClosed() throws Exception {
+        Path root = temp.newFolder().toPath();
+        VirtualSdBackupStore source = backups(root.resolve("source/exports"));
+        VirtualSdGenerationStore canonical = store(root.resolve("source/canonical"), "canonical");
+        canonical.initialize(image(root.resolve("source/seed.img")));
+        VirtualSdBackupStore.Snapshot backup = source.export(canonical, ID, "canonical");
+        ByteArrayOutputStream written = new ByteArrayOutputStream();
+        IOException denied = assertThrows(IOException.class, () -> VirtualSdPortableBackup.export(
+                written, () -> { throw new SecurityException("permission revoked"); },
+                source, backup, ID, root.resolve("verify"), VirtualSdPortableBackup.NO_FAULT));
+        assertTrue(denied.getMessage().contains("NOT VERIFIED"));
+        assertThrows(IOException.class, () -> VirtualSdPortableBackup.export(
+                new ByteArrayOutputStream(), () -> new ByteArrayInputStream(new byte[0]),
+                source, backup, ID, root.resolve("verify2"),
+                stage -> { if ("DURING_PROVIDER_WRITE".equals(stage)) throw new IOException("cancel"); }));
+        assertEquals(1, canonical.currentForWrite().sequence);
+        assertEquals(backup.imageSha256, source.verify(backup.directory, ID).imageSha256);
+    }
+
+    @Test public void failedImportPublicationLeavesUntrustedStageAndNoBranch() throws Exception {
+        Path root = temp.newFolder().toPath();
+        byte[] bytes = validPortable(root);
+        VirtualSdBackupStore fresh = backups(root.resolve("fresh/exports"));
+        IOException failure = assertThrows(IOException.class, () -> VirtualSdPortableBackup.receive(
+                new ByteArrayInputStream(bytes), fresh, ID, root.resolve("fresh/work"), true,
+                stage -> {
+                    if ("BEFORE_IMPORT_PUBLISH".equals(stage)) throw new IOException("power-loss simulation");
+                }));
+        assertTrue(failure.getMessage().contains("power-loss simulation"));
+        assertEquals(0, committedBackupCount(root.resolve("fresh/exports")));
+        assertEquals(1, stagedBackupCount(root.resolve("fresh/exports")));
+    }
+
+    @Test public void importReadbackAfterRenameMayBeValidButNotReportedAsSuccess() throws Exception {
+        Path root = temp.newFolder().toPath();
+        byte[] bytes = validPortable(root);
+        VirtualSdBackupStore fresh = backups(root.resolve("fresh/exports"));
+        assertThrows(IOException.class, () -> VirtualSdPortableBackup.receive(
+                new ByteArrayInputStream(bytes), fresh, ID, root.resolve("fresh/work"), true,
+                stage -> {
+                    if ("AFTER_IMPORT_PUBLISH".equals(stage))
+                        throw new IOException("post-rename acknowledgment interrupted");
+                }));
+        assertEquals(1, committedBackupCount(root.resolve("fresh/exports")));
+        String id;
+        try (var children = Files.list(root.resolve("fresh/exports"))) {
+            id = children.findFirst().orElseThrow().getFileName().toString().substring(7);
+        }
+        assertEquals(id, fresh.verify(root.resolve("fresh/exports/backup-" + id), ID).id);
+        assertThrows(IOException.class, () -> VirtualSdPortableBackup.receive(
+                new ByteArrayInputStream(bytes), fresh, ID, root.resolve("fresh/work"), true,
+                VirtualSdPortableBackup.NO_FAULT));
+    }
+
+    @Test public void duplicateArchiveEntriesAreRejected() throws Exception {
+        Path root = temp.newFolder().toPath();
+        byte[] duplicates = duplicateEntryZip();
+        IOException rejected = assertThrows(IOException.class, () -> VirtualSdPortableBackup.receive(
+                new ByteArrayInputStream(duplicates), backups(root.resolve("dup/exports")),
+                ID, root.resolve("dup/work"), true, VirtualSdPortableBackup.NO_FAULT));
+        assertTrue(rejected.getMessage().contains("duplicate"));
+        assertEquals(0, committedBackupCount(root.resolve("dup/exports")));
+    }
+
+    @Test public void localBackupPostRenameFaultIsReverifiedWithoutClaimingDurability() throws Exception {
+        Path root = temp.newFolder().toPath();
+        VirtualSdGenerationStore canonical = store(root.resolve("canonical"), "canonical");
+        canonical.initialize(image(root.resolve("seed.img")));
+        VirtualSdBackupStore failing = new VirtualSdBackupStore(root.resolve("exports"),
+                VirtualSdPortableBackupTest::sync, VirtualSdPortableBackupTest::validate,
+                BYTES, stage -> {
+                    if ("AFTER_PUBLISH".equals(stage)) throw new IOException("post-publish fault");
+                });
+        IOException thrown = assertThrows(IOException.class, () -> failing.export(canonical, ID, "canonical"));
+        assertTrue(thrown.getMessage().contains("Published backup independently reads correctly"));
+        assertEquals(1, committedBackupCount(root.resolve("exports")));
+        assertEquals(1, canonical.currentForWrite().sequence);
+    }
+
+    private byte[] validPortable(Path root) throws Exception {
+        VirtualSdBackupStore source = backups(root.resolve("source/exports"));
+        VirtualSdGenerationStore canonical = store(root.resolve("source/canonical"), "canonical");
+        canonical.initialize(image(root.resolve("source/seed.img")));
+        VirtualSdBackupStore.Snapshot snapshot = source.export(canonical, ID, "canonical");
+        ByteArrayOutputStream output = new ByteArrayOutputStream();
+        VirtualSdPortableBackup.export(output,
+                () -> new ByteArrayInputStream(output.toByteArray()), source, snapshot, ID,
+                root.resolve("source/work"), VirtualSdPortableBackup.NO_FAULT);
+        return output.toByteArray();
+    }
+
+    private static byte[] extraEntryZip() throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        try (ZipOutputStream zip = new ZipOutputStream(out)) {
+            for (String name : new String[]{"backup.vsdb",
+                    "melonDS DS/dldi_sd_card.bin", "unexpected.txt"}) {
+                zip.putNextEntry(new ZipEntry(name));
+                zip.write(new byte[]{1, 2, 3});
+                zip.closeEntry();
+            }
+        }
+        return out.toByteArray();
+    }
+
+    private static byte[] pathTraversalZip() throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        try (ZipOutputStream zip = new ZipOutputStream(out)) {
+            zip.putNextEntry(new ZipEntry("../backup.vsdb"));
+            zip.write(1);
+            zip.closeEntry();
+        }
+        return out.toByteArray();
+    }
+
+    private static byte[] duplicateEntryZip() throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        try (ZipOutputStream zip = new ZipOutputStream(out)) {
+            for (String name : new String[]{"backup.vsdb", "backup0vsdb",
+                    "melonDS DS/dldi_sd_card.bin"}) {
+                zip.putNextEntry(new ZipEntry(name));
+                zip.write(new byte[]{1, 2, 3});
+                zip.closeEntry();
+            }
+        }
+        byte[] data = out.toByteArray();
+        byte[] from = "backup0vsdb".getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+        byte[] to = "backup.vsdb".getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+        int replacements = 0;
+        for (int i = 0; i <= data.length - from.length; i++) {
+            boolean match = true;
+            for (int j = 0; j < from.length; j++) if (data[i + j] != from[j]) { match = false; break; }
+            if (match) {
+                System.arraycopy(to, 0, data, i, to.length);
+                replacements++;
+            }
+        }
+        if (replacements != 2) throw new IOException("Test ZIP did not contain two filename records");
+        return data;
+    }
+
+    private static long committedBackupCount(Path root) throws IOException {
+        if (!Files.exists(root)) return 0;
+        try (var paths = Files.list(root)) {
+            return paths.filter(p -> p.getFileName().toString().startsWith("backup-")).count();
+        }
+    }
+    private static long stagedBackupCount(Path root) throws IOException {
+        if (!Files.exists(root)) return 0;
+        try (var paths = Files.list(root)) {
+            return paths.filter(p -> p.getFileName().toString().startsWith(".stage-")).count();
+        }
+    }
+    private static VirtualSdBackupStore backups(Path root) {
+        return new VirtualSdBackupStore(root, VirtualSdPortableBackupTest::sync,
+                VirtualSdPortableBackupTest::validate, BYTES, VirtualSdBackupStore.NO_FAULT);
+    }
+    private static VirtualSdGenerationStore store(Path root, String branch) {
+        return new VirtualSdGenerationStore(root, ID, branch, BYTES,
+                VirtualSdPortableBackupTest::sync, VirtualSdPortableBackupTest::validate,
+                point -> { });
+    }
+    private static Path image(Path path) throws IOException {
+        Files.createDirectories(path.getParent());
+        byte[] bytes = new byte[(int)BYTES];
+        System.arraycopy("PLUMPFAT".getBytes(java.nio.charset.StandardCharsets.US_ASCII),
+                0, bytes, 0, 8);
+        for (int i = 512; i < bytes.length; i++) bytes[i] = (byte)(i + 17);
+        return Files.write(path, bytes);
+    }
+    private static void validate(Path path) throws IOException {
+        if (Files.size(path) != BYTES ||
+                !Arrays.equals("PLUMPFAT".getBytes(java.nio.charset.StandardCharsets.US_ASCII),
+                        Arrays.copyOf(Files.readAllBytes(path), 8)))
+            throw new IOException("Invalid host FAT marker");
+    }
+    private static void sync(Path path) throws IOException {
+        try (FileChannel channel = FileChannel.open(path, StandardOpenOption.READ)) {
+            channel.force(true);
+        }
+    }
+    private static VirtualSdGenerationStore.Generation nativeCommit(
+            VirtualSdGenerationStore store, byte marker) throws IOException {
+        VirtualSdGenerationStore.WorkingSession working = store.openSession();
+        try (FileChannel channel = FileChannel.open(working.imageFile, StandardOpenOption.WRITE)) {
+            channel.position(4096);
+            channel.write(ByteBuffer.wrap(new byte[]{marker}));
+            channel.force(true);
+        }
+        return store.commit(working, new VirtualSdGenerationStore.CoreCloseReceipt(1,4,0,0,
+                BYTES,0,0,0,0,false,false,true,true,true,true,true,true));
+    }
+    private static String hash(Path file) throws IOException {
+        try {
+            byte[] bytes = Files.readAllBytes(file);
+            return java.util.HexFormat.of().formatHex(
+                    MessageDigest.getInstance("SHA-256").digest(bytes));
+        } catch (java.security.NoSuchAlgorithmException impossible) {
+            throw new AssertionError(impossible);
+        }
+    }
+}
