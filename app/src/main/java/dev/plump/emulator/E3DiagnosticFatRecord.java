@@ -13,8 +13,11 @@ import java.util.Set;
 /** Read-only E3 fixture record verifier; no host-side game-save writes. */
 final class E3DiagnosticFatRecord {
     static final int ROM_ID = 0xA1A10001;
+    static final int BETA_ROM_ID = 0xB2B20002;
     static final String ROM_SHA256 =
             "1dbbf7e6dea0068a4495b5d3fff5d20f61b099ba48bf9fc0dc0512b136c40588";
+    static final String BETA_ROM_SHA256 =
+            "e01a1934e49732c6266bef6b51e64ae74ae5d0d5a426d802cf311f29854823e5";
     static final class Record {
         final long counter;
         final long previous;
@@ -27,6 +30,15 @@ final class E3DiagnosticFatRecord {
     private E3DiagnosticFatRecord() { }
 
     static Record read(Path image, boolean requireReport) throws IOException {
+        return read(image, requireReport, ROM_ID);
+    }
+
+    /** Same verified CC0 FAT record grammar, with the beta fixture's separate identity. */
+    static Record read(Path image, boolean requireReport, int expectedRomId) throws IOException {
+        if (expectedRomId != ROM_ID && expectedRomId != BETA_ROM_ID)
+            throw new IOException("Unrecognized E4A CC0 fixture ROM identity");
+        String suffix = expectedRomId == ROM_ID ? "A001" : "B002";
+        String label = expectedRomId == ROM_ID ? "ALPHA" : "BETA";
         new VirtualSdFat16Validator().validate(image);
         try (FileChannel channel = FileChannel.open(image, StandardOpenOption.READ)) {
             byte[] boot = readBytes(channel, 0, 512);
@@ -45,10 +57,10 @@ final class E3DiagnosticFatRecord {
                 return new Record(0, 0, false);
             }
             byte[] directory = directory(channel, fat, data, clusterBytes, folder);
-            int state = entryCluster(directory, "A001    BIN");
-            int report = entryCluster(directory, "A001    TXT");
+            int state = entryCluster(directory, suffix + "    BIN");
+            int report = entryCluster(directory, suffix + "    TXT");
             if (state < 2 || report < 2) throw new IOException("E3 diagnostic record/report missing");
-            byte[] stateBytes = file(channel, fat, data, clusterBytes, state, entrySize(directory, "A001    BIN"));
+            byte[] stateBytes = file(channel, fat, data, clusterBytes, state, entrySize(directory, suffix + "    BIN"));
             if (stateBytes.length != 24) throw new IOException("E3 diagnostic record length mismatch");
             ByteBuffer record = ByteBuffer.wrap(stateBytes).order(ByteOrder.LITTLE_ENDIAN);
             int magic = record.getInt(), version = record.getInt(), identity = record.getInt();
@@ -59,14 +71,15 @@ final class E3DiagnosticFatRecord {
             for (int n = 0; n < 16; n++) {
                 fnv = ((fnv ^ (stateBytes[n] & 0xff)) * 0x01000193L) & 0xffffffffL;
             }
-            if (magic != 0x4d554c50 || version != 1 || identity != ROM_ID ||
+            if (magic != 0x4d554c50 || version != 1 || identity != expectedRomId ||
                     count == 0 || checksum != fnv || complement != ((~fnv) & 0xffffffffL))
                 throw new IOException("E3 game-created record magic/identity/checksum invalid");
             if (!requireReport) return new Record(count, count - 1, true);
-            byte[] reportBytes = file(channel, fat, data, clusterBytes, report, entrySize(directory, "A001    TXT"));
+            byte[] reportBytes = file(channel, fat, data, clusterBytes, report, entrySize(directory, suffix + "    TXT"));
             if (reportBytes.length > 256) throw new IOException("Oversized E3 report");
             String text = new String(reportBytes, StandardCharsets.US_ASCII);
-            String expected = "PLUMP_E1B_RESULT=PASS\nROM=ALPHA\nROM_ID=A1A10001\n" +
+            String expected = "PLUMP_E1B_RESULT=PASS\nROM=" + label +
+                    "\nROM_ID=" + String.format(java.util.Locale.ROOT, "%08X", expectedRomId) + "\n" +
                     "PREVIOUS=" + (count - 1) + "\nCOUNTER=" + count +
                     "\nCHECKSUM=" + String.format(java.util.Locale.ROOT, "%08X", fnv) +
                     "\nRECORD_BYTES=24\nERROR=NONE\n";

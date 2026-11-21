@@ -9,6 +9,7 @@ import android.media.AudioManager;
 import android.media.AudioTrack;
 import android.net.Uri;
 import android.os.Bundle;
+import android.os.Looper;
 import android.os.SystemClock;
 import android.system.Os;
 import android.system.OsConstants;
@@ -61,11 +62,21 @@ public final class DsActivity extends Activity {
     private String gameId;
     private long frames, lastStats;
     private boolean coreReady, loaded, nativeGameLoaded, userPaused, foreground, enlarged;
+    // E4A is a separate APK/UID. These fields are dead in the ordinary Plump package.
+    private E4SdBridge e4Bridge;
+    private E4SdBridge.Prepared e4Active;
+    private volatile boolean e4Switching;
+    private volatile boolean e4Destroyed;
+    private String e4LastOutcome;
     private volatile long runToken;
     private int measuredContentWidth, measuredContentHeight;
 
     private int dp(float value) { return (int) (getResources().getDisplayMetrics().density * value + .5f); }
-    private void message(String message) { status.setText(message); }
+    private void message(String message) {
+        if (BuildConfig.E4_SLICE && Looper.myLooper() != Looper.getMainLooper())
+            runOnUiThread(() -> { if (!e4Destroyed && status != null) status.setText(message); });
+        else status.setText(message);
+    }
     private void error(String message, long callbackRun) {
         runOnUiThread(() -> {
             if (hostToken != null && sessionOwner.isCurrentHost(hostToken) && runToken == callbackRun)
@@ -117,6 +128,10 @@ public final class DsActivity extends Activity {
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
+        if (BuildConfig.E4_SLICE && !E4SdBridge.PACKAGE.equals(getPackageName())) {
+            finish(); // A debug build may not reuse this entry point in any other package.
+            return;
+        }
         setRequestedOrientation(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
         getWindow().setStatusBarColor(Color.BLACK);
         getWindow().setNavigationBarColor(Color.BLACK);
@@ -136,13 +151,31 @@ public final class DsActivity extends Activity {
         status.setPadding(dp(8), 0, dp(4), 0);
         toolbar.addView(status, new LinearLayout.LayoutParams(0, dp(56), 1));
         Button open = new Button(this);
-        open.setText("Open");
-        open.setOnClickListener(v -> openRom());
+        open.setText(BuildConfig.E4_SLICE ? "Fixtures" : "Open");
+        open.setOnClickListener(v -> {
+            if (BuildConfig.E4_SLICE) {
+                new android.app.AlertDialog.Builder(this).setTitle("Licensed CC0 DS games")
+                        .setItems(new String[]{"DLDI Alpha", "DLDI Beta"},
+                                (dialog, index) -> openE4Fixture(index == 0 ? "alpha" : "beta"))
+                        .show();
+            } else openRom();
+        });
         toolbar.addView(open, new LinearLayout.LayoutParams(dp(78), dp(56)));
         pauseButton = new Button(this);
-        pauseButton.setText("Pause");
+        if (BuildConfig.E4_SLICE) runOnUiThread(() -> pauseButton.setText("Pause"));
+        else pauseButton.setText("Pause");
         pauseButton.setOnClickListener(v -> togglePause());
         toolbar.addView(pauseButton, new LinearLayout.LayoutParams(dp(79), dp(56)));
+        if (BuildConfig.E4_SLICE) {
+            Button saveSd = new Button(this);
+            saveSd.setText("Save SD & restart");
+            saveSd.setTextSize(10);
+            saveSd.setOnClickListener(v -> {
+                if (gameId == null || !loaded) { message("No DS game loaded to save"); return; }
+                openE4Fixture(E3DiagnosticFatRecord.ROM_SHA256.equals(gameId) ? "alpha" : "beta");
+            });
+            toolbar.addView(saveSd, new LinearLayout.LayoutParams(dp(115), dp(56)));
+        }
         root.addView(toolbar);
 
         SurfaceView top = new SurfaceView(this) {
@@ -221,6 +254,7 @@ public final class DsActivity extends Activity {
             return;
         }
         try {
+            if (BuildConfig.E4_SLICE) e4Bridge = new E4SdBridge(this);
             File sys = new File(getFilesDir(), "nds-system");
             File coreSaves = new File(getFilesDir(), "nds-core-data");
             systemDirectory = sys;
@@ -277,6 +311,7 @@ public final class DsActivity extends Activity {
                 @Override public EmulatorSessionOwner.RestoreDisposition restoreHistoricalBranch(
                         HistoricalBranchStore.Branch branch) { return restoreBranch(branch); }
                 @Override public CheckpointStore.Identity checkpointIdentity() {
+                    if (BuildConfig.E4_SLICE) return activeIdentity;
                     if (gameId == null) return null;
                     try {
                         return PinnedCheckpointIdentity.ds(DsActivity.this, gameId,
@@ -284,6 +319,9 @@ public final class DsActivity extends Activity {
                     } catch (IOException failure) { throw new IllegalStateException(failure); }
                 }
                 @Override public CheckpointStore.Capture captureCheckpoint() {
+                    if (BuildConfig.E4_SLICE)
+                        return CheckpointStore.Capture.unsupported(1,
+                                "E4A DLDI cannot safely load a serialized state over native FAT progress");
                     int capabilities = NativeDs.serializerCapabilities();
                     int apiVersion = NativeDs.serializerApiVersion();
                     if (capabilities != PinnedCheckpointIdentity.REQUIRED_CAPABILITIES || apiVersion != 1)
@@ -304,6 +342,14 @@ public final class DsActivity extends Activity {
                     android.util.Log.w("Plump", "DS automatic checkpoint unavailable: " + detail);
                 }
                 @Override public void unloadGame() {
+                    if (BuildConfig.E4_SLICE && e4Active != null) {
+                        try { commitE4BeforeUnload(); }
+                        catch (IOException failure) {
+                            e4LastOutcome = failure.getMessage();
+                            android.util.Log.e("PlumpE4A", "E4A_SAVE_BLOCKED: " + failure.getMessage());
+                            throw new IllegalStateException("E4A native save NOT committed: " + failure.getMessage(), failure);
+                        }
+                    }
                     if (nativeGameLoaded) NativeDs.unload();
                     nativeGameLoaded = loaded = false;
                     gameId = null;
@@ -325,6 +371,15 @@ public final class DsActivity extends Activity {
             if (top.getHolder().getSurface().isValid()) NativeDs.topSurface(top.getHolder().getSurface());
             if (bottom.getHolder().getSurface().isValid()) NativeDs.bottomSurface(bottom.getHolder().getSurface());
             message("Select a DS ROM. After Activity or process recreation, native cartridge save is the fallback; exact-frame resume is unavailable.");
+            if (BuildConfig.E4_SLICE) {
+                message("E4A CC0 DS — preparing isolated virtual SD; normal touch and dual screens remain active");
+                // A fresh *disposable-package* launch may select either pinned
+                // CC0 ROM without first allocating an unrelated game's image.
+                // This is never consulted by the production Plump package.
+                String selected = getIntent() != null && "beta".equals(getIntent().getStringExtra(
+                        "dev.plump.emulator.E4_FIXTURE")) ? "beta" : "alpha";
+                root.post(() -> openE4Fixture(selected));
+            }
         } catch (IllegalStateException unavailable) {
             message("DS session still needs recovery; this Activity cannot reattach safely");
         } catch (IOException failure) {
@@ -403,13 +458,69 @@ public final class DsActivity extends Activity {
         byte[] bytes;
         try { bytes = readRom(data.getData()); }
         catch (IOException failure) { message("Cannot read DS file: " + failure.getMessage()); return; }
+        openRomBytes(bytes);
+    }
+
+    private void openE4Fixture(String label) {
+        if (!BuildConfig.E4_SLICE || e4Bridge == null || e4Switching || e4Destroyed) return;
+        if (!"alpha".equals(label) && !"beta".equals(label)) return;
+        // Pause on the UI thread *before* performing any worker-side allocation
+        // or opening a new session. Backgrounding while switching is safe.
+        if (loaded && !sessionOwner.pause(hostToken)) {
+            message("E4A recovery required: current gameplay did not stop safely; game switch blocked");
+            return;
+        }
+        e4Switching = true;
+        message("E4A quiesced — opening " + label + " CC0 DS game; uncommitted data is not saved yet");
+        new Thread(() -> {
+            try {
+                byte[] bytes = readE4Asset(label);
+                openRomBytes(bytes);
+            } catch (IOException failure) {
+                message("E4A NOT_COMMITTED: " + failure.getMessage() + "; prior game is preserved");
+            } finally {
+                e4Switching = false;
+                if (e4Destroyed && hostToken != null) {
+                    if (!sessionOwner.closeHost(hostToken))
+                        android.util.Log.e("PlumpE4A", "E4A owner close unresolved after Activity destruction");
+                }
+            }
+        }, "Plump-E4A-storage-worker").start();
+    }
+
+    private byte[] readE4Asset(String label) throws IOException {
+        String asset = "alpha".equals(label) ? "e4-dldi-alpha.nds" : "e4-dldi-beta.nds";
+        String expected = "alpha".equals(label) ? E3DiagnosticFatRecord.ROM_SHA256 :
+                E3DiagnosticFatRecord.BETA_ROM_SHA256;
+        try (InputStream input = getAssets().open(asset)) {
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            byte[] chunk = new byte[16384];
+            for (int n; (n = input.read(chunk)) != -1;) {
+                if (out.size() > 512 * 1024 - n)
+                    throw new IOException("E4A fixture exceeds the pinned CC0 size limit");
+                out.write(chunk, 0, n);
+            }
+            byte[] rom = out.toByteArray();
+            if (!expected.equals(identity(rom))) throw new IOException("CC0 fixture ROM SHA-256 mismatch");
+            return rom;
+        }
+    }
+
+    private void openRomBytes(byte[] bytes) {
         String identity = identity(bytes);
+        if (BuildConfig.E4_SLICE &&
+                !E3DiagnosticFatRecord.ROM_SHA256.equals(identity) &&
+                !E3DiagnosticFatRecord.BETA_ROM_SHA256.equals(identity)) {
+            message("E4A rejected a game outside the two pinned CC0 identities");
+            return;
+        }
         final GameSaveStore.Recovery[] recovery = new GameSaveStore.Recovery[1];
         final ActiveTimelineStore.Resolution[] timeline = new ActiveTimelineStore.Resolution[1];
         final CheckpointStore.Identity[] pinnedIdentity = new CheckpointStore.Identity[1];
         EmulatorSessionOwner.OpenResult opened = sessionOwner.open(hostToken, identity,
                 new EmulatorSessionOwner.GameLoader() {
                     @Override public String loadAndRestore() {
+                        if (BuildConfig.E4_SLICE) return loadE4Game(bytes, identity);
                         try {
                             pinnedIdentity[0] = PinnedCheckpointIdentity.ds(DsActivity.this, identity,
                                     NativeDs.serializerApiVersion());
@@ -447,6 +558,15 @@ public final class DsActivity extends Activity {
                     }
 
                     @Override public void discardFailedLoad() {
+                        if (BuildConfig.E4_SLICE && e4Active != null) {
+                            try {
+                                if (coreReady) retireCoreWithoutSave();
+                                e4Active.abortUnloaded();
+                                e4Active = null;
+                            } catch (IOException failure) {
+                                throw new IllegalStateException("E4A failed-load quarantine unresolved", failure);
+                            }
+                        }
                         if (nativeGameLoaded) NativeDs.unload();
                         nativeGameLoaded = loaded = false;
                         gameId = null;
@@ -462,10 +582,19 @@ public final class DsActivity extends Activity {
                     }
                 });
         if (!opened.opened) {
-            message("DS ROM/session open failed: " + opened.error);
+            message((BuildConfig.E4_SLICE ? "E4A NOT_COMMITTED / recovery gate: " :
+                    "DS ROM/session open failed: ") + opened.error);
             return;
         }
         pauseButton.setText("Pause");
+        if (BuildConfig.E4_SLICE) {
+            message("E4A DS running, DLDI working image UNCOMMITTED" +
+                    (e4LastOutcome == null ? "" : "; " + e4LastOutcome) +
+                    ". Pause/resume keeps gameplay; Save SD & restart makes progress durable.");
+            if (foreground && !sessionOwner.resume(hostToken))
+                message("E4A ROM loaded but resume blocked by session recovery gate");
+            return;
+        }
         GameSaveStore.Recovery prior = recovery[0];
         String ready = prior.warning != null ? prior.warning :
                 (NativeDs.saveSize() == 0 ? "DS loaded — no cartridge save region; virtual SD is disabled" :
@@ -483,6 +612,65 @@ public final class DsActivity extends Activity {
         message(ready);
         if (foreground && !sessionOwner.resume(hostToken))
             message("DS loaded, but run start is blocked by an unresolved session transition");
+    }
+
+    private String loadE4Game(byte[] bytes, String romSha) {
+        if (!BuildConfig.E4_SLICE || e4Bridge == null || !e4Switching ||
+                !E4SdBridge.PACKAGE.equals(getPackageName())) return "E4A package gate failed";
+        try {
+            e4Active = e4Bridge.prepare(romSha);
+            // Reuse the normal two-screen renderer/audio/touch host, but only
+            // mount the new immutable-store working image in the E3F core.
+            retireCoreWithoutSave();
+            String issue = NativeDs.initializeE3(systemDirectory.getAbsolutePath(),
+                    e4Active.working.saveDirectory.toString());
+            if (issue != null) return "E4A core initialization refused: " + issue;
+            coreReady = true;
+            reattachSurfaces();
+            issue = NativeDs.load(bytes);
+            if (issue != null) return "E4A pinned homebrew refused: " + issue;
+            nativeGameLoaded = true;
+            activeIdentity = new CheckpointStore.Identity("ds", romSha, "melondsds-libretro",
+                    "16f127dbb587a73371827ce79689c5d237c4b59b",
+                    "f394adbacb5722ee97c1b37c8064da9a25818310",
+                    BuildConfig.E4_CORE_SHA256, android.os.Build.SUPPORTED_ABIS[0], 1);
+            activeBranch = null;
+            activeSaveStore = saveStore;
+            activeRom = bytes.clone();
+            gameId = romSha;
+            loaded = true;
+            frames = 0;
+            userPaused = false;
+            android.util.Log.i("PlumpE4A", "E4A_REAL_CORE_LOADED rom=" +
+                    (e4Active.romId == E3DiagnosticFatRecord.ROM_ID ? "ALPHA" : "BETA") +
+                    " priorSeq=" + e4Active.previous.sequence + " priorCounter=" + e4Active.oldCounter);
+            return null;
+        } catch (IOException | RuntimeException failure) {
+            return "E4A working image unavailable: " + failure.getMessage();
+        }
+    }
+
+    private void commitE4BeforeUnload() throws IOException {
+        E4SdBridge.Prepared active = e4Active;
+        if (active == null || !nativeGameLoaded || !coreReady)
+            throw new IOException("RECOVERY_REQUIRED: native DS image has no owned core session");
+        // EmulatorSessionOwner has already quiesced both real frame/audio loops;
+        // NativeDs.closeE3Dldi holds the JNI core mutex and returns native close evidence.
+        long[] fields = NativeDs.closeE3Dldi();
+        if (fields == null || fields.length != 22)
+            throw new IOException("RECOVERY_REQUIRED: native DLDI close did not return its receipt");
+        VirtualSdGenerationStore.TransactionResult result = active.commitAfterNativeClose(fields);
+        if (result.outcome != VirtualSdGenerationStore.Outcome.COMMITTED || !result.cleanupResolved ||
+                result.generation == null)
+            throw new IOException(result.outcome + ": cleanup=" + result.cleanupResolved +
+                    " native+generation publication was NOT confirmed", result.failure);
+        e4LastOutcome = "COMMITTED " +
+                (active.romId == E3DiagnosticFatRecord.ROM_ID ? "ALPHA" : "BETA") +
+                " seq=" + result.generation.sequence + " counter=" + (active.oldCounter + 1);
+        android.util.Log.i("PlumpE4A", "E4A_COMMITTED " + e4LastOutcome +
+                " nativeDldiWrites=" + fields[11] + " nativeSectorsWritten=" + fields[7] +
+                " sha256=" + result.generation.imageSha256);
+        e4Active = null;
     }
 
     private byte[] readRom(Uri file) throws IOException {
@@ -510,12 +698,18 @@ public final class DsActivity extends Activity {
     }
 
     private void togglePause() {
+        if (BuildConfig.E4_SLICE && e4Switching) {
+            message("E4A cannot change pause state during a storage transition");
+            return;
+        }
         if (!loaded) { message("Choose an NDS test ROM first"); return; }
         if (!userPaused) {
             userPaused = true;
             pauseButton.setText("Resume");
             boolean saved = sessionOwner.pause(hostToken);
-            message(saved ? "DS paused — native save and session receipt flushed where available"
+            message(saved ? (BuildConfig.E4_SLICE ?
+                    "E4A paused safely; virtual SD is still UNCOMMITTED. Resume preserves live gameplay." :
+                    "DS paused — native save and session receipt flushed where available")
                     : "DS pause unresolved — save or receipt failed; switching and resume are blocked");
         } else {
             if (!foreground) return;
@@ -659,6 +853,13 @@ public final class DsActivity extends Activity {
     }
 
     private boolean save(boolean report, long callbackRun) {
+        if (BuildConfig.E4_SLICE) {
+            // This exact CC0 homebrew writes the FAT DLDI disk, not cartridge
+            // SRAM. The normal cartridge timeline's promotion contract does
+            // not apply. A successful pause is not a virtual-SD commit:
+            // ONLY commitE4BeforeUnload may publish that storage generation.
+            return true;
+        }
         GameSaveStore destination = activeSaveStore == null ? saveStore : activeSaveStore;
         if (!loaded || frames == 0 || gameId == null || destination == null) return true;
         boolean writeAttempted = false;
@@ -769,19 +970,31 @@ public final class DsActivity extends Activity {
     @Override protected void onResume() {
         super.onResume();
         foreground = true;
-        if (loaded && !userPaused && !sessionOwner.resume(hostToken))
+        if (loaded && !userPaused && !e4Switching && !sessionOwner.resume(hostToken))
             message("DS resume blocked; prior stop, save or receipt is unresolved");
     }
 
     @Override protected void onPause() {
         foreground = false;
-        if (hostToken != null && !sessionOwner.pause(hostToken))
+        // The E4A switch worker started only after the UI thread paused its
+        // old run. Do not wait on its 128 MiB allocation while Android pauses.
+        if (hostToken != null && !(BuildConfig.E4_SLICE && e4Switching) &&
+                !sessionOwner.pause(hostToken))
             message("DS background pause unresolved; core switch and resume are blocked");
         super.onPause();
     }
 
     @Override protected void onDestroy() {
-        if (hostToken != null && !sessionOwner.closeHost(hostToken))
+        if (BuildConfig.E4_SLICE) {
+            e4Destroyed = true;
+            if (!e4Switching && hostToken != null) {
+                // Allocation, native close and hashing must not block Android's UI thread.
+                new Thread(() -> {
+                    if (!sessionOwner.closeHost(hostToken))
+                        android.util.Log.e("PlumpE4A", "E4A close unresolved; app restart must reconcile safely");
+                }, "Plump-E4A-close-worker").start();
+            }
+        } else if (hostToken != null && !sessionOwner.closeHost(hostToken))
             android.util.Log.e("PlumpDS", "DS host close unresolved; retaining core ownership to prevent unsafe reuse");
         super.onDestroy();
     }
