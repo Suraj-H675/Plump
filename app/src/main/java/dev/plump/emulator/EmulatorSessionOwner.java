@@ -813,7 +813,8 @@ final class EmulatorSessionOwner {
             session.finalizationResult = result;
         }
         if (!result.quiesced || (result.outcome != null &&
-                result.outcome != VirtualSdGenerationStore.Outcome.COMMITTED)) {
+                result.outcome != VirtualSdGenerationStore.Outcome.COMMITTED &&
+                result.outcome != VirtualSdGenerationStore.Outcome.UNCHANGED)) {
             markRecovery(session, true);
             return false;
         }

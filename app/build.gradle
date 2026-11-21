@@ -47,6 +47,7 @@ android {
         buildConfigField 'boolean', 'E4B_JOURNEY', 'false'
         buildConfigField 'boolean', 'E4C_HISTORY', 'false'
         buildConfigField 'boolean', 'E4D_PORTABLE', 'false'
+        buildConfigField 'boolean', 'E4E_CLEAN_FINALIZE', 'false'
         buildConfigField 'String', 'E4_EXPECTED_PACKAGE', '""'
         buildConfigField 'String', 'E4_CORE_SHA256', '""'
         buildConfigField 'String', 'E4_BASELINE_SHA256', '""'
@@ -171,6 +172,21 @@ android {
             buildConfigField 'String', 'E4_BASELINE_SHA256', '"' + verifiedE3BaselineSha + '"'
             externalNativeBuild { cmake { cppFlags '-DPLUMP_E3_DLDI_TEST=1' } }
         }
+        // E4E: isolated actual DS gameplay + SAF lifecycle. No old E4 UID reused.
+        e4clean {
+            dimension 'mode'
+            applicationId 'dev.plump.emulator.e4clean'
+            versionNameSuffix '-e4e-no-change-close'
+            buildConfigField 'boolean', 'E4_SLICE', 'true'
+            buildConfigField 'boolean', 'E4B_JOURNEY', 'true'
+            buildConfigField 'boolean', 'E4C_HISTORY', 'true'
+            buildConfigField 'boolean', 'E4D_PORTABLE', 'true'
+            buildConfigField 'boolean', 'E4E_CLEAN_FINALIZE', 'true'
+            buildConfigField 'String', 'E4_EXPECTED_PACKAGE', '"dev.plump.emulator.e4clean"'
+            buildConfigField 'String', 'E4_CORE_SHA256', '"' + verifiedE4CoreSha + '"'
+            buildConfigField 'String', 'E4_BASELINE_SHA256', '"' + verifiedE3BaselineSha + '"'
+            externalNativeBuild { cmake { cppFlags '-DPLUMP_E3_DLDI_TEST=1' } }
+        }
     }
     // The existing accepted production core files never change or get
     // overwritten. The experimental flavor uses a separately verified,
@@ -209,6 +225,10 @@ android {
             assets.srcDirs = ['build/e4slice-core/assets']
         }
         e4recover {
+            jniLibs.srcDirs = ['build/e4slice-core/jniLibs']
+            assets.srcDirs = ['build/e4slice-core/assets']
+        }
+        e4clean {
             jniLibs.srcDirs = ['build/e4slice-core/jniLibs']
             assets.srcDirs = ['build/e4slice-core/assets']
         }
@@ -405,7 +425,10 @@ tasks.configureEach {
                  'mergeE4exportDebugAssets', 'mergeE4exportReleaseAssets',
                  'mergeE4recoverDebugJniLibFolders',
                  'mergeE4recoverReleaseJniLibFolders',
-                 'mergeE4recoverDebugAssets', 'mergeE4recoverReleaseAssets']) {
+                 'mergeE4recoverDebugAssets', 'mergeE4recoverReleaseAssets',
+                 'mergeE4cleanDebugJniLibFolders',
+                 'mergeE4cleanReleaseJniLibFolders',
+                 'mergeE4cleanDebugAssets', 'mergeE4cleanReleaseAssets']) {
         dependsOn tasks.named('verifyAndStageE4SliceInputs')
     }
 }

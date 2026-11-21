@@ -82,6 +82,7 @@ public final class DsActivity extends Activity {
             null, 0, 0, null);
     private final AtomicLong e4MessageRevision = new AtomicLong();
     private boolean e4DenyBetaOnce;
+    private volatile boolean e4ERejectNextClose;
     private volatile long runToken;
     private int measuredContentWidth, measuredContentHeight;
 
@@ -168,7 +169,8 @@ public final class DsActivity extends Activity {
         super.onCreate(state);
         if (BuildConfig.E4_SLICE && !E4SdBridge.allowlistedPackage(getPackageName(),
                 BuildConfig.E4_EXPECTED_PACKAGE, BuildConfig.E4B_JOURNEY,
-                BuildConfig.E4C_HISTORY, BuildConfig.E4D_PORTABLE)) {
+                BuildConfig.E4C_HISTORY, BuildConfig.E4D_PORTABLE,
+                BuildConfig.E4E_CLEAN_FINALIZE)) {
             finish(); // A debug build may not reuse this entry point in any other package.
             return;
         }
@@ -236,6 +238,25 @@ public final class DsActivity extends Activity {
                 close.setTextSize(10);
                 close.setOnClickListener(v -> closeE4Game());
                 toolbar.addView(close, new LinearLayout.LayoutParams(dp(72), dp(56)));
+            }
+            // E4E disposable-only deliberately invalidates a COPY of the native
+            // receipt after close. The native image and previous HEAD are never
+            // altered. Useful for a safe device rejected-close acceptance proof.
+            if (BuildConfig.E4E_CLEAN_FINALIZE) {
+                Button reject = new Button(this);
+                reject.setText("Reject close");
+                reject.setTextSize(9);
+                reject.setOnClickListener(v -> {
+                    if (!loaded || e4Active == null || e4Switching) {
+                        message("Load a disposable CC0 DS session before arming close rejection");
+                        return;
+                    }
+                    e4ERejectNextClose = true;
+                    message("Next native close will reject a simulated bad receipt; " +
+                            "previous verified save stays authoritative");
+                    E4JourneyEvidence.record(this, "SIMULATED_REJECT_NEXT_CLOSE_ARMED");
+                });
+                toolbar.addView(reject, new LinearLayout.LayoutParams(dp(100), dp(56)));
             }
         }
         root.addView(toolbar);
@@ -379,9 +400,9 @@ public final class DsActivity extends Activity {
                                 e4GameLabel(active.romSha, active.branchId), active.previous.sequence,
                                 active.oldCounter, null));
                     try {
-                        commitE4BeforeUnload();
+                        VirtualSdGenerationStore.Outcome result = commitE4BeforeUnload();
                         return new EmulatorSessionOwner.StopResult(
-                                VirtualSdGenerationStore.Outcome.COMMITTED, true, true);
+                                result, true, true);
                     } catch (IOException failure) {
                         VirtualSdGenerationStore.Outcome outcome = failure.getMessage() != null &&
                                 failure.getMessage().startsWith("NOT_COMMITTED") ?
@@ -562,6 +583,11 @@ public final class DsActivity extends Activity {
         if (BuildConfig.E4D_PORTABLE &&
                 (request == REQUEST_SAF_EXPORT || request == REQUEST_SAF_IMPORT)) {
             Uri selected = result == RESULT_OK && data != null ? data.getData() : null;
+            if (BuildConfig.E4E_CLEAN_FINALIZE)
+                E4JourneyEvidence.record(this, "SAF_PICKER_RETURN type=" +
+                        (request == REQUEST_SAF_EXPORT ? "export" : "import") +
+                        " selected=" + (selected != null) +
+                        " gameLoaded=" + loaded + " switching=" + e4Switching);
             if (selected == null) {
                 if (request == REQUEST_SAF_EXPORT) {
                     e4DPendingBackupId = null;
@@ -1067,7 +1093,8 @@ public final class DsActivity extends Activity {
         if (!BuildConfig.E4_SLICE || e4Bridge == null || !e4Switching ||
                 !E4SdBridge.allowlistedPackage(getPackageName(),
                         BuildConfig.E4_EXPECTED_PACKAGE, BuildConfig.E4B_JOURNEY,
-                        BuildConfig.E4C_HISTORY, BuildConfig.E4D_PORTABLE))
+                        BuildConfig.E4C_HISTORY, BuildConfig.E4D_PORTABLE,
+                        BuildConfig.E4E_CLEAN_FINALIZE))
             return "E4 package gate failed";
         try {
             if (BuildConfig.E4B_JOURNEY && e4DenyBetaOnce &&
@@ -1124,7 +1151,7 @@ public final class DsActivity extends Activity {
         }
     }
 
-    private void commitE4BeforeUnload() throws IOException {
+    private VirtualSdGenerationStore.Outcome commitE4BeforeUnload() throws IOException {
         E4SdBridge.Prepared active = e4Active;
         if (active == null || !nativeGameLoaded || !coreReady)
             throw new IOException("RECOVERY_REQUIRED: native DS image has no owned core session");
@@ -1133,12 +1160,44 @@ public final class DsActivity extends Activity {
         long[] fields = NativeDs.closeE3Dldi();
         if (fields == null || fields.length != 22)
             throw new IOException("RECOVERY_REQUIRED: native DLDI close did not return its receipt");
-        VirtualSdGenerationStore.TransactionResult result = active.commitAfterNativeClose(fields);
-        if (result.outcome != VirtualSdGenerationStore.Outcome.COMMITTED || !result.cleanupResolved ||
-                result.generation == null)
+        if (BuildConfig.E4E_CLEAN_FINALIZE)
+            E4JourneyEvidence.record(this, "NATIVE_CLOSE_RECEIPT state=" + fields[1] +
+                    " fatResult=" + fields[4] + " writeCalls=" + fields[11] +
+                    " sectorsWritten=" + fields[7] + " writeErrors=" + fields[9] +
+                    " dirty=" + fields[16] + " flushAttempted=" + fields[17] +
+                    " flushSucceeded=" + fields[18] + " closeAttempted=" +
+                    fields[19] + " closeSucceeded=" + fields[20] +
+                    " returned=" + fields[21]);
+        if (BuildConfig.E4E_CLEAN_FINALIZE && e4ERejectNextClose) {
+            e4ERejectNextClose = false;
+            fields = fields.clone();
+            // Simulated failure in the Java receipt only; no image mutation.
+            fields[9]++;
+            E4JourneyEvidence.record(this, "SIMULATED_CLOSE_RECEIPT_REJECTED writeFailures=1");
+        }
+        E4SdBridge.Prepared.Finalized result = active.finishAfterNativeClose(fields);
+        if ((result.outcome != VirtualSdGenerationStore.Outcome.COMMITTED &&
+                result.outcome != VirtualSdGenerationStore.Outcome.UNCHANGED) ||
+                !result.cleanupResolved || result.generation == null)
             throw new E4CommitFailure(result.outcome, result.cleanupResolved,
                     "Native close and durable generation publication were not both confirmed",
                     result.failure);
+        if (result.outcome == VirtualSdGenerationStore.Outcome.UNCHANGED) {
+            e4LastOutcome = "UNCHANGED " +
+                    (active.romId == E3DiagnosticFatRecord.ROM_ID ? "ALPHA" : "BETA") +
+                    " seq=" + result.generation.sequence + " counter=" + active.oldCounter;
+            E4JourneyEvidence.record(this, "UNCHANGED_VERIFIED game=" +
+                    e4GameName(active.romSha) + " branch=" + active.branchId +
+                    " seq=" + result.generation.sequence + " counter=" + active.oldCounter +
+                    " sha256=" + result.generation.imageSha256 +
+                    " nativeWriteCalls=" + fields[11] + " nativeSectorsWritten=" + fields[7] +
+                    " injectedRomTimeNormalized=" + result.normalizedInjectedRomTimestamp);
+            e4Update(new E4JourneyStatus(E4JourneyStatus.State.UNCHANGED,
+                    e4GameLabel(active.romSha, active.branchId),
+                    result.generation.sequence, active.oldCounter, null));
+            e4Active = null;
+            return VirtualSdGenerationStore.Outcome.UNCHANGED;
+        }
         e4LastOutcome = "COMMITTED " +
                 (active.romId == E3DiagnosticFatRecord.ROM_ID ? "ALPHA" : "BETA") +
                 " seq=" + result.generation.sequence + " counter=" + (active.oldCounter + 1);
@@ -1158,6 +1217,7 @@ public final class DsActivity extends Activity {
                         e4GameName(active.romSha), result.generation.sequence,
                 active.oldCounter + 1, null));
         e4Active = null;
+        return VirtualSdGenerationStore.Outcome.COMMITTED;
     }
 
     private static final class E4CommitFailure extends IOException {

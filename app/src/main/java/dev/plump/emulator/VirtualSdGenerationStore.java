@@ -74,7 +74,8 @@ final class VirtualSdGenerationStore {
     }
 
     /** NO_PENDING means reconciliation found no operation to classify; it is not a commit outcome. */
-    enum Outcome { NOT_COMMITTED, COMMITTED, RECOVERY_REQUIRED, NO_PENDING }
+    /** UNCHANGED is a terminal, validated no-new-generation result, never a save commit. */
+    enum Outcome { NOT_COMMITTED, COMMITTED, UNCHANGED, RECOVERY_REQUIRED, NO_PENDING }
 
     interface DirectorySync {
         void sync(Path directory) throws IOException;
@@ -738,6 +739,56 @@ final class VirtualSdGenerationStore {
             }
         }
         if (failure != null) throw failure;
+    }
+
+    /**
+     * Quiesced native core has independently proven that its working image was
+     * NEVER changed. Hold the original exclusive writer lease until both the
+     * source HEAD and the complete working image are re-verified. Remove only
+     * this exact session's disposable working copy, never an immutable image.
+     * Any validation, cleanup, or lease-release uncertainty retains recovery
+     * ownership and forbids unload/switch; it is NOT a successful close.
+     */
+    synchronized Generation retireVerifiedUnchanged(WorkingSession session,
+                                                    CoreCloseReceipt receipt) throws IOException {
+        requireSession(session);
+        try {
+            requireNoPendingTransaction();
+            Generation current = readCurrentStrictLocked();
+            if (current == null || current.sequence != session.baseSequence ||
+                    !current.id.equals(session.baseGenerationId) ||
+                    !current.manifestSha256.equals(session.baseManifestSha256) ||
+                    !current.headSha256.equals(session.baseHeadSha256))
+                throw new IOException("Previous native-SD HEAD authority changed during playback");
+            if (receipt == null || !receipt.permitsCommit(current.imageBytes))
+                throw new IOException("Native close did not prove a clean unchanged image");
+            validateWorkingTree(session.directory, false);
+            requireRegularFile(session.imageFile);
+            if (Files.size(session.imageFile) != current.imageBytes)
+                throw new IOException("Unchanged working image has unexpected size");
+            forceFile(session.imageFile);
+            imageValidator.validate(session.imageFile);
+            if (!current.imageSha256.equals(sha256(session.imageFile)))
+                throw new IOException("No-write close has a changed native-SD working image");
+            // Re-check exact HEAD under the same held lease before unlinking.
+            Generation head = readCurrentStrictLocked();
+            if (head == null || !head.id.equals(current.id) ||
+                    !head.imageSha256.equals(current.imageSha256) ||
+                    !head.headSha256.equals(current.headSha256))
+                throw new IOException("Previous native-SD HEAD changed during no-write verification");
+            Files.delete(session.imageFile);
+            Files.delete(session.imageFile.getParent());
+            Files.delete(session.directory);
+            directorySync.sync(workingDirectory);
+            session.lease.close();
+            session.terminal = true;
+            return current;
+        } catch (IOException | RuntimeException uncertain) {
+            recoveryLease = session.lease;
+            recoverySession = session;
+            recoveryIdentity = null;
+            throw asIOException("Unchanged native-SD retirement is unresolved", uncertain);
+        }
     }
 
     synchronized Generation current() throws IOException {

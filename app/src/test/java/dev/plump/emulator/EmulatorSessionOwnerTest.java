@@ -51,6 +51,29 @@ public final class EmulatorSessionOwnerTest {
         assertEquals(2, host.finalizations.get());
     }
 
+    @Test public void verifiedUnchangedRetiresOnceWithoutSavePublicationOrDoubleClose() throws Exception {
+        EmulatorSessionOwner owner = new EmulatorSessionOwner();
+        TerminalHost host = new TerminalHost();
+        host.outcome = VirtualSdGenerationStore.Outcome.UNCHANGED;
+        EmulatorSessionOwner.HostToken token = attach(owner, temporary.newFolder().toPath(),
+                EmulatorSessionOwner.Console.DS, host);
+        assertTrue(owner.initialize(token));
+        assertTrue(open(owner, token, GAME_A).opened);
+        assertTrue(owner.resume(token));
+        assertTrue(owner.pause(token));
+        assertEquals(0, host.finalizations.get());
+        assertTrue(open(owner, token, GAME_B).opened);
+        assertEquals(1, host.finalizations.get());
+        assertEquals(1, host.unloads.get());
+        assertTrue(host.events.indexOf("finalize-sd") < host.events.indexOf("unload"));
+        assertEquals(SessionReceiptStore.State.CLOSED,
+                owner.readReceipt(EmulatorSessionOwner.Console.DS, GAME_A).state);
+        assertTrue(owner.closeHost(token));
+        assertEquals(2, host.finalizations.get());
+        assertFalse(owner.closeHost(token)); // Retired token cannot close twice.
+        assertEquals(2, host.finalizations.get());
+    }
+
     @Test public void rejectedVirtualSdWriteBlocksUnloadSwitchResumeAndDoubleCommit() throws Exception {
         for (VirtualSdGenerationStore.Outcome disposition : new VirtualSdGenerationStore.Outcome[]{
                 VirtualSdGenerationStore.Outcome.NOT_COMMITTED,
@@ -835,7 +858,8 @@ public final class EmulatorSessionOwnerTest {
             finalizations.incrementAndGet();
             events.add("finalize-sd");
             return new EmulatorSessionOwner.StopResult(outcome,
-                    cleanupResolved && outcome == VirtualSdGenerationStore.Outcome.COMMITTED, true);
+                    cleanupResolved && (outcome == VirtualSdGenerationStore.Outcome.COMMITTED ||
+                            outcome == VirtualSdGenerationStore.Outcome.UNCHANGED), true);
         }
     }
 

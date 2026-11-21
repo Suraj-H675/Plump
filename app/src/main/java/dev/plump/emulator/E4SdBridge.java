@@ -41,6 +41,7 @@ final class E4SdBridge {
     static final String E4C_PACKAGE = "dev.plump.emulator.e4history";
     static final String E4D_EXPORT_PACKAGE = "dev.plump.emulator.e4export";
     static final String E4D_RECOVER_PACKAGE = "dev.plump.emulator.e4recover";
+    static final String E4E_PACKAGE = "dev.plump.emulator.e4clean";
     static boolean allowlistedPackage(String packageName, String expected, boolean e4b) {
         return allowlistedPackage(packageName, expected, e4b, false);
     }
@@ -49,8 +50,13 @@ final class E4SdBridge {
     }
     static boolean allowlistedPackage(String packageName, String expected,
                                       boolean e4b, boolean e4c, boolean e4d) {
+        return allowlistedPackage(packageName, expected, e4b, e4c, e4d, false);
+    }
+    static boolean allowlistedPackage(String packageName, String expected,
+                                      boolean e4b, boolean e4c, boolean e4d, boolean e4e) {
         return expected != null && expected.equals(packageName) &&
-                (e4d ? (e4b && e4c && (E4D_EXPORT_PACKAGE.equals(packageName) ||
+                (e4e ? (e4b && e4c && e4d && E4E_PACKAGE.equals(packageName)) :
+                        e4d ? (e4b && e4c && (E4D_EXPORT_PACKAGE.equals(packageName) ||
                         E4D_RECOVER_PACKAGE.equals(packageName))) :
                         e4c ? E4C_PACKAGE.equals(packageName) :
                         e4b ? E4B_PACKAGE.equals(packageName) : E4A_PACKAGE.equals(packageName));
@@ -77,6 +83,23 @@ final class E4SdBridge {
 
     static final class Prepared {
         private boolean closeConsumed;
+        static final class Finalized {
+            final VirtualSdGenerationStore.Outcome outcome;
+            final VirtualSdGenerationStore.Generation generation;
+            final boolean cleanupResolved;
+            final IOException failure;
+            final boolean normalizedInjectedRomTimestamp;
+            Finalized(VirtualSdGenerationStore.Outcome outcome,
+                      VirtualSdGenerationStore.Generation generation,
+                      boolean cleanupResolved, IOException failure,
+                      boolean normalizedInjectedRomTimestamp) {
+                this.outcome = outcome;
+                this.generation = generation;
+                this.cleanupResolved = cleanupResolved;
+                this.failure = failure;
+                this.normalizedInjectedRomTimestamp = normalizedInjectedRomTimestamp;
+            }
+        }
         final VirtualSdGenerationStore store;
         final VirtualSdGenerationStore.WorkingSession working;
         final VirtualSdGenerationStore.Generation previous;
@@ -99,7 +122,7 @@ final class E4SdBridge {
             this.probe = probe;
         }
 
-        VirtualSdGenerationStore.TransactionResult commitAfterNativeClose(long[] fields) throws IOException {
+        Finalized finishAfterNativeClose(long[] fields) throws IOException {
             if (closeConsumed) throw new IOException("RECOVERY_REQUIRED: duplicate native close or commit refused");
             closeConsumed = true;
             if (fields == null || fields.length != 22)
@@ -109,8 +132,36 @@ final class E4SdBridge {
             catch (IllegalArgumentException badReceipt) {
                 throw new IOException("RECOVERY_REQUIRED: malformed native close receipt", badReceipt);
             }
-            if (!receipt.permitsCommit(IMAGE_BYTES) || fields[7] <= 0 || fields[11] <= 0)
-                throw new IOException("NOT_COMMITTED: native DLDI close or real write failed validation");
+            boolean noWrites = verifiedNoWriteReceipt(receipt, fields, IMAGE_BYTES);
+            if (BuildConfig.E4E_CLEAN_FINALIZE && noWrites) {
+                // Source and working images are SHA-checked by retireVerifiedUnchanged;
+                // the real guest file record must ALSO match the last verified native save.
+                E3DiagnosticFatRecord.Record unchanged = E3DiagnosticFatRecord.read(
+                        working.imageFile, previous.sequence > 1, romId);
+                if (unchanged.counter != oldCounter ||
+                        unchanged.present != (previous.sequence > 1))
+                    throw new IOException("RECOVERY_REQUIRED: no-write guest record differs from native save");
+                boolean normalizedTimestamp = false;
+                if (fields[7] != 0) {
+                    // melonDS may write FAT timestamps for its injected CC0
+                    // homebrew .NDS file even with 0 guest DLDI calls. Verify
+                    // *every* byte before restoring only those transient fields.
+                    normalizedTimestamp = E4InjectedRomTimestamp.normalizeOnlyInjectedRomTimes(
+                            previous.imageFile, working.imageFile, previous.imageBytes);
+                }
+                VirtualSdGenerationStore.Generation verified =
+                        store.retireVerifiedUnchanged(working, receipt);
+                if (!verified.id.equals(previous.id) ||
+                        !verified.imageSha256.equals(previous.imageSha256) ||
+                        verified.sequence != previous.sequence)
+                    throw new IOException("RECOVERY_REQUIRED: unchanged close returned different HEAD authority");
+                return new Finalized(VirtualSdGenerationStore.Outcome.UNCHANGED,
+                        verified, true, null, normalizedTimestamp);
+            }
+            // A contradictory receipt (write calls but no sectors, or vice versa)
+            // cannot be dismissed as unchanged or published as a new save.
+            if (fields[7] <= 0 || fields[11] <= 0)
+                throw new IOException("NOT_COMMITTED: native DLDI write counters conflict");
             E3DiagnosticFatRecord.Record after = E3DiagnosticFatRecord.read(working.imageFile, true, romId);
             if (!after.present || after.previous != oldCounter || after.counter != oldCounter + 1)
                 throw new IOException("NOT_COMMITTED: actual game-written counter failed cold-record validation");
@@ -123,12 +174,31 @@ final class E4SdBridge {
                 if (cold.counter != oldCounter + 1)
                     throw new IOException("RECOVERY_REQUIRED: committed game record did not survive independent readback");
             }
-            return result;
+            return new Finalized(result.outcome, result.generation,
+                    result.cleanupResolved, result.failure, false);
         }
 
         void abortUnloaded() throws IOException {
             if (!working.isTerminal()) working.close();
         }
+    }
+
+    /** Pure host-testable predicate: zero guest writes is necessary, not sufficient. */
+    static boolean verifiedNoWriteReceipt(VirtualSdGenerationStore.CoreCloseReceipt receipt,
+                                          long[] fields, long expectedImageBytes) throws IOException {
+        if (fields == null || fields.length != 22 || receipt == null ||
+                !receipt.permitsCommit(expectedImageBytes))
+            throw new IOException("NOT_COMMITTED: native DLDI close or real write failed validation");
+        if (fields[11] == 0) {
+            if (fields[4] != 0 || (fields[7] == 0 && receipt.dirty) ||
+                    (fields[7] > 0 && (!receipt.dirty ||
+                            !receipt.flushAttempted || !receipt.flushSucceeded)))
+                throw new IOException("RECOVERY_REQUIRED: zero-write native status is dirty or erroneous");
+            return true;
+        }
+        if (fields[7] == 0)
+            throw new IOException("NOT_COMMITTED: contradictory native DLDI write counters");
+        return false;
     }
 
     private final Context app;
@@ -140,7 +210,7 @@ final class E4SdBridge {
         app = context.getApplicationContext();
         if (!BuildConfig.E4_SLICE || !allowlistedPackage(app.getPackageName(),
                 BuildConfig.E4_EXPECTED_PACKAGE, BuildConfig.E4B_JOURNEY,
-                BuildConfig.E4C_HISTORY, BuildConfig.E4D_PORTABLE) ||
+                BuildConfig.E4C_HISTORY, BuildConfig.E4D_PORTABLE, BuildConfig.E4E_CLEAN_FINALIZE) ||
                 !BuildConfig.E4_CORE_SHA256.matches("[0-9a-f]{64}") ||
                 !BuildConfig.E4_BASELINE_SHA256.matches("[0-9a-f]{64}"))
             throw new IOException("E4A storage is restricted to the disposable CC0 test package");

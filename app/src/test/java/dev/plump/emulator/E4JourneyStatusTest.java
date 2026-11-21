@@ -32,4 +32,13 @@ public final class E4JourneyStatusTest {
         assertEquals(E4JourneyStatus.State.CLEANUP_UNRESOLVED, status.state);
         assertFalse(status.confirmedSaved());
     }
+
+    @Test public void unchangedClosureNeverClaimsANewSave() {
+        E4JourneyStatus status = new E4JourneyStatus(E4JourneyStatus.State.UNCHANGED,
+                "Alpha", 3, 2, null);
+        assertFalse(status.confirmedSaved());
+        assertTrue(status.display().contains("last verified save preserved"));
+        assertTrue(status.display().contains("No new save"));
+        assertFalse(status.display().contains(" — SAVED"));
+    }
 }

@@ -3,7 +3,7 @@ package dev.plump.emulator;
 /** Player-facing, explicitly non-production E4 storage disposition. */
 final class E4JourneyStatus {
     enum State {
-        NO_GAME, UNSAVED, PAUSED_UNSAVED, SAVING, COMMITTED,
+        NO_GAME, UNSAVED, PAUSED_UNSAVED, SAVING, COMMITTED, UNCHANGED,
         NOT_COMMITTED, CLEANUP_UNRESOLVED, RECOVERY_REQUIRED, COLD_RECOVERED
     }
 
@@ -35,6 +35,9 @@ final class E4JourneyStatus {
             case COMMITTED:
                 return game + " — SAVED to verified generation " + sequence +
                         " (in-game count " + counter + ").";
+            case UNCHANGED:
+                return game + " — Closed — last verified save preserved (generation " +
+                        sequence + ", in-game count " + counter + "). No new save was created.";
             case NOT_COMMITTED:
                 return game + " — save NOT confirmed; prior saved progress is protected. " +
                         safeDetail(detail);

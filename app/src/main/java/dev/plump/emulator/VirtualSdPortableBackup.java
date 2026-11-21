@@ -118,6 +118,8 @@ final class VirtualSdPortableBackup {
         if (Files.isSymbolicLink(privateWork)) throw new IOException("Linked import scratch directory");
         Files.createDirectories(privateWork);
         Path zipFile = privateWork.resolve("portable-" + UUID.randomUUID() + ".zip");
+        Path exclusiveUnpublishedStage = null;
+        boolean publicationAttempted = false;
         String zipSha;
         long zipBytes = 0;
         try {
@@ -155,6 +157,7 @@ final class VirtualSdPortableBackup {
                         (publish && Files.exists(published, LinkOption.NOFOLLOW_LINKS)))
                     throw new IOException("Backup UUID already exists or has unfinished staging; do not overwrite");
                 Files.createDirectory(stage);
+                exclusiveUnpublishedStage = stage; // CREATE_NEW-like exclusive ownership proven.
                 backups.syncDirectory().sync(exportRoot);
                 Path stageImage = stage.resolve(IMAGE);
                 Files.createDirectories(stageImage.getParent());
@@ -176,6 +179,7 @@ final class VirtualSdPortableBackup {
                     return new Verified(staged, zipSha, zipBytes);
                 }
                 fault.hit("BEFORE_IMPORT_PUBLISH");
+                publicationAttempted = true;
                 try {
                     Files.move(stage, published, StandardCopyOption.ATOMIC_MOVE);
                 } catch (java.nio.file.AtomicMoveNotSupportedException unsupported) {
@@ -187,11 +191,66 @@ final class VirtualSdPortableBackup {
                 if (!sameSource(staged, imported)) throw new IOException("Imported backup changed at publication");
                 return new Verified(imported, zipSha, zipBytes);
             }
-        } catch (RuntimeException unexpected) {
-            throw new IOException("Invalid portable backup archive", unexpected);
+        } catch (IOException | RuntimeException unexpected) {
+            IOException failure = unexpected instanceof IOException ? (IOException) unexpected :
+                    new IOException("Invalid portable backup archive", unexpected);
+            // The failed wrong-ROM E4D import left an entire 128 MiB
+            // .stage-UUID image. Deletion is safe ONLY if this invocation
+            // exclusively created it and NEVER attempted publication.
+            // A rename/sync/after-publish failure is intentionally preserved.
+            if (exclusiveUnpublishedStage != null && !publicationAttempted) {
+                try {
+                    discardExactNeverPublishedStage(exclusiveUnpublishedStage,
+                            backups.rootDirectory(), backups.syncDirectory());
+                } catch (IOException cleanupError) {
+                    failure.addSuppressed(cleanupError);
+                }
+            }
+            throw failure;
         } finally {
             Files.deleteIfExists(zipFile); // Only our uniquely generated scratch ZIP.
         }
+    }
+
+    private static void discardExactNeverPublishedStage(Path stage, Path root,
+            VirtualSdGenerationStore.DirectorySync sync) throws IOException {
+        if (!stage.getParent().equals(root) ||
+                !stage.getFileName().toString().matches("[.]stage-[0-9a-f-]{36}") ||
+                Files.exists(root.resolve("backup-" +
+                        stage.getFileName().toString().substring(7)), LinkOption.NOFOLLOW_LINKS))
+            throw new IOException("Uncertain import stage ownership; preserve for recovery");
+        if (Files.isSymbolicLink(stage) ||
+                !Files.isDirectory(stage, LinkOption.NOFOLLOW_LINKS))
+            throw new IOException("Unsafe import stage directory; preserve for recovery");
+        Path metadata = stage.resolve(MANIFEST);
+        Path folder = stage.resolve("melonDS DS");
+        Path image = stage.resolve(IMAGE);
+        // Validate the *whole* expected shape before deleting any file.
+        try (var entries = Files.newDirectoryStream(stage)) {
+            for (Path p : entries)
+                if (Files.isSymbolicLink(p) || (!p.equals(metadata) && !p.equals(folder)))
+                    throw new IOException("Unexpected import stage child; preserve for recovery");
+        }
+        if (Files.exists(folder, LinkOption.NOFOLLOW_LINKS)) {
+            if (Files.isSymbolicLink(folder) ||
+                    !Files.isDirectory(folder, LinkOption.NOFOLLOW_LINKS))
+                throw new IOException("Unexpected image directory; preserve for recovery");
+            try (var entries = Files.newDirectoryStream(folder)) {
+                for (Path p : entries)
+                    if (Files.isSymbolicLink(p) || !p.equals(image))
+                        throw new IOException("Unexpected image entry; preserve for recovery");
+            }
+        }
+        for (Path p : new Path[]{metadata, image}) {
+            if (Files.exists(p, LinkOption.NOFOLLOW_LINKS) &&
+                    (Files.isSymbolicLink(p) || !Files.isRegularFile(p, LinkOption.NOFOLLOW_LINKS)))
+                throw new IOException("Unexpected import stage file; preserve for recovery");
+        }
+        Files.deleteIfExists(image);
+        Files.deleteIfExists(metadata);
+        if (Files.exists(folder, LinkOption.NOFOLLOW_LINKS)) Files.delete(folder);
+        Files.delete(stage);
+        sync.sync(root);
     }
 
     private static boolean sameSource(VirtualSdBackupStore.Snapshot left,

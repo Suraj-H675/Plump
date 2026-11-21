@@ -22,7 +22,9 @@ final class E4JourneyEvidence {
 
     static synchronized void record(Context context, String event) {
         if (!BuildConfig.E4B_JOURNEY || context == null ||
-                !(BuildConfig.E4D_PORTABLE ?
+                !(BuildConfig.E4E_CLEAN_FINALIZE ?
+                        E4SdBridge.E4E_PACKAGE.equals(context.getPackageName()) :
+                        BuildConfig.E4D_PORTABLE ?
                         E4SdBridge.E4D_EXPORT_PACKAGE.equals(context.getPackageName()) ||
                         E4SdBridge.E4D_RECOVER_PACKAGE.equals(context.getPackageName()) :
                         BuildConfig.E4C_HISTORY ?
@@ -31,7 +33,8 @@ final class E4JourneyEvidence {
                 event == null || event.length() > 350 || event.indexOf('\n') != -1 ||
                 event.indexOf('\r') != -1) return;
         try {
-            Path path = context.getFilesDir().toPath().resolve(BuildConfig.E4D_PORTABLE ?
+            Path path = context.getFilesDir().toPath().resolve(BuildConfig.E4E_CLEAN_FINALIZE ?
+                    "e4e-clean-finalize-evidence.log" : BuildConfig.E4D_PORTABLE ?
                     "e4d-portable-evidence.log" : BuildConfig.E4C_HISTORY ?
                     "e4c-history-evidence.log" : "e4b-journey-evidence.log");
             if (Files.isSymbolicLink(path)) return;

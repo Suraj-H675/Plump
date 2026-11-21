@@ -27,6 +27,64 @@ public final class VirtualSdGenerationStoreTest {
 
     @Rule public final TemporaryFolder temporary = new TemporaryFolder();
 
+    @Test public void unchangedWorkingSessionRetiresWithStrictHeadAndNoGeneration() throws Exception {
+        Path root = temporary.newFolder().toPath();
+        VirtualSdGenerationStore store = store(root.resolve("canonical"), "canonical", p -> { });
+        VirtualSdGenerationStore.Generation saved =
+                store.initialize(createImage(root.resolve("saved.img"), 42));
+        VirtualSdGenerationStore.WorkingSession working = store.openSession();
+        assertEquals(saved.imageSha256, sha(working.imageFile));
+        assertEquals(saved.id, store.retireVerifiedUnchanged(working, cleanReceipt()).id);
+        assertTrue(working.isTerminal());
+        assertFalse(Files.exists(working.imageFile));
+        assertFalse(Files.exists(working.saveDirectory));
+        assertEquals(saved.id, store.currentForWrite().id);
+        assertEquals(saved.headSha256, store.currentForWrite().headSha256);
+        assertEquals(1, countChildren(root.resolve("canonical/generations")));
+        assertEquals(0, countChildren(root.resolve("canonical/quarantine")));
+        assertThrows(IOException.class, () -> store.retireVerifiedUnchanged(working, cleanReceipt()));
+        working.close(); // AutoCloseable is idempotent after verified retirement.
+    }
+
+    @Test public void unchangedRetirementRejectsChangedWorkingImageDespiteCleanReceipt() throws Exception {
+        Path root = temporary.newFolder().toPath();
+        VirtualSdGenerationStore store = store(root.resolve("canonical"), "canonical", p -> { });
+        VirtualSdGenerationStore.Generation saved =
+                store.initialize(createImage(root.resolve("saved.img"), 55));
+        VirtualSdGenerationStore.WorkingSession working = store.openSession();
+        writeAt(working.imageFile, 8192, (byte) 81);
+        IOException rejected = assertThrows(IOException.class,
+                () -> store.retireVerifiedUnchanged(working, cleanReceipt()));
+        assertTrue(rejected.getMessage().contains("changed native-SD working image"));
+        assertEquals(saved.imageSha256, sha(saved.imageFile));
+        assertEquals(1, countChildren(root.resolve("canonical/generations")));
+        assertEquals(1, saved.sequence);
+        // An unresolved lease blocks any next writer, rather than discarding
+        // an unexplained mutation or silently advancing authority.
+        assertThrows(IOException.class, store::currentForWrite);
+        store.abort(working);
+    }
+
+    @Test public void unchangedRetirementRejectsNativeWriteFlushOrCloseErrors() throws Exception {
+        Path root = temporary.newFolder().toPath();
+        VirtualSdGenerationStore store = store(root.resolve("canonical"), "canonical", p -> { });
+        VirtualSdGenerationStore.Generation original =
+                store.initialize(createImage(root.resolve("saved.img"), 9));
+        VirtualSdGenerationStore.WorkingSession working = store.openSession();
+        for (VirtualSdGenerationStore.CoreCloseReceipt invalid : new VirtualSdGenerationStore.CoreCloseReceipt[]{
+                new VirtualSdGenerationStore.CoreCloseReceipt(1,4,0,0,IMAGE_BYTES,
+                        0,1,0,1,false,false,false,false,false,true,true,true),
+                new VirtualSdGenerationStore.CoreCloseReceipt(1,4,0,0,IMAGE_BYTES,
+                        0,0,0,0,false,false,true,true,false,true,true,true),
+                new VirtualSdGenerationStore.CoreCloseReceipt(1,4,0,0,IMAGE_BYTES,
+                        0,0,0,0,false,false,false,false,false,false,true,false)
+        }) assertThrows(IOException.class,
+                () -> store.retireVerifiedUnchanged(working, invalid));
+        assertEquals(original.imageSha256, sha(original.imageFile));
+        assertEquals(1, countChildren(root.resolve("canonical/generations")));
+        store.abort(working);
+    }
+
     @Test public void commitsClosedWorkingImageAsNewImmutableGeneration() throws Exception {
         Path root = temporary.newFolder().toPath();
         Path baseline = createImage(root.resolve("baseline.img"), 11);
@@ -901,6 +959,11 @@ public final class VirtualSdGenerationStoreTest {
     private static VirtualSdGenerationStore.CoreCloseReceipt goodReceipt() {
         return new VirtualSdGenerationStore.CoreCloseReceipt(1, 4, 0, 0, IMAGE_BYTES,
                 0, 0, 0, 0, false, false, true, true, true, true, true, true);
+    }
+
+    private static VirtualSdGenerationStore.CoreCloseReceipt cleanReceipt() {
+        return new VirtualSdGenerationStore.CoreCloseReceipt(1,4,0,0,IMAGE_BYTES,
+                0,0,0,0,false,false,false,false,true,true,true,true);
     }
 
     private static VirtualSdGenerationStore.TransactionControl transactionControl(

@@ -169,7 +169,7 @@ public final class VirtualSdPortableBackupTest {
         assertEquals(backup.imageSha256, source.verify(backup.directory, ID).imageSha256);
     }
 
-    @Test public void failedImportPublicationLeavesUntrustedStageAndNoBranch() throws Exception {
+    @Test public void provablyUnpublishedInterruptedImportStageIsSafelyDeleted() throws Exception {
         Path root = temp.newFolder().toPath();
         byte[] bytes = validPortable(root);
         VirtualSdBackupStore fresh = backups(root.resolve("fresh/exports"));
@@ -180,7 +180,28 @@ public final class VirtualSdPortableBackupTest {
                 }));
         assertTrue(failure.getMessage().contains("power-loss simulation"));
         assertEquals(0, committedBackupCount(root.resolve("fresh/exports")));
-        assertEquals(1, stagedBackupCount(root.resolve("fresh/exports")));
+        assertEquals(0, stagedBackupCount(root.resolve("fresh/exports")));
+    }
+
+    @Test public void wrongRomImportCleansOnlyItsNeverPublishedScratch() throws Exception {
+        Path root = temp.newFolder().toPath();
+        byte[] good = validPortable(root);
+        VirtualSdBackupStore target = backups(root.resolve("other/exports"));
+        CheckpointStore.Identity beta = new CheckpointStore.Identity("ds", "f".repeat(64),
+                ID.coreId, ID.coreRevision, ID.coreFrontendRevision, ID.coreBinarySha256,
+                ID.abi, ID.libretroApi);
+        assertThrows(IOException.class, () -> VirtualSdPortableBackup.receive(
+                new ByteArrayInputStream(good), target, beta, root.resolve("other/work"),
+                true, VirtualSdPortableBackup.NO_FAULT));
+        assertEquals(0, stagedBackupCount(root.resolve("other/exports")));
+        assertEquals(0, committedBackupCount(root.resolve("other/exports")));
+        // Same exact original ZIP can still be imported under the correct ROM identity.
+        VirtualSdPortableBackup.Verified accepted = VirtualSdPortableBackup.receive(
+                new ByteArrayInputStream(good), target, ID, root.resolve("other/work"),
+                true, VirtualSdPortableBackup.NO_FAULT);
+        assertEquals(1, committedBackupCount(root.resolve("other/exports")));
+        assertEquals(0, stagedBackupCount(root.resolve("other/exports")));
+        assertEquals("canonical", accepted.snapshot.sourceBranchId);
     }
 
     @Test public void importReadbackAfterRenameMayBeValidButNotReportedAsSuccess() throws Exception {
