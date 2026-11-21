@@ -12,7 +12,7 @@ import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 
 /**
- * Disposable E4B-only, non-authoritative evidence. App-private and capped at
+ * Disposable E4B/E4C-only, non-authoritative evidence. App-private and capped at
  * 64 KiB; journal failures never change native save results. Logcat is not an
  * adequate receipt on devices that suppress application log tags.
  */
@@ -22,11 +22,14 @@ final class E4JourneyEvidence {
 
     static synchronized void record(Context context, String event) {
         if (!BuildConfig.E4B_JOURNEY || context == null ||
-                !E4SdBridge.E4B_PACKAGE.equals(context.getPackageName()) ||
+                !(BuildConfig.E4C_HISTORY ?
+                        E4SdBridge.E4C_PACKAGE.equals(context.getPackageName()) :
+                        E4SdBridge.E4B_PACKAGE.equals(context.getPackageName())) ||
                 event == null || event.length() > 350 || event.indexOf('\n') != -1 ||
                 event.indexOf('\r') != -1) return;
         try {
-            Path path = context.getFilesDir().toPath().resolve("e4b-journey-evidence.log");
+            Path path = context.getFilesDir().toPath().resolve(BuildConfig.E4C_HISTORY ?
+                    "e4c-history-evidence.log" : "e4b-journey-evidence.log");
             if (Files.isSymbolicLink(path)) return;
             long existing = Files.exists(path) ? Files.size(path) : 0;
             byte[] line = (android.os.SystemClock.elapsedRealtime() + " " + event + "\n")

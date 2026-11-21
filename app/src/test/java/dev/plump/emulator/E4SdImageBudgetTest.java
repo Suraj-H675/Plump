@@ -37,5 +37,15 @@ public final class E4SdImageBudgetTest {
                 E4SdBridge.E4B_PACKAGE, true));
         assertFalse(E4SdBridge.allowlistedPackage(E4SdBridge.E4B_PACKAGE,
                 E4SdBridge.E4B_PACKAGE, false));
+        assertTrue(E4SdBridge.allowlistedPackage(E4SdBridge.E4C_PACKAGE,
+                E4SdBridge.E4C_PACKAGE, true, true));
+        assertFalse(E4SdBridge.allowlistedPackage(E4SdBridge.E4C_PACKAGE,
+                E4SdBridge.E4C_PACKAGE, true, false));
+        assertFalse(E4SdBridge.allowlistedPackage(E4SdBridge.E4B_PACKAGE,
+                E4SdBridge.E4C_PACKAGE, true, true));
+        assertFalse(E4SdBridge.allowlistedPackage("dev.plump.emulator",
+                "dev.plump.emulator", true, true));
+        assertTrue(E4SdBridge.permitsImageCount(15, true, 16));
+        assertFalse(E4SdBridge.permitsImageCount(16, true, 16));
     }
 }

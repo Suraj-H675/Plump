@@ -758,6 +758,18 @@ final class VirtualSdGenerationStore {
         }
     }
 
+    /** Metadata-only identity check before external backup/restore acquires authority. */
+    boolean matchesBackupAuthority(CheckpointStore.Identity expected, String expectedBranch) {
+        return identity.sameAs(expected) && branchId.equals(expectedBranch) &&
+                root.getFileName().toString().equals("canonical".equals(expectedBranch) ?
+                        "canonical" : "branch-" + expectedBranch);
+    }
+
+    /** A restore target is a new UUID namespace, not an existing empty/quarantined history. */
+    boolean isFreshBackupDestination() {
+        return !Files.exists(root, LinkOption.NOFOLLOW_LINKS);
+    }
+
     synchronized TransactionResult reconcileStrict(TransactionIdentity identity) {
         return reconcilePendingStrict(identity, NO_CANCELLATION);
     }

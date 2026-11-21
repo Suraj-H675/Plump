@@ -66,6 +66,10 @@ public final class DsActivity extends Activity {
     // E4A is a separate APK/UID. These fields are dead in the ordinary Plump package.
     private E4SdBridge e4Bridge;
     private E4SdBridge.Prepared e4Active;
+    private enum E4CAction { OPEN, FORK_CANONICAL, EXPORT, RESTORE }
+    private volatile E4CAction e4CAction = E4CAction.OPEN;
+    private volatile String e4CRequestedBranch = "canonical";
+    private volatile String e4CRequestedBackup;
     private volatile boolean e4Switching;
     private volatile boolean e4Destroyed;
     private String e4LastOutcome;
@@ -158,7 +162,8 @@ public final class DsActivity extends Activity {
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         if (BuildConfig.E4_SLICE && !E4SdBridge.allowlistedPackage(getPackageName(),
-                BuildConfig.E4_EXPECTED_PACKAGE, BuildConfig.E4B_JOURNEY)) {
+                BuildConfig.E4_EXPECTED_PACKAGE, BuildConfig.E4B_JOURNEY,
+                BuildConfig.E4C_HISTORY)) {
             finish(); // A debug build may not reuse this entry point in any other package.
             return;
         }
@@ -186,8 +191,14 @@ public final class DsActivity extends Activity {
         open.setOnClickListener(v -> {
             if (BuildConfig.E4_SLICE) {
                 new android.app.AlertDialog.Builder(this).setTitle("Licensed CC0 DS games")
-                        .setItems(new String[]{"DLDI Alpha", "DLDI Beta"},
-                                (dialog, index) -> openE4Fixture(index == 0 ? "alpha" : "beta"))
+                        .setItems(BuildConfig.E4C_HISTORY ?
+                                        new String[]{"DLDI Alpha", "DLDI Beta", "History & backups"} :
+                                        new String[]{"DLDI Alpha", "DLDI Beta"},
+                                (dialog, index) -> {
+                                    if (BuildConfig.E4C_HISTORY && index == 2) openE4CHistoryMenu();
+                                    else openE4Fixture(index == 0 ? "alpha" : "beta",
+                                            E4CAction.OPEN, "canonical", null);
+                                })
                         .show();
             } else openRom();
         });
@@ -352,7 +363,7 @@ public final class DsActivity extends Activity {
                     E4SdBridge.Prepared active = e4Active;
                     if (active != null)
                         e4Update(new E4JourneyStatus(E4JourneyStatus.State.SAVING,
-                                e4GameName(active.romSha), active.previous.sequence,
+                                e4GameLabel(active.romSha, active.branchId), active.previous.sequence,
                                 active.oldCounter, null));
                     try {
                         commitE4BeforeUnload();
@@ -368,7 +379,7 @@ public final class DsActivity extends Activity {
                         if (failure instanceof E4CommitFailure)
                             outcome = ((E4CommitFailure)failure).outcome;
                         e4Update(E4JourneyStatus.fromOutcome(active == null ? "DS" :
-                                e4GameName(active.romSha), active == null ? 0 : active.previous.sequence,
+                                e4GameLabel(active.romSha, active.branchId), active == null ? 0 : active.previous.sequence,
                                 active == null ? 0 : active.oldCounter,
                                 outcome, resolved, failure.getMessage()));
                         android.util.Log.e("PlumpE4B", "E4B_FINALIZE_BLOCKED outcome=" +
@@ -535,8 +546,17 @@ public final class DsActivity extends Activity {
     }
 
     private void openE4Fixture(String label) {
+        String selectedRom = "alpha".equals(label) ? E3DiagnosticFatRecord.ROM_SHA256 :
+                E3DiagnosticFatRecord.BETA_ROM_SHA256;
+        String currentBranch = BuildConfig.E4C_HISTORY && e4Active != null &&
+                selectedRom.equals(e4Active.romSha) ? e4Active.branchId : "canonical";
+        openE4Fixture(label, E4CAction.OPEN, currentBranch, null);
+    }
+
+    private void openE4Fixture(String label, E4CAction action, String branch, String backupId) {
         if (!BuildConfig.E4_SLICE || e4Bridge == null || e4Switching || e4Destroyed) return;
         if (!"alpha".equals(label) && !"beta".equals(label)) return;
+        if (!BuildConfig.E4C_HISTORY && action != E4CAction.OPEN) return;
         // Pause on the UI thread *before* performing any worker-side allocation
         // or opening a new session. Backgrounding while switching is safe.
         if (loaded && !sessionOwner.pause(hostToken)) {
@@ -545,6 +565,9 @@ public final class DsActivity extends Activity {
             return;
         }
         e4Switching = true;
+        e4CAction = action;
+        e4CRequestedBranch = branch;
+        e4CRequestedBackup = backupId;
         message("Checking the current game's save before opening " + label + "…");
         new Thread(() -> {
             try {
@@ -561,6 +584,112 @@ public final class DsActivity extends Activity {
                 }
             }
         }, "Plump-E4-storage-worker").start();
+    }
+
+    /** Small, test-package-only entry point; the real DS controls/screens stay unchanged. */
+    private void openE4CHistoryMenu() {
+        if (!BuildConfig.E4C_HISTORY || e4Destroyed || e4Switching || e4Active == null ||
+                !loaded || gameId == null) {
+            message("Open a licensed DS game before managing its native SD history");
+            return;
+        }
+        String rom = gameId;
+        String label = E3DiagnosticFatRecord.ROM_SHA256.equals(rom) ? "alpha" : "beta";
+        String branch = e4Active.branchId;
+        new android.app.AlertDialog.Builder(this).setTitle("Local DS save history — " + e4GameName(rom))
+                .setItems(new String[]{
+                        "Fork from verified canonical save",
+                        "Back up this native SD generation",
+                        "Restore a backup into a NEW branch",
+                        "Open an existing saved branch",
+                        "Return to canonical save",
+                        "Check incompatible other-game restore",
+                        "Inspect retention (no deletion)"
+                }, (dialog, selected) -> {
+                    if (selected == 0) openE4Fixture(label, E4CAction.FORK_CANONICAL, "canonical", null);
+                    else if (selected == 1) openE4Fixture(label, E4CAction.EXPORT, branch, null);
+                    else if (selected == 2) chooseE4CBackup(rom, label, false);
+                    else if (selected == 3) chooseE4CBranch(rom, label);
+                    else if (selected == 4) openE4Fixture(label, E4CAction.OPEN, "canonical", null);
+                    else if (selected == 5) chooseE4CBackup(rom, label, true);
+                    else if (selected == 6) {
+                        new Thread(() -> {
+                            try {
+                                VirtualSdRetentionPlanner.Plan plan = e4Bridge.retentionDryRun(rom);
+                                E4JourneyEvidence.record(this, "RETENTION_DRY_RUN branches=" +
+                                        plan.branches + " generations=" + plan.generations +
+                                        " dependencies=" + plan.parents + " unknown=" +
+                                        plan.unresolvedDependencies + " busy=" + plan.busy +
+                                        " deletions=" + plan.deletions);
+                                message("Retention inspection: " + plan.generations +
+                                        " protected generations. Automatic deletion disabled.");
+                            } catch (IOException failure) {
+                                message("Retention inspection unavailable; no history deleted");
+                            }
+                        }, "Plump-E4C-retention-inspection").start();
+                    }
+                }).show();
+    }
+
+    private void chooseE4CBackup(String rom, String label, boolean incompatibleCheck) {
+        new Thread(() -> {
+            try {
+                java.util.List<String> backups = e4Bridge.backupIds(rom);
+                runOnUiThread(() -> {
+                    if (e4Destroyed || !rom.equals(gameId)) return;
+                    if (backups.isEmpty()) {
+                        message("No fully verified local DS backups exist yet");
+                        return;
+                    }
+                    String[] choices = backups.toArray(new String[0]);
+                    new android.app.AlertDialog.Builder(this)
+                            .setTitle(incompatibleCheck ? "Test wrong-game backup rejection" :
+                                    "Restore to an independent branch")
+                            .setItems(choices, (dialog, index) -> {
+                                if (!incompatibleCheck) {
+                                    new android.app.AlertDialog.Builder(this)
+                                            .setTitle("Preserve canonical progress")
+                                            .setMessage("Restore the selected verified native SD image into a NEW " +
+                                                    "branch. Canonical and the original branch remain unchanged.")
+                                            .setNegativeButton("Cancel", null)
+                                            .setPositiveButton("Restore separately",
+                                                    (confirmed, button) -> openE4Fixture(label,
+                                                            E4CAction.RESTORE, "canonical", choices[index]))
+                                            .show();
+                                } else {
+                                    new Thread(() -> {
+                                        try {
+                                            if (e4Bridge.rejectOtherRomBackup(rom, choices[index]))
+                                                message("Wrong-game backup correctly rejected; no storage changed");
+                                        } catch (IOException failure) {
+                                            message("Incompatible backup check failed closed");
+                                        }
+                                    }, "Plump-E4C-incompatibility-test").start();
+                                }
+                            }).show();
+                });
+            } catch (IOException failure) {
+                message("Backup verification failed; no restore attempted");
+            }
+        }, "Plump-E4C-backup-list").start();
+    }
+
+    private void chooseE4CBranch(String rom, String label) {
+        new Thread(() -> {
+            try {
+                java.util.List<String> branches = e4Bridge.branchIds(rom);
+                runOnUiThread(() -> {
+                    if (e4Destroyed || !rom.equals(gameId)) return;
+                    if (branches.isEmpty()) { message("No saved native-SD branches yet"); return; }
+                    new android.app.AlertDialog.Builder(this).setTitle("Open separate DS branch")
+                            .setItems(branches.toArray(new String[0]), (dialog, index) ->
+                                    openE4Fixture(label, E4CAction.OPEN, branches.get(index), null))
+                            .show();
+                });
+            } catch (IOException failure) {
+                message("Branch list could not be verified; existing history preserved");
+            }
+        }, "Plump-E4C-branch-list").start();
     }
 
     private void closeE4Game() {
@@ -592,6 +721,13 @@ public final class DsActivity extends Activity {
         if (E3DiagnosticFatRecord.ROM_SHA256.equals(romSha)) return "Alpha";
         if (E3DiagnosticFatRecord.BETA_ROM_SHA256.equals(romSha)) return "Beta";
         return "DS";
+    }
+
+    private static String e4GameLabel(String romSha, String branchId) {
+        String name = e4GameName(romSha);
+        if ("canonical".equals(branchId)) return name + " · canonical";
+        return name + " · branch " + (branchId == null || branchId.length() < 8 ?
+                "unknown" : branchId.substring(0, 8));
     }
 
     private void e4PromptColdRecovery(String label) {
@@ -713,6 +849,9 @@ public final class DsActivity extends Activity {
                     }
 
                     @Override public String selectedBranchId() {
+                        if (BuildConfig.E4C_HISTORY && e4Active != null &&
+                                !"canonical".equals(e4Active.branchId))
+                            return e4Active.branchId;
                         return timeline[0] == null || timeline[0].branch == null ? null : timeline[0].branch.id;
                     }
                 });
@@ -744,9 +883,10 @@ public final class DsActivity extends Activity {
             E4SdBridge.Prepared active = e4Active;
             if (active != null) {
                 String game = e4GameName(active.romSha);
-                e4Update(new E4JourneyStatus(active.previous.sequence > 1 ?
+                e4Update(new E4JourneyStatus(active.previous.sequence > 1 || active.oldCounter > 0 ?
                         E4JourneyStatus.State.COLD_RECOVERED : E4JourneyStatus.State.UNSAVED,
-                        game, active.previous.sequence, active.oldCounter, null));
+                        BuildConfig.E4C_HISTORY ? e4GameLabel(active.romSha, active.branchId) : game,
+                        active.previous.sequence, active.oldCounter, null));
                 if (BuildConfig.E4B_JOURNEY)
                     android.util.Log.i("PlumpE4B", "E4B_COLD_READBACK game=" + game +
                             " seq=" + active.previous.sequence + " counter=" + active.oldCounter +
@@ -779,7 +919,8 @@ public final class DsActivity extends Activity {
     private String loadE4Game(byte[] bytes, String romSha) {
         if (!BuildConfig.E4_SLICE || e4Bridge == null || !e4Switching ||
                 !E4SdBridge.allowlistedPackage(getPackageName(),
-                        BuildConfig.E4_EXPECTED_PACKAGE, BuildConfig.E4B_JOURNEY))
+                        BuildConfig.E4_EXPECTED_PACKAGE, BuildConfig.E4B_JOURNEY,
+                        BuildConfig.E4C_HISTORY))
             return "E4 package gate failed";
         try {
             if (BuildConfig.E4B_JOURNEY && e4DenyBetaOnce &&
@@ -789,7 +930,18 @@ public final class DsActivity extends Activity {
                 E4JourneyEvidence.record(this, "BETA_ALLOCATION_REFUSED_ONCE no-new-image");
                 return "NOT_COMMITTED: bounded simulated Beta capacity denial; last verified game preserved";
             }
-            e4Active = e4Bridge.prepare(romSha);
+            if (BuildConfig.E4C_HISTORY) {
+                String branch = e4CRequestedBranch;
+                if (e4CAction == E4CAction.FORK_CANONICAL)
+                    branch = e4Bridge.forkCanonical(romSha);
+                else if (e4CAction == E4CAction.RESTORE)
+                    branch = e4Bridge.restoreAsNewBranch(romSha, e4CRequestedBackup);
+                else if (e4CAction == E4CAction.EXPORT) {
+                    VirtualSdBackupStore.Snapshot backup = e4Bridge.export(romSha, branch);
+                    android.util.Log.i("PlumpE4C", "E4C_VERIFIED_BACKUP " + backup.id);
+                }
+                e4Active = e4Bridge.prepare(romSha, branch);
+            } else e4Active = e4Bridge.prepare(romSha);
             // Reuse the normal two-screen renderer/audio/touch host, but only
             // mount the new immutable-store working image in the E3F core.
             retireCoreWithoutSave();
@@ -846,11 +998,13 @@ public final class DsActivity extends Activity {
             android.util.Log.i("PlumpE4B", "E4B_COMMITTED " + e4LastOutcome +
                     " nativeDldiWrites=" + fields[11] + " sha256=" + result.generation.imageSha256);
         E4JourneyEvidence.record(this, "COMMITTED game=" + e4GameName(active.romSha) +
+                " branch=" + active.branchId +
                 " seq=" + result.generation.sequence + " counter=" + (active.oldCounter + 1) +
                 " dldiWrites=" + fields[11] + " sectorsWritten=" + fields[7] +
                 " imageSha256=" + result.generation.imageSha256);
         e4Update(new E4JourneyStatus(E4JourneyStatus.State.COMMITTED,
-                e4GameName(active.romSha), result.generation.sequence,
+                BuildConfig.E4C_HISTORY ? e4GameLabel(active.romSha, active.branchId) :
+                        e4GameName(active.romSha), result.generation.sequence,
                 active.oldCounter + 1, null));
         e4Active = null;
     }

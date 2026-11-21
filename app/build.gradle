@@ -45,6 +45,7 @@ android {
         buildConfigField 'boolean', 'E3_TEST', 'false'
         buildConfigField 'boolean', 'E4_SLICE', 'false'
         buildConfigField 'boolean', 'E4B_JOURNEY', 'false'
+        buildConfigField 'boolean', 'E4C_HISTORY', 'false'
         buildConfigField 'String', 'E4_EXPECTED_PACKAGE', '""'
         buildConfigField 'String', 'E4_CORE_SHA256', '""'
         buildConfigField 'String', 'E4_BASELINE_SHA256', '""'
@@ -128,6 +129,19 @@ android {
             buildConfigField 'String', 'E4_BASELINE_SHA256', '"' + verifiedE3BaselineSha + '"'
             externalNativeBuild { cmake { cppFlags '-DPLUMP_E3_DLDI_TEST=1' } }
         }
+        // E4C is a new, explicitly isolated package; archived E4A/B remain untouched.
+        e4history {
+            dimension 'mode'
+            applicationId 'dev.plump.emulator.e4history'
+            versionNameSuffix '-e4c-offline-branches'
+            buildConfigField 'boolean', 'E4_SLICE', 'true'
+            buildConfigField 'boolean', 'E4B_JOURNEY', 'true'
+            buildConfigField 'boolean', 'E4C_HISTORY', 'true'
+            buildConfigField 'String', 'E4_EXPECTED_PACKAGE', '"dev.plump.emulator.e4history"'
+            buildConfigField 'String', 'E4_CORE_SHA256', '"' + verifiedE4CoreSha + '"'
+            buildConfigField 'String', 'E4_BASELINE_SHA256', '"' + verifiedE3BaselineSha + '"'
+            externalNativeBuild { cmake { cppFlags '-DPLUMP_E3_DLDI_TEST=1' } }
+        }
     }
     // The existing accepted production core files never change or get
     // overwritten. The experimental flavor uses a separately verified,
@@ -154,6 +168,10 @@ android {
             assets.srcDirs = ['build/e4slice-core/assets']
         }
         e4journey {
+            jniLibs.srcDirs = ['build/e4slice-core/jniLibs']
+            assets.srcDirs = ['build/e4slice-core/assets']
+        }
+        e4history {
             jniLibs.srcDirs = ['build/e4slice-core/jniLibs']
             assets.srcDirs = ['build/e4slice-core/assets']
         }
@@ -337,6 +355,12 @@ tasks.configureEach {
             name == 'mergeE4journeyReleaseJniLibFolders' ||
             name == 'mergeE4journeyDebugAssets' ||
             name == 'mergeE4journeyReleaseAssets') {
+        dependsOn tasks.named('verifyAndStageE4SliceInputs')
+    }
+    if (name == 'mergeE4historyDebugJniLibFolders' ||
+            name == 'mergeE4historyReleaseJniLibFolders' ||
+            name == 'mergeE4historyDebugAssets' ||
+            name == 'mergeE4historyReleaseAssets') {
         dependsOn tasks.named('verifyAndStageE4SliceInputs')
     }
 }

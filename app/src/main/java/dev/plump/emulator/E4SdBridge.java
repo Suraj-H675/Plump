@@ -23,6 +23,8 @@ import java.nio.file.StandardOpenOption;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.Arrays;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
 import java.util.UUID;
 import java.util.zip.GZIPInputStream;
@@ -35,9 +37,14 @@ import java.util.zip.GZIPInputStream;
 final class E4SdBridge {
     static final String E4A_PACKAGE = "dev.plump.emulator.e4slice";
     static final String E4B_PACKAGE = "dev.plump.emulator.e4journey";
+    static final String E4C_PACKAGE = "dev.plump.emulator.e4history";
     static boolean allowlistedPackage(String packageName, String expected, boolean e4b) {
+        return allowlistedPackage(packageName, expected, e4b, false);
+    }
+    static boolean allowlistedPackage(String packageName, String expected, boolean e4b, boolean e4c) {
         return expected != null && expected.equals(packageName) &&
-                (e4b ? E4B_PACKAGE.equals(packageName) : E4A_PACKAGE.equals(packageName));
+                (e4c ? E4C_PACKAGE.equals(packageName) :
+                        e4b ? E4B_PACKAGE.equals(packageName) : E4A_PACKAGE.equals(packageName));
     }
     static final long IMAGE_BYTES = VirtualSdFat16Validator.IMAGE_BYTES;
     static final long FREE_FLOOR = (2L * 1024 + 768) * 1024 * 1024;
@@ -67,17 +74,19 @@ final class E4SdBridge {
         final long oldCounter;
         final int romId;
         final String romSha;
+        final String branchId;
         final Probe probe;
 
         Prepared(VirtualSdGenerationStore store, VirtualSdGenerationStore.WorkingSession working,
                  VirtualSdGenerationStore.Generation previous, long oldCounter,
-                 int romId, String romSha, Probe probe) {
+                 int romId, String romSha, String branchId, Probe probe) {
             this.store = store;
             this.working = working;
             this.previous = previous;
             this.oldCounter = oldCounter;
             this.romId = romId;
             this.romSha = romSha;
+            this.branchId = branchId;
             this.probe = probe;
         }
 
@@ -121,7 +130,8 @@ final class E4SdBridge {
     E4SdBridge(Context context) throws IOException {
         app = context.getApplicationContext();
         if (!BuildConfig.E4_SLICE || !allowlistedPackage(app.getPackageName(),
-                BuildConfig.E4_EXPECTED_PACKAGE, BuildConfig.E4B_JOURNEY) ||
+                BuildConfig.E4_EXPECTED_PACKAGE, BuildConfig.E4B_JOURNEY,
+                BuildConfig.E4C_HISTORY) ||
                 !BuildConfig.E4_CORE_SHA256.matches("[0-9a-f]{64}") ||
                 !BuildConfig.E4_BASELINE_SHA256.matches("[0-9a-f]{64}"))
             throw new IOException("E4A storage is restricted to the disposable CC0 test package");
@@ -196,17 +206,54 @@ final class E4SdBridge {
     }
 
     synchronized Prepared prepare(String romSha) throws IOException {
+        return prepare(romSha, "canonical");
+    }
+
+    synchronized Prepared prepare(String romSha, String branchId) throws IOException {
         int romId;
         if (E3DiagnosticFatRecord.ROM_SHA256.equals(romSha)) romId = E3DiagnosticFatRecord.ROM_ID;
         else if (E3DiagnosticFatRecord.BETA_ROM_SHA256.equals(romSha)) romId = E3DiagnosticFatRecord.BETA_ROM_ID;
         else throw new IOException("E4A refuses every ROM except the two pinned CC0 fixtures");
         Probe proved = probeAllocation(); // Mandatory before the first full-size allocation.
         Path seed = ensureSeed();
-        CheckpointStore.Identity identity = new CheckpointStore.Identity("ds", romSha,
-                "melondsds-libretro", CORE_REV, FRONTEND_REV, BuildConfig.E4_CORE_SHA256,
-                Build.SUPPORTED_ABIS[0], 1);
-        Path canonical = root.resolve("rom-" + romSha).resolve("canonical");
+        Path canonical = branchRoot(romSha, branchId);
+        if (!"canonical".equals(branchId) && !Files.isDirectory(canonical, LinkOption.NOFOLLOW_LINKS))
+            throw new IOException("E4C branch must be explicitly created or restored before gameplay");
         Files.createDirectories(canonical);
+        VirtualSdGenerationStore store = newStore(romSha, branchId, proved);
+        VirtualSdGenerationStore.Generation head = store.currentForWrite();
+        if (head == null) {
+            if (!"canonical".equals(branchId))
+                throw new IOException("An empty historical branch may never fall back to the canonical seed");
+            requireBudget(IMAGE_BYTES);
+            VirtualSdGenerationStore.TransactionResult result = store.initializeTransaction(seed,
+                    "none", "none", UUID.randomUUID().toString(), VirtualSdGenerationStore.NO_CANCELLATION);
+            if (result.outcome != VirtualSdGenerationStore.Outcome.COMMITTED ||
+                    !result.cleanupResolved || result.generation == null)
+                throw new IOException("E4A baseline " + result.outcome + " (cleanup=" +
+                        result.cleanupResolved + ")", result.failure);
+            head = result.generation;
+        }
+        if (head.sequence > 3 && !BuildConfig.E4B_JOURNEY)
+            throw new IOException("E4A per-game generation cap reached; preserve existing saves");
+        E3DiagnosticFatRecord.Record old = E3DiagnosticFatRecord.read(head.imageFile,
+                head.sequence > 1, romId);
+        requireBudget(IMAGE_BYTES);
+        VirtualSdGenerationStore.WorkingSession working = store.openSession();
+        Log.i(TAG, "E4A_COLD_HEAD rom=" + (romId == E3DiagnosticFatRecord.ROM_ID ? "ALPHA" : "BETA") +
+                " seq=" + head.sequence + " counter=" + old.counter +
+                " workingSha=verified priorSha=" + head.imageSha256);
+        E4JourneyEvidence.record(app, "COLD_READBACK game=" +
+                (romId == E3DiagnosticFatRecord.ROM_ID ? "ALPHA" : "BETA") +
+                " branch=" + branchId + " seq=" + head.sequence + " counter=" + old.counter +
+                " sha256=" + head.imageSha256);
+        return new Prepared(store, working, head, old.counter, romId, romSha, branchId, proved);
+    }
+
+    private VirtualSdGenerationStore newStore(String romSha, String branchId, Probe proved)
+            throws IOException {
+        CheckpointStore.Identity identity = identity(romSha);
+        Path canonical = branchRoot(romSha, branchId);
         StorageCapacity capacity = StorageCapacity.withAllocationPreflight(
                 path -> usableAfterFloor(path), path -> allocatableAfterFloor(path));
         VirtualSdGenerationStore.ImageAllocation allocator = (dest, length) -> {
@@ -232,34 +279,176 @@ final class E4SdBridge {
             Log.i(TAG, "E4A_NEW_IMAGE_ALLOCATED bytes=" + length + " fdIdentity=verified");
             return true;
         };
-        VirtualSdGenerationStore store = new VirtualSdGenerationStore(canonical,
-                identity, "canonical", IMAGE_BYTES, E4SdBridge::syncDirectory,
+        return new VirtualSdGenerationStore(canonical,
+                identity, branchId, IMAGE_BYTES, E4SdBridge::syncDirectory,
                 new VirtualSdFat16Validator(), point -> { }, capacity, allocator);
-        VirtualSdGenerationStore.Generation head = store.currentForWrite();
-        if (head == null) {
-            requireBudget(IMAGE_BYTES);
-            VirtualSdGenerationStore.TransactionResult result = store.initializeTransaction(seed,
-                    "none", "none", UUID.randomUUID().toString(), VirtualSdGenerationStore.NO_CANCELLATION);
-            if (result.outcome != VirtualSdGenerationStore.Outcome.COMMITTED ||
-                    !result.cleanupResolved || result.generation == null)
-                throw new IOException("E4A baseline " + result.outcome + " (cleanup=" +
-                        result.cleanupResolved + ")", result.failure);
-            head = result.generation;
+    }
+
+    private CheckpointStore.Identity identity(String romSha) throws IOException {
+        if (!E3DiagnosticFatRecord.ROM_SHA256.equals(romSha) &&
+                !E3DiagnosticFatRecord.BETA_ROM_SHA256.equals(romSha))
+            throw new IOException("Unknown CC0 ROM identity");
+        return new CheckpointStore.Identity("ds", romSha,
+                "melondsds-libretro", CORE_REV, FRONTEND_REV, BuildConfig.E4_CORE_SHA256,
+                Build.SUPPORTED_ABIS[0], 1);
+    }
+
+    private Path branchRoot(String romSha, String branchId) throws IOException {
+        identity(romSha);
+        if ("canonical".equals(branchId)) return root.resolve("rom-" + romSha).resolve("canonical");
+        try {
+            if (branchId == null || !UUID.fromString(branchId).toString().equals(branchId))
+                throw new IOException("Invalid DS virtual-SD branch selector");
+        } catch (IllegalArgumentException invalid) {
+            throw new IOException("Invalid DS virtual-SD branch UUID", invalid);
         }
-        if (head.sequence > 3 && !BuildConfig.E4B_JOURNEY)
-            throw new IOException("E4A per-game generation cap reached; preserve existing saves");
-        E3DiagnosticFatRecord.Record old = E3DiagnosticFatRecord.read(head.imageFile,
-                head.sequence > 1, romId);
+        if (!BuildConfig.E4C_HISTORY) throw new IOException("Historical DLDI branches are disabled");
+        return root.resolve("rom-" + romSha).resolve("branches").resolve("branch-" + branchId);
+    }
+
+    private VirtualSdBackupStore backups(String romSha) throws IOException {
+        identity(romSha);
+        return new VirtualSdBackupStore(root.resolve("rom-" + romSha).resolve("exports"),
+                E4SdBridge::syncDirectory,
+                new VirtualSdFat16Validator(), IMAGE_BYTES, VirtualSdBackupStore.NO_FAULT);
+    }
+
+    /** Fork only a verified canonical HEAD, never an emulator state or live writer. */
+    synchronized String forkCanonical(String romSha) throws IOException {
+        if (!BuildConfig.E4C_HISTORY) throw new IOException("E4C-only branch operation");
+        Probe proved = probeAllocation();
+        Path canonical = branchRoot(romSha, "canonical");
+        if (!Files.isDirectory(canonical, LinkOption.NOFOLLOW_LINKS))
+            throw new IOException("Canonical save has not been initialized");
+        VirtualSdGenerationStore.Generation parent = newStore(romSha, "canonical", proved).currentForWrite();
+        if (parent == null) throw new IOException("Missing verified canonical generation");
         requireBudget(IMAGE_BYTES);
-        VirtualSdGenerationStore.WorkingSession working = store.openSession();
-        Log.i(TAG, "E4A_COLD_HEAD rom=" + (romId == E3DiagnosticFatRecord.ROM_ID ? "ALPHA" : "BETA") +
-                " seq=" + head.sequence + " counter=" + old.counter +
-                " workingSha=verified priorSha=" + head.imageSha256);
-        E4JourneyEvidence.record(app, "COLD_READBACK game=" +
-                (romId == E3DiagnosticFatRecord.ROM_ID ? "ALPHA" : "BETA") +
-                " seq=" + head.sequence + " counter=" + old.counter +
-                " sha256=" + head.imageSha256);
-        return new Prepared(store, working, head, old.counter, romId, romSha, proved);
+        String branch = UUID.randomUUID().toString();
+        Path target = branchRoot(romSha, branch);
+        if (Files.exists(target, LinkOption.NOFOLLOW_LINKS))
+            throw new IOException("New branch identity unexpectedly already exists");
+        boolean branchDirectoryExisted = Files.isDirectory(target.getParent(), LinkOption.NOFOLLOW_LINKS);
+        Files.createDirectories(target.getParent());
+        if (!branchDirectoryExisted) syncDirectory(target.getParent().getParent());
+        VirtualSdGenerationStore.TransactionResult created = newStore(romSha, branch, proved)
+                .initializeTransaction(parent.imageFile, "canonical", parent.id,
+                        UUID.randomUUID().toString(), VirtualSdGenerationStore.NO_CANCELLATION);
+        if (created.outcome != VirtualSdGenerationStore.Outcome.COMMITTED ||
+                !created.cleanupResolved || created.generation == null ||
+                !parent.imageSha256.equals(created.generation.imageSha256))
+            throw new IOException("Fork was not durably committed; branch requires recovery: " +
+                    created.outcome + " cleanup=" + created.cleanupResolved, created.failure);
+        E4JourneyEvidence.record(app, "FORK_BRANCH id=" + branch + " parent=canonical:" +
+                parent.id + " parentSha256=" + parent.imageSha256);
+        return branch;
+    }
+
+    synchronized VirtualSdBackupStore.Snapshot export(String romSha, String branch) throws IOException {
+        if (!BuildConfig.E4C_HISTORY) throw new IOException("E4C-only export");
+        requireBudget(IMAGE_BYTES);
+        VirtualSdBackupStore.Snapshot verified = backups(romSha).export(
+                newStore(romSha, branch, probeAllocation()), identity(romSha), branch);
+        E4JourneyEvidence.record(app, "BACKUP_VERIFIED id=" + verified.id +
+                " branch=" + branch + " sourceSeq=" + verified.sourceSequence +
+                " sha256=" + verified.imageSha256);
+        return verified;
+    }
+
+    synchronized List<String> branchIds(String romSha) throws IOException {
+        Path parent = branchRoot(romSha, "canonical").getParent().resolve("branches");
+        List<String> result = new ArrayList<>();
+        if (!Files.exists(parent, LinkOption.NOFOLLOW_LINKS)) return result;
+        if (Files.isSymbolicLink(parent) || !Files.isDirectory(parent, LinkOption.NOFOLLOW_LINKS))
+            throw new IOException("Untrusted branch directory");
+        try (java.nio.file.DirectoryStream<Path> paths = Files.newDirectoryStream(parent)) {
+            for (Path path : paths) {
+                if (Files.isSymbolicLink(path) || !Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS) ||
+                        !path.getFileName().toString().startsWith("branch-"))
+                    throw new IOException("Unrecognized branch directory; no automatic mutation");
+                String id = path.getFileName().toString().substring(7);
+                branchRoot(romSha, id); // Validates exact UUID and package gate.
+                result.add(id);
+            }
+        }
+        java.util.Collections.sort(result);
+        return result;
+    }
+
+    synchronized List<String> backupIds(String romSha) throws IOException {
+        if (!BuildConfig.E4C_HISTORY) throw new IOException("E4C-only backup enumeration");
+        Path exports = root.resolve("rom-" + romSha).resolve("exports");
+        List<String> result = new ArrayList<>();
+        if (!Files.exists(exports, LinkOption.NOFOLLOW_LINKS)) return result;
+        if (Files.isSymbolicLink(exports) || !Files.isDirectory(exports, LinkOption.NOFOLLOW_LINKS))
+            throw new IOException("Untrusted export directory");
+        try (java.nio.file.DirectoryStream<Path> entries = Files.newDirectoryStream(exports)) {
+            for (Path entry : entries) {
+                String name = entry.getFileName().toString();
+                if (name.startsWith(".stage-")) continue; // Never report interrupted exports as complete.
+                if (!name.startsWith("backup-") || Files.isSymbolicLink(entry))
+                    throw new IOException("Unexpected backup entry requires manual review");
+                backups(romSha).verify(entry, identity(romSha));
+                result.add(name.substring(7));
+            }
+        }
+        java.util.Collections.sort(result);
+        return result;
+    }
+
+    synchronized String restoreAsNewBranch(String romSha, String backupId) throws IOException {
+        if (!BuildConfig.E4C_HISTORY) throw new IOException("E4C-only restore");
+        String uuid = canonicalUuid(backupId);
+        Path source = root.resolve("rom-" + romSha).resolve("exports").resolve("backup-" + uuid);
+        VirtualSdBackupStore archive = backups(romSha);
+        VirtualSdBackupStore.Snapshot verified = archive.verify(source, identity(romSha));
+        requireBudget(IMAGE_BYTES);
+        String branch = UUID.randomUUID().toString();
+        Path target = branchRoot(romSha, branch);
+        if (Files.exists(target, LinkOption.NOFOLLOW_LINKS))
+            throw new IOException("Restore destination already exists");
+        boolean branchDirectoryExisted = Files.isDirectory(target.getParent(), LinkOption.NOFOLLOW_LINKS);
+        Files.createDirectories(target.getParent());
+        if (!branchDirectoryExisted) syncDirectory(target.getParent().getParent());
+        VirtualSdGenerationStore.Generation recovered = archive.restoreIntoNewBranch(source,
+                identity(romSha), branch, newStore(romSha, branch, probeAllocation()));
+        if (!recovered.imageSha256.equals(verified.imageSha256))
+            throw new IOException("Restored native image digest differs from exported source");
+        E4JourneyEvidence.record(app, "RESTORE_VERIFIED branch=" + branch +
+                " backup=" + uuid + " sourceBranch=" + verified.sourceBranchId +
+                " sourceGeneration=" + verified.sourceGenerationId +
+                " sha256=" + recovered.imageSha256);
+        return branch;
+    }
+
+    /** Device-only negative compatibility check. Does not create a destination or mutate a backup. */
+    synchronized boolean rejectOtherRomBackup(String romSha, String backupId) throws IOException {
+        if (!BuildConfig.E4C_HISTORY) throw new IOException("E4C-only compatibility test");
+        String other = E3DiagnosticFatRecord.ROM_SHA256.equals(romSha) ?
+                E3DiagnosticFatRecord.BETA_ROM_SHA256 : E3DiagnosticFatRecord.ROM_SHA256;
+        try {
+            backups(romSha).verify(root.resolve("rom-" + romSha).resolve("exports")
+                    .resolve("backup-" + canonicalUuid(backupId)), identity(other));
+        } catch (IOException rejected) {
+            E4JourneyEvidence.record(app, "INCOMPATIBLE_RESTORE_REJECTED sourceRom=" + romSha +
+                    " otherRom=" + other + " no-target-created");
+            return true;
+        }
+        throw new IOException("Wrong-ROM backup was unexpectedly accepted");
+    }
+
+    synchronized VirtualSdRetentionPlanner.Plan retentionDryRun(String romSha) throws IOException {
+        if (!BuildConfig.E4C_HISTORY) throw new IOException("E4C-only retention planner");
+        return VirtualSdRetentionPlanner.inspect(branchRoot(romSha, "canonical").getParent());
+    }
+
+    private static String canonicalUuid(String id) throws IOException {
+        try {
+            if (id == null || !UUID.fromString(id).toString().equals(id))
+                throw new IOException("Invalid backup UUID");
+            return id;
+        } catch (IllegalArgumentException invalid) {
+            throw new IOException("Invalid backup UUID", invalid);
+        }
     }
 
     private Path ensureSeed() throws IOException {
@@ -313,13 +502,17 @@ final class E4SdBridge {
                          path.getFileName().toString().startsWith("seed-"))) images++;
             }
         }
-        if (!permitsImageCount(images, newBytes >= IMAGE_BYTES))
+        if (!permitsImageCount(images, newBytes >= IMAGE_BYTES,
+                BuildConfig.E4C_HISTORY ? 16 : MAX_IMAGES))
             throw new IOException("E4A bounded image-count cap reached; no historical files were removed");
     }
 
     /** Prospective admission counts the image once; allocation sees its empty inode already. */
     static boolean permitsImageCount(int existingImages, boolean addingNewImage) {
-        return existingImages >= 0 && existingImages <= MAX_IMAGES - (addingNewImage ? 1 : 0);
+        return permitsImageCount(existingImages, addingNewImage, MAX_IMAGES);
+    }
+    static boolean permitsImageCount(int existingImages, boolean addingNewImage, int cap) {
+        return cap > 0 && existingImages >= 0 && existingImages <= cap - (addingNewImage ? 1 : 0);
     }
 
     private long freeBytes() { return new StatFs(root.toString()).getAvailableBytes(); }
