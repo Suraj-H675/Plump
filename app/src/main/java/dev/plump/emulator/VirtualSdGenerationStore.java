@@ -85,6 +85,20 @@ final class VirtualSdGenerationStore {
         void validate(Path image) throws IOException;
     }
 
+    interface ImageAllocation {
+        /**
+         * Invoked only after CREATE_NEW opens an empty destination and before copying.
+         * Return true only if the destination's full final length was allocated;
+         * false means unsupported/no allocation and must leave it empty.
+         * Never replace, rename, unlink, or write data into the destination.
+         * A platform implementation may reopen this app-private path without
+         * following symlinks to obtain a file descriptor for allocation.
+         */
+        boolean allocateNewFile(Path destination, long imageBytes) throws IOException;
+    }
+
+    private static final ImageAllocation NO_ALLOCATION = (destination, imageBytes) -> false;
+
     interface FaultInjector {
         void hit(FaultPoint point) throws IOException;
     }
@@ -310,6 +324,7 @@ final class VirtualSdGenerationStore {
     private final ImageValidator imageValidator;
     private final FaultInjector faultInjector;
     private final StorageCapacity capacity;
+    private final ImageAllocation imageAllocation;
     private LockLease recoveryLease;
     private WorkingSession recoverySession;
     private TransactionIdentity recoveryIdentity;
@@ -325,13 +340,22 @@ final class VirtualSdGenerationStore {
                              long maxImageBytes, DirectorySync directorySync,
                              ImageValidator imageValidator, FaultInjector faultInjector,
                              StorageCapacity capacity) {
+        this(root, identity, branchId, maxImageBytes, directorySync, imageValidator,
+                faultInjector, capacity, NO_ALLOCATION);
+    }
+
+    VirtualSdGenerationStore(Path root, CheckpointStore.Identity identity, String branchId,
+                             long maxImageBytes, DirectorySync directorySync,
+                             ImageValidator imageValidator, FaultInjector faultInjector,
+                             StorageCapacity capacity, ImageAllocation imageAllocation) {
         if (identity == null || !"ds".equals(identity.console))
             throw new IllegalArgumentException("Virtual SD generations require a DS identity");
         if (branchId == null || !("canonical".equals(branchId) || isUuid(branchId)))
             throw new IllegalArgumentException("Invalid virtual-SD branch identity");
         if (maxImageBytes < 512 || maxImageBytes % 512 != 0)
             throw new IllegalArgumentException("Invalid bounded virtual-SD image size");
-        if (directorySync == null || imageValidator == null || faultInjector == null || capacity == null)
+        if (directorySync == null || imageValidator == null || faultInjector == null ||
+                capacity == null || imageAllocation == null)
             throw new IllegalArgumentException("Virtual-SD durability collaborators are required");
         this.root = root.toAbsolutePath().normalize();
         this.generationsDirectory = this.root.resolve("generations");
@@ -344,6 +368,7 @@ final class VirtualSdGenerationStore {
         this.imageValidator = imageValidator;
         this.faultInjector = faultInjector;
         this.capacity = capacity;
+        this.imageAllocation = imageAllocation;
     }
 
     synchronized Generation initialize(Path preformattedImage) throws IOException {
@@ -401,7 +426,7 @@ final class VirtualSdGenerationStore {
             Path image = stage.resolve(IMAGE_RELATIVE);
             Files.createDirectories(image.getParent());
             faultInjector.hit(FaultPoint.BEFORE_BOOTSTRAP_IMAGE_COPY);
-            copyAndForce(source, image, control);
+            copyAndForce(source, image, control, imageAllocation);
             control.checkCancellation();
             imageValidator.validate(image);
             faultInjector.hit(FaultPoint.AFTER_BOOTSTRAP_IMAGE_FORCE);
@@ -519,7 +544,7 @@ final class VirtualSdGenerationStore {
             Path image = directory.resolve(IMAGE_RELATIVE);
             Files.createDirectories(image.getParent());
             faultInjector.hit(FaultPoint.BEFORE_WORKING_IMAGE_COPY);
-            copyAndForce(base.imageFile, image, control);
+            copyAndForce(base.imageFile, image, control, imageAllocation);
             if (!base.imageSha256.equals(sha256(image, control)))
                 throw new IOException("Working virtual-SD copy failed independent readback");
             control.checkCancellation();
@@ -1485,15 +1510,28 @@ final class VirtualSdGenerationStore {
     }
 
     private static void copyAndForce(Path source, Path destination) throws IOException {
-        copyAndForce(source, destination, NO_CANCELLATION);
+        copyAndForce(source, destination, NO_CANCELLATION, NO_ALLOCATION);
     }
 
     private static void copyAndForce(Path source, Path destination,
-                                     TransactionControl control) throws IOException {
+                                     TransactionControl control, ImageAllocation allocation) throws IOException {
         requireRegularFile(source);
         try (FileChannel input = FileChannel.open(source, StandardOpenOption.READ);
              FileChannel output = FileChannel.open(destination, StandardOpenOption.CREATE_NEW,
                      StandardOpenOption.WRITE)) {
+            control.checkCancellation();
+            long imageBytes = input.size();
+            boolean allocated;
+            try {
+                allocated = allocation.allocateNewFile(destination, imageBytes);
+            } catch (RuntimeException platformFailure) {
+                throw new IOException("Virtual-SD file allocation failed", platformFailure);
+            }
+            long destinationBytes = output.size();
+            if (destinationBytes != (allocated ? imageBytes : 0))
+                throw new IOException("Virtual-SD allocation must preserve the exact new-file length");
+            control.checkCancellation();
+            output.position(0);
             ByteBuffer buffer = ByteBuffer.allocate(64 * 1024);
             while (true) {
                 control.checkCancellation();
