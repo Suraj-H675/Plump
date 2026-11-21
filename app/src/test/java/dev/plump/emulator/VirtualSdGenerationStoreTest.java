@@ -7,12 +7,14 @@ import org.junit.rules.TemporaryFolder;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
+import java.nio.file.FileSystemException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.Arrays;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.Assert.*;
@@ -638,6 +640,255 @@ public final class VirtualSdGenerationStoreTest {
             assertEquals(first.imageSha256, sha(session.imageFile));
         }
         assertEquals(first.id, store.current().id);
+    }
+
+    @Test public void allocationFailureMidBootstrapCopyCannotCreateAnAuthoritativeGeneration() throws Exception {
+        Path root = temporary.newFolder().toPath();
+        Path storeRoot = root.resolve("canonical");
+        Path source = createImage(root.resolve("baseline.img"), 64);
+        String sourceSha = sha(source);
+        AtomicInteger admitted = new AtomicInteger();
+        StorageCapacity capacity = StorageCapacity.withAllocationPreflight(
+                path -> { admitted.incrementAndGet(); return 4 * IMAGE_BYTES; },
+                path -> 4 * IMAGE_BYTES);
+        VirtualSdGenerationStore store = storeWithCapacity(storeRoot, ignored -> { }, capacity);
+        IOException full = simulatedAllocationFailure();
+        AtomicInteger checks = new AtomicInteger();
+        String candidateId = UUID.randomUUID().toString();
+
+        VirtualSdGenerationStore.TransactionResult failed = store.initializeTransaction(source,
+                "none", "none", candidateId, failDuringCopy(checks, 9, full));
+
+        assertEquals(1, admitted.get());
+        assertSame(full, failed.failure);
+        assertEquals(VirtualSdGenerationStore.Outcome.NOT_COMMITTED, failed.outcome);
+        assertTrue(failed.cleanupResolved);
+        assertFalse(failed.headRenameAttempted);
+        assertNull(failed.generation);
+        assertNull(store.currentForWrite());
+        assertEquals(sourceSha, sha(source));
+        assertFalse(Files.exists(storeRoot.resolve("HEAD.0")));
+        assertFalse(Files.exists(storeRoot.resolve("HEAD.1")));
+        assertFalse(Files.exists(storeRoot.resolve("PENDING_TRANSACTION.vsd")));
+        assertEquals(0, countChildren(storeRoot.resolve("generations")));
+        assertPartialImage(storeRoot.resolve("quarantine/bootstrap-stage-" + candidateId)
+                .resolve(VirtualSdGenerationStore.IMAGE_RELATIVE));
+
+        VirtualSdGenerationStore cold = storeWithCapacity(storeRoot, ignored -> { }, capacity);
+        assertEquals(VirtualSdGenerationStore.Outcome.NO_PENDING,
+                cold.reconcilePendingStrict().outcome);
+        assertNull(cold.currentForWrite());
+        assertEquals(1, cold.initialize(source).sequence);
+    }
+
+    @Test public void allocationFailureMidWorkingCopyKeepsLastGoodHeadThroughColdRestart() throws Exception {
+        Path root = temporary.newFolder().toPath();
+        Path storeRoot = root.resolve("canonical");
+        AtomicInteger admitted = new AtomicInteger();
+        StorageCapacity capacity = StorageCapacity.withAllocationPreflight(
+                path -> { admitted.incrementAndGet(); return 4 * IMAGE_BYTES; },
+                path -> 4 * IMAGE_BYTES);
+        VirtualSdGenerationStore store = storeWithCapacity(storeRoot, ignored -> { }, capacity);
+        VirtualSdGenerationStore.Generation first = store.initialize(createImage(root.resolve("base.img"), 65));
+        String originalSha = sha(first.imageFile);
+        byte[] originalHead = Files.readAllBytes(storeRoot.resolve("HEAD.1"));
+        AtomicInteger checks = new AtomicInteger();
+        IOException full = simulatedAllocationFailure();
+
+        IOException thrown = assertThrows(IOException.class,
+                () -> store.openSession(failDuringCopy(checks, 9, full)));
+
+        assertSame(full, thrown);
+        assertEquals(2, admitted.get());
+        assertEquals(first.id, store.currentForWrite().id);
+        assertEquals(originalSha, sha(first.imageFile));
+        assertArrayEquals(originalHead, Files.readAllBytes(storeRoot.resolve("HEAD.1")));
+        assertFalse(Files.exists(storeRoot.resolve("HEAD.0")));
+        assertFalse(Files.exists(storeRoot.resolve("PENDING_TRANSACTION.vsd")));
+        assertEquals(1, countChildren(storeRoot.resolve("generations")));
+        assertEquals(0, countChildren(storeRoot.resolve("working")));
+        assertEquals(1, countChildren(storeRoot.resolve("quarantine")));
+        try (var entries = Files.list(storeRoot.resolve("quarantine"))) {
+            Path partial = entries.findFirst().orElseThrow().resolve(VirtualSdGenerationStore.IMAGE_RELATIVE);
+            assertPartialImage(partial);
+        }
+
+        VirtualSdGenerationStore cold = storeWithCapacity(storeRoot, ignored -> { }, capacity);
+        assertEquals(VirtualSdGenerationStore.Outcome.NO_PENDING,
+                cold.reconcilePendingStrict().outcome);
+        assertEquals(first.id, cold.currentForWrite().id);
+        try (VirtualSdGenerationStore.WorkingSession next = cold.openSession()) {
+            assertEquals(originalSha, sha(next.imageFile));
+        }
+    }
+
+    @Test public void allocationFailuresAcrossCommitStagingNeverPublishOrAcknowledgeSuccess() throws Exception {
+        Path root = temporary.newFolder().toPath();
+        Path storeRoot = root.resolve("canonical");
+        AtomicReference<VirtualSdGenerationStore.FaultPoint> failAt = new AtomicReference<>();
+        IOException full = simulatedAllocationFailure();
+        VirtualSdGenerationStore store = store(storeRoot, "canonical", point -> {
+            if (failAt.compareAndSet(point, null)) throw full;
+        });
+        VirtualSdGenerationStore.Generation first = store.initialize(createImage(root.resolve("base.img"), 66));
+        String originalSha = sha(first.imageFile);
+        byte[] originalHead = Files.readAllBytes(storeRoot.resolve("HEAD.1"));
+        VirtualSdGenerationStore.FaultPoint[] stages = {
+                VirtualSdGenerationStore.FaultPoint.AFTER_COMMIT_IMAGE_FORCE,
+                VirtualSdGenerationStore.FaultPoint.AFTER_MANIFEST_FORCE,
+                VirtualSdGenerationStore.FaultPoint.BEFORE_GENERATION_RENAME,
+                VirtualSdGenerationStore.FaultPoint.AFTER_GENERATION_RENAME,
+                VirtualSdGenerationStore.FaultPoint.AFTER_HEAD_FILE_FORCE
+        };
+        for (VirtualSdGenerationStore.FaultPoint stage : stages) {
+            VirtualSdGenerationStore.WorkingSession session = store.openSession();
+            writeAt(session.imageFile, 262144, (byte) (70 + stage.ordinal()));
+            failAt.set(stage);
+            AtomicReference<VirtualSdGenerationStore.Outcome> callback = new AtomicReference<>();
+            VirtualSdGenerationStore.TransactionResult result = store.commitTransaction(session,
+                    goodReceipt(), "none", UUID.randomUUID().toString(),
+                    new VirtualSdGenerationStore.TransactionControl() {
+                        @Override public void checkCancellation() { }
+                        @Override public boolean authorizePublication(String candidate) { return true; }
+                        @Override public void publicationResolved(String candidate,
+                                VirtualSdGenerationStore.Outcome outcome) { callback.set(outcome); }
+                    });
+            assertNull("injection must fire at " + stage, failAt.get());
+            assertSame(full, result.failure);
+            assertEquals(stage.toString(), VirtualSdGenerationStore.Outcome.NOT_COMMITTED, result.outcome);
+            assertTrue(stage.toString(), result.cleanupResolved);
+            assertFalse(result.headRenameAttempted);
+            assertNull(result.generation);
+            if (result.identity != null)
+                assertEquals(VirtualSdGenerationStore.Outcome.NOT_COMMITTED, callback.get());
+            assertEquals(first.id, store.currentForWrite().id);
+            assertEquals(originalSha, sha(first.imageFile));
+            assertArrayEquals(originalHead, Files.readAllBytes(storeRoot.resolve("HEAD.1")));
+            assertFalse(Files.exists(storeRoot.resolve("HEAD.0")));
+            assertFalse(Files.exists(storeRoot.resolve("PENDING_TRANSACTION.vsd")));
+            assertEquals(1, countChildren(storeRoot.resolve("generations")));
+        }
+        VirtualSdGenerationStore cold = store(storeRoot, "canonical", ignored -> { });
+        assertEquals(VirtualSdGenerationStore.Outcome.NO_PENDING,
+                cold.reconcilePendingStrict().outcome);
+        assertEquals(first.id, cold.currentForWrite().id);
+    }
+
+    @Test public void allocationFailureAfterHeadRenameRequiresStrictReconciliationNotFalseCommit() throws Exception {
+        Path root = temporary.newFolder().toPath();
+        Path storeRoot = root.resolve("canonical");
+        AtomicReference<VirtualSdGenerationStore.FaultPoint> failAt = new AtomicReference<>();
+        IOException full = simulatedAllocationFailure();
+        VirtualSdGenerationStore store = store(storeRoot, "canonical", point -> {
+            if (failAt.compareAndSet(point, null)) throw full;
+        });
+        VirtualSdGenerationStore.Generation first = store.initialize(createImage(root.resolve("base.img"), 67));
+        String originalSha = sha(first.imageFile);
+        VirtualSdGenerationStore.WorkingSession session = store.openSession();
+        writeAt(session.imageFile, 262144, (byte) 91);
+        failAt.set(VirtualSdGenerationStore.FaultPoint.AFTER_HEAD_RENAME);
+        VirtualSdGenerationStore.TransactionResult result = store.commitTransaction(session,
+                goodReceipt(), "none", UUID.randomUUID().toString(), VirtualSdGenerationStore.NO_CANCELLATION);
+        assertNull(failAt.get());
+        assertSame(full, result.failure);
+        assertEquals(VirtualSdGenerationStore.Outcome.RECOVERY_REQUIRED, result.outcome);
+        assertTrue(result.headRenameAttempted);
+        assertFalse(result.directorySyncConfirmed);
+        assertFalse(result.cleanupResolved);
+        assertNull(result.generation);
+        assertEquals(first.id, result.identity.expectedHeadGenerationId);
+        assertEquals(originalSha, sha(first.imageFile));
+        assertTrue(Files.exists(storeRoot.resolve("PENDING_TRANSACTION.vsd")));
+        assertThrows(IOException.class, store::openSession);
+
+        // The writer deliberately retains its lease until strict reconciliation.
+        // An unrelated in-process store cannot simulate the writer's process death.
+        VirtualSdGenerationStore.TransactionResult reconciled = store.reconcileStrict(result.identity);
+        assertEquals(VirtualSdGenerationStore.Outcome.COMMITTED, reconciled.outcome);
+        assertTrue(reconciled.cleanupResolved);
+        assertEquals(result.identity.candidateGenerationId, reconciled.generation.id);
+        assertEquals(originalSha, sha(first.imageFile));
+        assertFalse(Files.exists(storeRoot.resolve("PENDING_TRANSACTION.vsd")));
+        assertEquals(VirtualSdGenerationStore.Outcome.NO_PENDING,
+                store(storeRoot, "canonical", ignored -> { }).reconcilePendingStrict().outcome);
+    }
+
+    @Test public void persistentAllocationFailureDuringQuarantineBlocksWritesUntilReconciled() throws Exception {
+        Path root = temporary.newFolder().toPath();
+        Path storeRoot = root.resolve("canonical");
+        AtomicReference<VirtualSdGenerationStore.FaultPoint> failAt = new AtomicReference<>();
+        AtomicReference<Boolean> blockCleanupSync = new AtomicReference<>(false);
+        IOException full = simulatedAllocationFailure();
+        VirtualSdGenerationStore store = new VirtualSdGenerationStore(storeRoot, IDENTITY,
+                "canonical", IMAGE_BYTES, directory -> {
+                    if (blockCleanupSync.get() && directory.equals(storeRoot.resolve("generations")))
+                        throw full;
+                    syncDirectory(directory);
+                }, VirtualSdGenerationStoreTest::validateImage, point -> {
+                    if (failAt.compareAndSet(point, null)) {
+                        blockCleanupSync.set(true);
+                        throw full;
+                    }
+                });
+        VirtualSdGenerationStore.Generation first = store.initialize(createImage(root.resolve("base.img"), 68));
+        String originalSha = sha(first.imageFile);
+        VirtualSdGenerationStore.WorkingSession session = store.openSession();
+        writeAt(session.imageFile, 262144, (byte) 93);
+        failAt.set(VirtualSdGenerationStore.FaultPoint.BEFORE_HEAD_RENAME);
+
+        VirtualSdGenerationStore.TransactionResult result = store.commitTransaction(session,
+                goodReceipt(), "none", UUID.randomUUID().toString(), VirtualSdGenerationStore.NO_CANCELLATION);
+        assertNull(failAt.get());
+        assertEquals(VirtualSdGenerationStore.Outcome.NOT_COMMITTED, result.outcome);
+        assertFalse("failed cleanup must not be reported as resolved", result.cleanupResolved);
+        assertFalse(result.headRenameAttempted);
+        assertNull(result.generation);
+        assertSame(full, result.failure);
+        assertTrue(Files.exists(storeRoot.resolve("PENDING_TRANSACTION.vsd")));
+        assertThrows(IOException.class, store::openSession);
+        assertThrows(IOException.class, store::currentForWrite);
+        assertEquals(originalSha, sha(first.imageFile));
+        assertEquals(1, countChildren(storeRoot.resolve("generations")));
+
+        blockCleanupSync.set(false); // Simulates capacity returning; never deletes a preserved image.
+        VirtualSdGenerationStore.TransactionResult recovered = store.reconcileStrict(result.identity);
+        assertEquals(VirtualSdGenerationStore.Outcome.NOT_COMMITTED, recovered.outcome);
+        assertTrue(recovered.cleanupResolved);
+        assertEquals(first.id, store.currentForWrite().id);
+        assertEquals(originalSha, sha(first.imageFile));
+        assertFalse(Files.exists(storeRoot.resolve("HEAD.0")));
+        assertFalse(Files.exists(storeRoot.resolve("PENDING_TRANSACTION.vsd")));
+        try (VirtualSdGenerationStore.WorkingSession next = store.openSession()) {
+            assertEquals(originalSha, sha(next.imageFile));
+        }
+    }
+
+    private static VirtualSdGenerationStore storeWithCapacity(Path root,
+            VirtualSdGenerationStore.FaultInjector faults, StorageCapacity capacity) {
+        return new VirtualSdGenerationStore(root, IDENTITY, "canonical", IMAGE_BYTES,
+                VirtualSdGenerationStoreTest::syncDirectory,
+                VirtualSdGenerationStoreTest::validateImage, faults, capacity);
+    }
+
+    private static IOException simulatedAllocationFailure() {
+        return new FileSystemException("candidate-image", null, "synthetic ENOSPC after admission");
+    }
+
+    private static VirtualSdGenerationStore.TransactionControl failDuringCopy(
+            AtomicInteger checks, int failAt, IOException injected) {
+        return new VirtualSdGenerationStore.TransactionControl() {
+            @Override public void checkCancellation() throws IOException {
+                if (checks.incrementAndGet() == failAt) throw injected;
+            }
+            @Override public boolean authorizePublication(String candidate) { return true; }
+            @Override public void publicationResolved(String candidate, VirtualSdGenerationStore.Outcome outcome) { }
+        };
+    }
+
+    private static void assertPartialImage(Path image) throws IOException {
+        long bytes = Files.size(image);
+        assertTrue("partial image must contain copied data", bytes > 0);
+        assertTrue("partial image must not be complete", bytes < IMAGE_BYTES);
     }
 
     private static VirtualSdGenerationStore store(Path root, String branchId,

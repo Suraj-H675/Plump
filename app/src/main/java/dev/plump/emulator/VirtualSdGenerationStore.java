@@ -461,7 +461,7 @@ final class VirtualSdGenerationStore {
             catch (IOException cleanupFailure) {
                 cleanupResolved = false;
                 if (failure == null) failure = cleanupFailure;
-                else failure.addSuppressed(cleanupFailure);
+                else if (failure != cleanupFailure) failure.addSuppressed(cleanupFailure);
             }
         }
         if (operation != null) {
@@ -658,7 +658,7 @@ final class VirtualSdGenerationStore {
             catch (IOException cleanupFailure) {
                 cleanupResolved = false;
                 if (failure == null) failure = cleanupFailure;
-                else failure.addSuppressed(cleanupFailure);
+                else if (failure != cleanupFailure) failure.addSuppressed(cleanupFailure);
             }
         }
         if (operation != null) {
@@ -1210,7 +1210,7 @@ final class VirtualSdGenerationStore {
             }
             return noHeadExists();
         } catch (IOException | RuntimeException cleanupFailure) {
-            originalFailure.addSuppressed(cleanupFailure);
+            if (originalFailure != cleanupFailure) originalFailure.addSuppressed(cleanupFailure);
             return false;
         }
     }
