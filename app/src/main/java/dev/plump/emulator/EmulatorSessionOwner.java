@@ -16,6 +16,12 @@ final class EmulatorSessionOwner {
             boolean stopped = stopAndSave();
             return StopResult.legacy(stopped);
         }
+        /**
+         * Called only after frame/audio quiescence, immediately before native
+         * unload. An experimental DLDI host closes and commits its disk here,
+         * never on ordinary pause/resume. Default preserves legacy save hosts.
+         */
+        default StopResult finalizeStorageBeforeUnload() { return StopResult.legacy(true); }
         boolean startLoops(long runToken);
         void unloadGame();
         void shutdownCore();
@@ -164,6 +170,7 @@ final class EmulatorSessionOwner {
         long runToken;
         String branchId;
         StopResult stopResult;
+        StopResult finalizationResult;
         boolean gameUnloaded;
 
         Session(Console console, String gameId, Phase phase) {
@@ -435,6 +442,9 @@ final class EmulatorSessionOwner {
             if (old != null) {
                 if (!stopAndPublishPaused(entry, old))
                     return new OpenResult(false, "Previous session did not stop, save and publish safely", prior);
+                if (!finalizeBeforeUnload(entry, old))
+                    return new OpenResult(false,
+                            "Previous game's storage could not be committed or cleaned up; switch blocked", prior);
                 try { entry.host.unloadGame(); }
                 catch (RuntimeException failure) {
                     markRecovery(old, true);
@@ -578,6 +588,10 @@ final class EmulatorSessionOwner {
                 if (ownsActiveSlot && !reusedTerminalStop)
                     maybeCreateAutoCheckpoint(entry, session);
                 if (!session.gameUnloaded) {
+                    if (!finalizeBeforeUnload(entry, session)) {
+                        markRecovery(session, ownsActiveSlot);
+                        return false;
+                    }
                     try { entry.host.unloadGame(); session.gameUnloaded = true; }
                     catch (RuntimeException failure) { markRecovery(session, ownsActiveSlot); return false; }
                 }
@@ -784,6 +798,26 @@ final class EmulatorSessionOwner {
             result = new StopResult(VirtualSdGenerationStore.Outcome.RECOVERY_REQUIRED, false, true);
         synchronized (this) { session.stopResult = result; }
         return result;
+    }
+
+    /** Exactly one terminal storage result per owned game, independent of pause cycles. */
+    private boolean finalizeBeforeUnload(HostEntry entry, Session session) {
+        StopResult result = session.finalizationResult;
+        if (result == null) {
+            try { result = entry.host.finalizeStorageBeforeUnload(); }
+            catch (RuntimeException failure) {
+                result = new StopResult(VirtualSdGenerationStore.Outcome.RECOVERY_REQUIRED, false, true);
+            }
+            if (result == null)
+                result = new StopResult(VirtualSdGenerationStore.Outcome.RECOVERY_REQUIRED, false, true);
+            session.finalizationResult = result;
+        }
+        if (!result.quiesced || (result.outcome != null &&
+                result.outcome != VirtualSdGenerationStore.Outcome.COMMITTED)) {
+            markRecovery(session, true);
+            return false;
+        }
+        return true;
     }
 
     private void maybeCreateAutoCheckpoint(HostEntry entry, Session session) {

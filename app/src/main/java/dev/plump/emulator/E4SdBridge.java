@@ -28,12 +28,17 @@ import java.util.UUID;
 import java.util.zip.GZIPInputStream;
 
 /**
- * E4A-only bridge from normal DS host lifecycle to accepted E3 generations.
+ * E4-only bridge from normal DS host lifecycle to accepted E3 generations.
  * Not a production save provider. The exact package and core are checked before
  * any writable image is opened; every path stays under the new package UID.
  */
 final class E4SdBridge {
-    static final String PACKAGE = "dev.plump.emulator.e4slice";
+    static final String E4A_PACKAGE = "dev.plump.emulator.e4slice";
+    static final String E4B_PACKAGE = "dev.plump.emulator.e4journey";
+    static boolean allowlistedPackage(String packageName, String expected, boolean e4b) {
+        return expected != null && expected.equals(packageName) &&
+                (e4b ? E4B_PACKAGE.equals(packageName) : E4A_PACKAGE.equals(packageName));
+    }
     static final long IMAGE_BYTES = VirtualSdFat16Validator.IMAGE_BYTES;
     static final long FREE_FLOOR = (2L * 1024 + 768) * 1024 * 1024;
     private static final int MAX_IMAGES = 10; // 1,280 MiB total, including quarantines and seed.
@@ -55,6 +60,7 @@ final class E4SdBridge {
     }
 
     static final class Prepared {
+        private boolean closeConsumed;
         final VirtualSdGenerationStore store;
         final VirtualSdGenerationStore.WorkingSession working;
         final VirtualSdGenerationStore.Generation previous;
@@ -76,6 +82,8 @@ final class E4SdBridge {
         }
 
         VirtualSdGenerationStore.TransactionResult commitAfterNativeClose(long[] fields) throws IOException {
+            if (closeConsumed) throw new IOException("RECOVERY_REQUIRED: duplicate native close or commit refused");
+            closeConsumed = true;
             if (fields == null || fields.length != 22)
                 throw new IOException("RECOVERY_REQUIRED: native close receipt unavailable");
             VirtualSdGenerationStore.CoreCloseReceipt receipt;
@@ -112,7 +120,8 @@ final class E4SdBridge {
 
     E4SdBridge(Context context) throws IOException {
         app = context.getApplicationContext();
-        if (!BuildConfig.E4_SLICE || !PACKAGE.equals(app.getPackageName()) ||
+        if (!BuildConfig.E4_SLICE || !allowlistedPackage(app.getPackageName(),
+                BuildConfig.E4_EXPECTED_PACKAGE, BuildConfig.E4B_JOURNEY) ||
                 !BuildConfig.E4_CORE_SHA256.matches("[0-9a-f]{64}") ||
                 !BuildConfig.E4_BASELINE_SHA256.matches("[0-9a-f]{64}"))
             throw new IOException("E4A storage is restricted to the disposable CC0 test package");
@@ -174,6 +183,9 @@ final class E4SdBridge {
                     " supported=" + supported + " allocated=" + allocated +
                     " byteIdentity=verified bytes=1048576 sha256=verified" +
                     " elapsedMs=" + probe.elapsedMs + " freeAfter=" + probe.freeAfter);
+            E4JourneyEvidence.record(app, "ALLOCATION_PROBE api=" + Build.VERSION.SDK_INT +
+                    " supported=" + supported + " allocated=" + allocated +
+                    " bytes=1048576 copyHash=verified remaining=" + probe.freeAfter);
             return probe;
         } catch (RuntimeException failure) {
             throw new IOException("E4A platform allocation probe failed", failure);
@@ -234,7 +246,8 @@ final class E4SdBridge {
                         result.cleanupResolved + ")", result.failure);
             head = result.generation;
         }
-        if (head.sequence > 3) throw new IOException("E4A per-game generation cap reached; preserve existing saves");
+        if (head.sequence > 3 && !BuildConfig.E4B_JOURNEY)
+            throw new IOException("E4A per-game generation cap reached; preserve existing saves");
         E3DiagnosticFatRecord.Record old = E3DiagnosticFatRecord.read(head.imageFile,
                 head.sequence > 1, romId);
         requireBudget(IMAGE_BYTES);
@@ -242,6 +255,10 @@ final class E4SdBridge {
         Log.i(TAG, "E4A_COLD_HEAD rom=" + (romId == E3DiagnosticFatRecord.ROM_ID ? "ALPHA" : "BETA") +
                 " seq=" + head.sequence + " counter=" + old.counter +
                 " workingSha=verified priorSha=" + head.imageSha256);
+        E4JourneyEvidence.record(app, "COLD_READBACK game=" +
+                (romId == E3DiagnosticFatRecord.ROM_ID ? "ALPHA" : "BETA") +
+                " seq=" + head.sequence + " counter=" + old.counter +
+                " sha256=" + head.imageSha256);
         return new Prepared(store, working, head, old.counter, romId, romSha, proved);
     }
 

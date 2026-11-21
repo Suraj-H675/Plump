@@ -26,6 +26,71 @@ public final class EmulatorSessionOwnerTest {
 
     @Rule public final TemporaryFolder temporary = new TemporaryFolder();
 
+    @Test public void dsVirtualSdCommitsOnlyAtRetirementNotAtPauseOrResume() throws Exception {
+        EmulatorSessionOwner owner = new EmulatorSessionOwner();
+        TerminalHost host = new TerminalHost();
+        EmulatorSessionOwner.HostToken token = attach(owner, temporary.newFolder().toPath(),
+                EmulatorSessionOwner.Console.DS, host);
+        assertTrue(owner.initialize(token));
+        assertTrue(open(owner, token, GAME_A).opened);
+        assertTrue(owner.resume(token));
+        assertTrue(owner.pause(token));
+        assertTrue(owner.resume(token));
+        assertTrue(owner.pause(token));
+        assertEquals("background and pause cannot silently publish virtual SD", 0, host.finalizations.get());
+        assertEquals(0, host.unloads.get());
+
+        assertTrue(open(owner, token, GAME_B).opened);
+        assertEquals(1, host.finalizations.get());
+        assertEquals(1, host.unloads.get());
+        assertTrue(host.events.indexOf("stop-save") < host.events.indexOf("finalize-sd"));
+        assertTrue(host.events.indexOf("finalize-sd") < host.events.indexOf("unload"));
+        assertEquals(SessionReceiptStore.State.CLOSED,
+                owner.readReceipt(EmulatorSessionOwner.Console.DS, GAME_A).state);
+        assertTrue(owner.closeHost(token));
+        assertEquals(2, host.finalizations.get());
+    }
+
+    @Test public void rejectedVirtualSdWriteBlocksUnloadSwitchResumeAndDoubleCommit() throws Exception {
+        for (VirtualSdGenerationStore.Outcome disposition : new VirtualSdGenerationStore.Outcome[]{
+                VirtualSdGenerationStore.Outcome.NOT_COMMITTED,
+                VirtualSdGenerationStore.Outcome.RECOVERY_REQUIRED}) {
+            EmulatorSessionOwner owner = new EmulatorSessionOwner();
+            TerminalHost host = new TerminalHost();
+            host.outcome = disposition;
+            EmulatorSessionOwner.HostToken token = attach(owner, temporary.newFolder().toPath(),
+                    EmulatorSessionOwner.Console.DS, host);
+            assertTrue(owner.initialize(token));
+            assertTrue(open(owner, token, GAME_A).opened);
+            assertTrue(owner.resume(token));
+            assertFalse(open(owner, token, GAME_B).opened);
+            assertFalse(owner.resume(token));
+            assertFalse(owner.closeHost(token));
+            assertFalse(owner.closeHost(token));
+            assertEquals("no duplicate DLDI close or generation publication", 1, host.finalizations.get());
+            assertEquals(0, host.unloads.get());
+            assertEquals(SessionReceiptStore.State.PAUSED,
+                    owner.readReceipt(EmulatorSessionOwner.Console.DS, GAME_A).state);
+            assertEquals(SessionReceiptStore.State.UNKNOWN,
+                    owner.readReceipt(EmulatorSessionOwner.Console.DS, GAME_B).state);
+        }
+    }
+
+    @Test public void committedButUnresolvedCleanupCannotUnloadOrClaimRetirement() throws Exception {
+        EmulatorSessionOwner owner = new EmulatorSessionOwner();
+        TerminalHost host = new TerminalHost();
+        host.cleanupResolved = false;
+        EmulatorSessionOwner.HostToken token = attach(owner, temporary.newFolder().toPath(),
+                EmulatorSessionOwner.Console.DS, host);
+        assertTrue(owner.initialize(token));
+        assertTrue(open(owner, token, GAME_A).opened);
+        assertTrue(owner.resume(token));
+        assertFalse(owner.closeHost(token));
+        assertFalse(open(owner, token, GAME_B).opened);
+        assertEquals(1, host.finalizations.get());
+        assertEquals(0, host.unloads.get());
+    }
+
     @Test public void initializationAndRepeatedLifecycleCallsAreIdempotent() throws Exception {
         Path root = temporary.newFolder().toPath();
         EmulatorSessionOwner owner = new EmulatorSessionOwner();
@@ -762,7 +827,19 @@ public final class EmulatorSessionOwnerTest {
                 "arm64-v8a", 1);
     }
 
-    private static final class FakeHost implements EmulatorSessionOwner.Host {
+    private static final class TerminalHost extends FakeHost {
+        final AtomicInteger finalizations = new AtomicInteger();
+        VirtualSdGenerationStore.Outcome outcome = VirtualSdGenerationStore.Outcome.COMMITTED;
+        boolean cleanupResolved = true;
+        @Override public EmulatorSessionOwner.StopResult finalizeStorageBeforeUnload() {
+            finalizations.incrementAndGet();
+            events.add("finalize-sd");
+            return new EmulatorSessionOwner.StopResult(outcome,
+                    cleanupResolved && outcome == VirtualSdGenerationStore.Outcome.COMMITTED, true);
+        }
+    }
+
+    private static class FakeHost implements EmulatorSessionOwner.Host {
         final AtomicInteger initializations = new AtomicInteger();
         final AtomicInteger starts = new AtomicInteger();
         final AtomicInteger stops = new AtomicInteger();

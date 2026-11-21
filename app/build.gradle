@@ -44,6 +44,8 @@ android {
         }
         buildConfigField 'boolean', 'E3_TEST', 'false'
         buildConfigField 'boolean', 'E4_SLICE', 'false'
+        buildConfigField 'boolean', 'E4B_JOURNEY', 'false'
+        buildConfigField 'String', 'E4_EXPECTED_PACKAGE', '""'
         buildConfigField 'String', 'E4_CORE_SHA256', '""'
         buildConfigField 'String', 'E4_BASELINE_SHA256', '""'
         buildConfigField 'boolean', 'E3_DEVICE_FAULT_TEST', 'false'
@@ -107,11 +109,24 @@ android {
             applicationId 'dev.plump.emulator.e4slice'
             versionNameSuffix '-e4a-cc0-disposable'
             buildConfigField 'boolean', 'E4_SLICE', 'true'
+            buildConfigField 'String', 'E4_EXPECTED_PACKAGE', '"dev.plump.emulator.e4slice"'
             buildConfigField 'String', 'E4_CORE_SHA256', '"' + verifiedE4CoreSha + '"'
             buildConfigField 'String', 'E4_BASELINE_SHA256', '"' + verifiedE3BaselineSha + '"'
             externalNativeBuild {
                 cmake { cppFlags '-DPLUMP_E3_DLDI_TEST=1' }
             }
+        }
+        // E4B: new disposable UID, never an update to any archived E3/E4A app.
+        e4journey {
+            dimension 'mode'
+            applicationId 'dev.plump.emulator.e4journey'
+            versionNameSuffix '-e4b-cc0-disposable'
+            buildConfigField 'boolean', 'E4_SLICE', 'true'
+            buildConfigField 'boolean', 'E4B_JOURNEY', 'true'
+            buildConfigField 'String', 'E4_EXPECTED_PACKAGE', '"dev.plump.emulator.e4journey"'
+            buildConfigField 'String', 'E4_CORE_SHA256', '"' + verifiedE4CoreSha + '"'
+            buildConfigField 'String', 'E4_BASELINE_SHA256', '"' + verifiedE3BaselineSha + '"'
+            externalNativeBuild { cmake { cppFlags '-DPLUMP_E3_DLDI_TEST=1' } }
         }
     }
     // The existing accepted production core files never change or get
@@ -135,6 +150,10 @@ android {
             assets.srcDirs = ['build/e3close-core/assets']
         }
         e4slice {
+            jniLibs.srcDirs = ['build/e4slice-core/jniLibs']
+            assets.srcDirs = ['build/e4slice-core/assets']
+        }
+        e4journey {
             jniLibs.srcDirs = ['build/e4slice-core/jniLibs']
             assets.srcDirs = ['build/e4slice-core/assets']
         }
@@ -312,6 +331,12 @@ tasks.configureEach {
             name == 'mergeE4sliceReleaseJniLibFolders' ||
             name == 'mergeE4sliceDebugAssets' ||
             name == 'mergeE4sliceReleaseAssets') {
+        dependsOn tasks.named('verifyAndStageE4SliceInputs')
+    }
+    if (name == 'mergeE4journeyDebugJniLibFolders' ||
+            name == 'mergeE4journeyReleaseJniLibFolders' ||
+            name == 'mergeE4journeyDebugAssets' ||
+            name == 'mergeE4journeyReleaseAssets') {
         dependsOn tasks.named('verifyAndStageE4SliceInputs')
     }
 }
