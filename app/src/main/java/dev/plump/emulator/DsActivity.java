@@ -170,7 +170,7 @@ public final class DsActivity extends Activity {
         if (BuildConfig.E4_SLICE && !E4SdBridge.allowlistedPackage(getPackageName(),
                 BuildConfig.E4_EXPECTED_PACKAGE, BuildConfig.E4B_JOURNEY,
                 BuildConfig.E4C_HISTORY, BuildConfig.E4D_PORTABLE,
-                BuildConfig.E4E_CLEAN_FINALIZE)) {
+                BuildConfig.E4E_CLEAN_FINALIZE, BuildConfig.E4G_INJECTION_CANDIDATE)) {
             finish(); // A debug build may not reuse this entry point in any other package.
             return;
         }
@@ -1094,7 +1094,7 @@ public final class DsActivity extends Activity {
                 !E4SdBridge.allowlistedPackage(getPackageName(),
                         BuildConfig.E4_EXPECTED_PACKAGE, BuildConfig.E4B_JOURNEY,
                         BuildConfig.E4C_HISTORY, BuildConfig.E4D_PORTABLE,
-                        BuildConfig.E4E_CLEAN_FINALIZE))
+                        BuildConfig.E4E_CLEAN_FINALIZE, BuildConfig.E4G_INJECTION_CANDIDATE))
             return "E4 package gate failed";
         try {
             if (BuildConfig.E4B_JOURNEY && e4DenyBetaOnce &&
@@ -1128,7 +1128,22 @@ public final class DsActivity extends Activity {
             if (issue != null) return "E4A core initialization refused: " + issue;
             coreReady = true;
             reattachSurfaces();
+            long nativeLoadStartNs = BuildConfig.E4G_INJECTION_CANDIDATE ?
+                    android.os.SystemClock.elapsedRealtimeNanos() : 0;
             issue = NativeDs.load(bytes);
+            if (BuildConfig.E4G_INJECTION_CANDIDATE) {
+                long loadMs = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(
+                        android.os.SystemClock.elapsedRealtimeNanos() - nativeLoadStartNs);
+                // This times Java→JNI native load including any ROM comparison;
+                // it is NOT an isolated C++ comparison measurement or cold
+                // frame latency. Device measurement remains required.
+                android.util.Log.i("PlumpE4G", "E4G_NATIVE_LOAD_ELAPSED_MS=" + loadMs +
+                        " romBytes=" + bytes.length + " priorSeq=" +
+                        e4Active.previous.sequence + " issue=" + (issue != null));
+                E4JourneyEvidence.record(this, "E4G_NATIVE_LOAD_ELAPSED_MS=" + loadMs +
+                        " romBytes=" + bytes.length + " priorSeq=" +
+                        e4Active.previous.sequence + " issue=" + (issue != null));
+            }
             if (issue != null) return "E4A pinned homebrew refused: " + issue;
             nativeGameLoaded = true;
             activeIdentity = new CheckpointStore.Identity("ds", romSha, "melondsds-libretro",

@@ -11,6 +11,8 @@ def verifiedE3CloseCoreSha = 'abedb9ee7c1fcdc91a6b4451d3fba7fc9679f922e8b665c745
 def verifiedE3BaselineSha = '14788027f3601eafd227b15fd1ce50563f134d82ba47d3746b5f72d84539bd8e'
 // E4A reuses the *exact* accepted E3F close-corrected binary; no new core revision.
 def verifiedE4CoreSha = verifiedE3CloseCoreSha
+// E4G: a distinct native core, never substituted into accepted E4E/production.
+def verifiedE4GCoreSha = '9846373535250be9aed51256c90d8312bde597d872194d7340f7de148e0983cd'
 def verifiedE4BetaSha = 'e01a1934e49732c6266bef6b51e64ae74ae5d0d5a426d802cf311f29854823e5'
 // The old disposable installation has already completed its three-write limit.
 // Permit only named throwaway test identities; never alias production or E3B.
@@ -48,6 +50,7 @@ android {
         buildConfigField 'boolean', 'E4C_HISTORY', 'false'
         buildConfigField 'boolean', 'E4D_PORTABLE', 'false'
         buildConfigField 'boolean', 'E4E_CLEAN_FINALIZE', 'false'
+        buildConfigField 'boolean', 'E4G_INJECTION_CANDIDATE', 'false'
         buildConfigField 'String', 'E4_EXPECTED_PACKAGE', '""'
         buildConfigField 'String', 'E4_CORE_SHA256', '""'
         buildConfigField 'String', 'E4_BASELINE_SHA256', '""'
@@ -187,6 +190,23 @@ android {
             buildConfigField 'String', 'E4_BASELINE_SHA256', '"' + verifiedE3BaselineSha + '"'
             externalNativeBuild { cmake { cppFlags '-DPLUMP_E3_DLDI_TEST=1' } }
         }
+        // E4G host-prepared, never installed unless the disposable device gate
+        // is separately authorized and the phone is actually connected.
+        e4injection {
+            dimension 'mode'
+            applicationId 'dev.plump.emulator.e4injection'
+            versionNameSuffix '-e4g-injection-candidate'
+            buildConfigField 'boolean', 'E4_SLICE', 'true'
+            buildConfigField 'boolean', 'E4B_JOURNEY', 'true'
+            buildConfigField 'boolean', 'E4C_HISTORY', 'true'
+            buildConfigField 'boolean', 'E4D_PORTABLE', 'true'
+            buildConfigField 'boolean', 'E4E_CLEAN_FINALIZE', 'true'
+            buildConfigField 'boolean', 'E4G_INJECTION_CANDIDATE', 'true'
+            buildConfigField 'String', 'E4_EXPECTED_PACKAGE', '"dev.plump.emulator.e4injection"'
+            buildConfigField 'String', 'E4_CORE_SHA256', '"' + verifiedE4GCoreSha + '"'
+            buildConfigField 'String', 'E4_BASELINE_SHA256', '"' + verifiedE3BaselineSha + '"'
+            externalNativeBuild { cmake { cppFlags '-DPLUMP_E3_DLDI_TEST=1' } }
+        }
     }
     // The existing accepted production core files never change or get
     // overwritten. The experimental flavor uses a separately verified,
@@ -231,6 +251,10 @@ android {
         e4clean {
             jniLibs.srcDirs = ['build/e4slice-core/jniLibs']
             assets.srcDirs = ['build/e4slice-core/assets']
+        }
+        e4injection {
+            jniLibs.srcDirs = ['build/e4g-core/jniLibs']
+            assets.srcDirs = ['build/e4g-core/assets']
         }
     }
 
@@ -385,7 +409,45 @@ tasks.register('verifyAndStageE4SliceInputs') {
         file('build/e4slice-core/core.sha256').text = verifiedE4CoreSha + '\n'
     }
 }
+// Separate namespace and staged ELF; never overwrite the accepted E3F/E4E
+// staging directory or production native library. SHA is frozen, not inferred.
+tasks.register('verifyAndStageE4GInputs') {
+    dependsOn tasks.named('verifyAndStageE4SliceInputs')
+    doLast {
+        def candidate = file('build/p4-e4f-candidate/libmelondsds_libretro_e4f.so')
+        def accepted = file('build/e4slice-core/jniLibs/arm64-v8a/libmelondsds_libretro.so')
+        def staged = file('build/e4g-core/jniLibs/arm64-v8a')
+        def sha = java.security.MessageDigest.getInstance('SHA-256')
+        def digest = { File file ->
+            sha.reset()
+            file.withInputStream { stream ->
+                byte[] block = new byte[65536]
+                int n
+                while ((n = stream.read(block)) != -1) sha.update(block, 0, n)
+            }
+            sha.digest().encodeHex().toString()
+        }
+        if (!candidate.isFile() || !accepted.isFile() ||
+                digest(candidate) != verifiedE4GCoreSha || digest(accepted) != verifiedE4CoreSha ||
+                verifiedE4GCoreSha == verifiedE4CoreSha)
+            throw new GradleException('E4G frozen native candidate or accepted E4E source failed SHA identity')
+        staged.mkdirs()
+        copy { from candidate; into staged; rename { 'libmelondsds_libretro.so' } }
+        copy { from file('build/e4slice-core/jniLibs/arm64-v8a/libmgba_libretro.so'); into staged }
+        copy { from file('build/e4slice-core/assets'); into file('build/e4g-core/assets') }
+        if (digest(file('build/e4g-core/jniLibs/arm64-v8a/libmelondsds_libretro.so')) != verifiedE4GCoreSha ||
+                digest(accepted) != verifiedE4CoreSha)
+            throw new GradleException('E4G staging changed candidate or accepted native core')
+        file('build/e4g-core/core.sha256').text = verifiedE4GCoreSha + '\n'
+    }
+}
 tasks.configureEach {
+    if (name in ['mergeE4injectionDebugJniLibFolders',
+                 'mergeE4injectionReleaseJniLibFolders',
+                 'mergeE4injectionDebugAssets',
+                 'mergeE4injectionReleaseAssets']) {
+        dependsOn tasks.named('verifyAndStageE4GInputs')
+    }
     if (name == 'mergeE3testDebugJniLibFolders' ||
             name == 'mergeE3testReleaseJniLibFolders' ||
             name == 'mergeE3testDebugAssets' ||

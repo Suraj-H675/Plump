@@ -42,6 +42,7 @@ final class E4SdBridge {
     static final String E4D_EXPORT_PACKAGE = "dev.plump.emulator.e4export";
     static final String E4D_RECOVER_PACKAGE = "dev.plump.emulator.e4recover";
     static final String E4E_PACKAGE = "dev.plump.emulator.e4clean";
+    static final String E4G_PACKAGE = "dev.plump.emulator.e4injection";
     static boolean allowlistedPackage(String packageName, String expected, boolean e4b) {
         return allowlistedPackage(packageName, expected, e4b, false);
     }
@@ -54,8 +55,14 @@ final class E4SdBridge {
     }
     static boolean allowlistedPackage(String packageName, String expected,
                                       boolean e4b, boolean e4c, boolean e4d, boolean e4e) {
+        return allowlistedPackage(packageName, expected, e4b, e4c, e4d, e4e, false);
+    }
+    static boolean allowlistedPackage(String packageName, String expected,
+                                      boolean e4b, boolean e4c, boolean e4d,
+                                      boolean e4e, boolean e4g) {
         return expected != null && expected.equals(packageName) &&
-                (e4e ? (e4b && e4c && e4d && E4E_PACKAGE.equals(packageName)) :
+                (e4g ? (e4e && e4b && e4c && e4d && E4G_PACKAGE.equals(packageName)) :
+                        e4e ? (e4b && e4c && e4d && E4E_PACKAGE.equals(packageName)) :
                         e4d ? (e4b && e4c && (E4D_EXPORT_PACKAGE.equals(packageName) ||
                         E4D_RECOVER_PACKAGE.equals(packageName))) :
                         e4c ? E4C_PACKAGE.equals(packageName) :
@@ -133,6 +140,8 @@ final class E4SdBridge {
                 throw new IOException("RECOVERY_REQUIRED: malformed native close receipt", badReceipt);
             }
             boolean noWrites = verifiedNoWriteReceipt(receipt, fields, IMAGE_BYTES);
+            requireE4gNoUnclassifiedInjection(BuildConfig.E4G_INJECTION_CANDIDATE,
+                    noWrites, fields[7]);
             if (BuildConfig.E4E_CLEAN_FINALIZE && noWrites) {
                 // Source and working images are SHA-checked by retireVerifiedUnchanged;
                 // the real guest file record must ALSO match the last verified native save.
@@ -143,6 +152,9 @@ final class E4SdBridge {
                     throw new IOException("RECOVERY_REQUIRED: no-write guest record differs from native save");
                 boolean normalizedTimestamp = false;
                 if (fields[7] != 0) {
+                    // Only the previously accepted E4E core is allowed to
+                    // normalize its exactly proven timestamp-only exception.
+                    // E4G rejects all unclassified internal disk writes above.
                     // melonDS may write FAT timestamps for its injected CC0
                     // homebrew .NDS file even with 0 guest DLDI calls. Verify
                     // *every* byte before restoring only those transient fields.
@@ -183,6 +195,22 @@ final class E4SdBridge {
         }
     }
 
+    /**
+     * E4G does not equate zero guest DLDI calls with a clean image. A freshly
+     * initialized FAT contains no injected homebrew ROM; its first native
+     * boot may change many internal sectors before the game ever writes.
+     * That is an unresolved *provisioning* operation, never an unchanged
+     * close or a native game save. Leave the working image recoverable and
+     * the previous durable HEAD untouched until a pre-publication protocol
+     * has been independently verified.
+     */
+    static void requireE4gNoUnclassifiedInjection(boolean e4g, boolean noGuestWrites,
+                                                  long sectorsWritten) throws IOException {
+        if (e4g && noGuestWrites && sectorsWritten > 0)
+            throw new IOException("NOT_COMMITTED: E4G initial homebrew ROM injection is " +
+                    "unverified provisioning, not an unchanged session or a guest save");
+    }
+
     /** Pure host-testable predicate: zero guest writes is necessary, not sufficient. */
     static boolean verifiedNoWriteReceipt(VirtualSdGenerationStore.CoreCloseReceipt receipt,
                                           long[] fields, long expectedImageBytes) throws IOException {
@@ -210,7 +238,8 @@ final class E4SdBridge {
         app = context.getApplicationContext();
         if (!BuildConfig.E4_SLICE || !allowlistedPackage(app.getPackageName(),
                 BuildConfig.E4_EXPECTED_PACKAGE, BuildConfig.E4B_JOURNEY,
-                BuildConfig.E4C_HISTORY, BuildConfig.E4D_PORTABLE, BuildConfig.E4E_CLEAN_FINALIZE) ||
+                BuildConfig.E4C_HISTORY, BuildConfig.E4D_PORTABLE,
+                BuildConfig.E4E_CLEAN_FINALIZE, BuildConfig.E4G_INJECTION_CANDIDATE) ||
                 !BuildConfig.E4_CORE_SHA256.matches("[0-9a-f]{64}") ||
                 !BuildConfig.E4_BASELINE_SHA256.matches("[0-9a-f]{64}"))
             throw new IOException("E4A storage is restricted to the disposable CC0 test package");
@@ -223,7 +252,7 @@ final class E4SdBridge {
         if (storage == null) throw new IOException("Android file-allocation service unavailable");
         File core = new File(app.getApplicationInfo().nativeLibraryDir, "libmelondsds_libretro.so");
         if (!BuildConfig.E4_CORE_SHA256.equals(sha256(core.toPath())))
-            throw new IOException("The installed E4A native core is not the accepted E3F binary");
+            throw new IOException("The installed DS core does not match this package's frozen SHA-256");
         Files.createDirectories(root);
     }
 

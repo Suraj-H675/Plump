@@ -27,6 +27,18 @@ public final class E4SdImageBudgetTest {
     }
 
     @Test public void onlyExactDisposablePackagePairIsAllowed() {
+        assertTrue(E4SdBridge.allowlistedPackage(E4SdBridge.E4G_PACKAGE,
+                E4SdBridge.E4G_PACKAGE, true, true, true, true, true));
+        assertFalse(E4SdBridge.allowlistedPackage(E4SdBridge.E4G_PACKAGE,
+                E4SdBridge.E4G_PACKAGE, true, true, true, true, false));
+        assertFalse(E4SdBridge.allowlistedPackage(E4SdBridge.E4E_PACKAGE,
+                E4SdBridge.E4E_PACKAGE, true, true, true, true, true));
+        assertFalse(E4SdBridge.allowlistedPackage("dev.plump.emulator",
+                "dev.plump.emulator", true, true, true, true, true));
+        assertFalse(E4SdBridge.allowlistedPackage(E4SdBridge.E4G_PACKAGE,
+                E4SdBridge.E4E_PACKAGE, true, true, true, true, true));
+        assertFalse(E4SdBridge.allowlistedPackage(E4SdBridge.E4G_PACKAGE,
+                E4SdBridge.E4G_PACKAGE, false, true, true, true, true));
         assertTrue(E4SdBridge.allowlistedPackage(E4SdBridge.E4A_PACKAGE,
                 E4SdBridge.E4A_PACKAGE, false));
         assertTrue(E4SdBridge.allowlistedPackage(E4SdBridge.E4B_PACKAGE,

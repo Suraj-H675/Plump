@@ -53,6 +53,39 @@ public final class E4NativeCloseReceiptTest {
                 E4SdBridge.verifiedNoWriteReceipt(NativeDs.e3Receipt(fields), fields, IMAGE));
     }
 
+    @Test public void e4gNeverMislabelsFreshInjectionAsCleanOrGuestSave() throws Exception {
+        long[] clean = clean();
+        assertTrue(E4SdBridge.verifiedNoWriteReceipt(
+                NativeDs.e3Receipt(clean), clean, IMAGE));
+        E4SdBridge.requireE4gNoUnclassifiedInjection(true, true, 0);
+
+        long[] firstBoot = clean();
+        firstBoot[7] = 260;
+        firstBoot[16] = 1;
+        firstBoot[17] = 1;
+        assertTrue(E4SdBridge.verifiedNoWriteReceipt(
+                NativeDs.e3Receipt(firstBoot), firstBoot, IMAGE));
+        IOException refused = assertThrows(IOException.class, () ->
+                E4SdBridge.requireE4gNoUnclassifiedInjection(true, true, firstBoot[7]));
+        assertTrue(refused.getMessage().contains("NOT_COMMITTED"));
+        assertTrue(refused.getMessage().contains("provisioning"));
+        // E4E remains an independent, accepted timestamp-only policy.
+        E4SdBridge.requireE4gNoUnclassifiedInjection(false, true, firstBoot[7]);
+
+        long[] genuineGuest = clean();
+        genuineGuest[7] = 532;
+        genuineGuest[11] = 14;
+        genuineGuest[16] = 1;
+        genuineGuest[17] = 1;
+        assertFalse(E4SdBridge.verifiedNoWriteReceipt(
+                NativeDs.e3Receipt(genuineGuest), genuineGuest, IMAGE));
+        E4SdBridge.requireE4gNoUnclassifiedInjection(true, false, genuineGuest[7]);
+
+        firstBoot[20] = 0;
+        assertThrows(IOException.class, () -> E4SdBridge.verifiedNoWriteReceipt(
+                NativeDs.e3Receipt(firstBoot), firstBoot, IMAGE));
+    }
+
     @Test public void contradictoryCountsCannotMasqueradeAsNoChange() {
         for (int index : new int[]{7, 11}) {
             long[] fields = clean();
