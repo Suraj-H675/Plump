@@ -1,0 +1,76 @@
+--- a/src/FATStorage.cpp
++++ b/src/FATStorage.cpp
+@@ -23,0 +24 @@
++#include <algorithm>
+@@ -176,0 +178,71 @@
++#ifdef PLUMP_E4F_SKIP_IDENTICAL_HOMEBREW_INJECTION
++    // E4F opt-in: upstream CartHomebrew still supplies its normal fat:/argv
++    // path, but a byte-identical ROM already on the FAT volume is not
++    // needlessly re-created. The existing-file fast path is read-only:
++    // no metadata timestamp update, no copy-on-write, no guest DLDI call.
++    // A genuinely missing/different file follows the original injection.
++    FF_FILINFO existing{};
++    const FRESULT statResult = f_stat(prefixedPath.c_str(), &existing);
++    if (statResult == FR_OK)
++    {
++        if ((existing.fattrib & AM_DIR) != 0)
++        {
++            MarkError(FATStorageError::InjectFailed, FR_DENIED);
++            f_unmount("0:");
++            ff_disk_close();
++            return false;
++        }
++        if (existing.fsize == len)
++        {
++            FF_FIL existingFile{};
++            const FRESULT opened = f_open(&existingFile, prefixedPath.c_str(), FA_READ);
++            if (opened != FR_OK)
++            {
++                MarkError(FATStorageError::InjectFailed, opened);
++                f_unmount("0:");
++                ff_disk_close();
++                return false;
++            }
++            u8 buffer[4096];
++            u32 offset = 0;
++            bool same = true;
++            FRESULT readResult = FR_OK;
++            while (offset < len)
++            {
++                const UINT wanted = static_cast<UINT>(std::min<u32>(sizeof(buffer), len - offset));
++                UINT got = 0;
++                readResult = f_read(&existingFile, buffer, wanted, &got);
++                if (readResult != FR_OK || got != wanted) break;
++                if (memcmp(buffer, data + offset, wanted) != 0)
++                {
++                    same = false;
++                    break;
++                }
++                offset += wanted;
++            }
++            const FRESULT closed = f_close(&existingFile);
++            if (readResult != FR_OK || closed != FR_OK || offset != len && same)
++            {
++                MarkError(FATStorageError::InjectFailed,
++                          readResult != FR_OK ? readResult :
++                          closed != FR_OK ? closed : FR_DISK_ERR);
++                f_unmount("0:");
++                ff_disk_close();
++                return false;
++            }
++            if (same)
++            {
++                f_unmount("0:");
++                ff_disk_close();
++                return true;
++            }
++        }
++    }
++    else if (statResult != FR_NO_FILE && statResult != FR_NO_PATH)
++    {
++        MarkError(FATStorageError::InjectFailed, statResult);
++        f_unmount("0:");
++        ff_disk_close();
++        return false;
++    }
++#endif

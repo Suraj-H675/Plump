@@ -203,7 +203,12 @@ final class VirtualSdPortableBackup {
                     discardExactNeverPublishedStage(exclusiveUnpublishedStage,
                             backups.rootDirectory(), backups.syncDirectory());
                 } catch (IOException cleanupError) {
-                    failure.addSuppressed(cleanupError);
+                    // One injectable DirectorySync may throw the *same*
+                    // IOException instance during original staging and retry
+                    // cleanup. Throwable.addSuppressed(this) throws an
+                    // IllegalArgumentException and masks our true failure.
+                    // Never suppress an exception into itself.
+                    if (cleanupError != failure) failure.addSuppressed(cleanupError);
                 }
             }
             throw failure;

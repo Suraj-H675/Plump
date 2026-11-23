@@ -17,6 +17,7 @@ import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.Arrays;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 
@@ -28,6 +29,55 @@ public final class VirtualSdPortableBackupTest {
             "ds", "a".repeat(64), "melondsds-libretro", "c".repeat(40),
             "d".repeat(40), "b".repeat(64), "x86_64", 1);
     @Rule public final TemporaryFolder temp = new TemporaryFolder();
+
+    @Test public void repeatedIdenticalIOExceptionDuringImportAndScratchCleanupNeverSelfSuppresses()
+            throws Exception {
+        Path root = temp.newFolder().toPath();
+        byte[] good = validPortable(root);
+        Path exportRoot = root.resolve("rejected/exports");
+        IOException sameFailure = new IOException("same exact failed directory-sync instance");
+        AtomicInteger syncsOfExportRoot = new AtomicInteger();
+        VirtualSdBackupStore destination = new VirtualSdBackupStore(exportRoot, path -> {
+            if (path.equals(exportRoot) && syncsOfExportRoot.incrementAndGet() >= 1)
+                throw sameFailure; // Both the original stage sync and its cleanup sync.
+            sync(path);
+        }, VirtualSdPortableBackupTest::validate, BYTES, VirtualSdBackupStore.NO_FAULT);
+        IOException result = assertThrows(IOException.class, () ->
+                VirtualSdPortableBackup.receive(new ByteArrayInputStream(good), destination, ID,
+                        root.resolve("rejected/private"), true, VirtualSdPortableBackup.NO_FAULT));
+        assertSame("The exact original IOException must remain the visible failure",
+                sameFailure, result);
+        assertEquals(0, result.getSuppressed().length);
+        assertTrue(syncsOfExportRoot.get() >= 2);
+        assertEquals(0, stagedBackupCount(exportRoot));
+        assertEquals(0, committedBackupCount(exportRoot));
+    }
+
+    @Test public void distinctScratchCleanupFailureIsStillAttachedToTheOriginalImportFailure()
+            throws Exception {
+        Path root = temp.newFolder().toPath();
+        byte[] good = validPortable(root);
+        Path exportRoot = root.resolve("rejected/exports");
+        IOException original = new IOException("primary import verification failure");
+        IOException cleanup = new IOException("directory sync during cleanup failed separately");
+        java.util.concurrent.atomic.AtomicBoolean failedOnce = new java.util.concurrent.atomic.AtomicBoolean();
+        VirtualSdBackupStore destination = new VirtualSdBackupStore(exportRoot, path -> {
+            if (path.equals(exportRoot) && failedOnce.get()) throw cleanup;
+            sync(path);
+        }, VirtualSdPortableBackupTest::validate, BYTES, VirtualSdBackupStore.NO_FAULT);
+        IOException result = assertThrows(IOException.class, () ->
+                VirtualSdPortableBackup.receive(new ByteArrayInputStream(good), destination, ID,
+                        root.resolve("rejected/private"), true, stage -> {
+                            if ("BEFORE_STAGE_VERIFY".equals(stage)) {
+                                failedOnce.set(true);
+                                throw original;
+                            }
+                        }));
+        assertSame(original, result);
+        assertArrayEquals(new Throwable[]{cleanup}, result.getSuppressed());
+        assertEquals(0, committedBackupCount(exportRoot));
+        assertEquals(0, stagedBackupCount(exportRoot));
+    }
 
     @Test public void streamingPortableRoundtripThenIndependentNativeBranchCommit() throws Exception {
         Path root = temp.newFolder().toPath();
