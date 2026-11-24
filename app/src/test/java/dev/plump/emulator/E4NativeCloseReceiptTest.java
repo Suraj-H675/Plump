@@ -40,6 +40,22 @@ public final class E4NativeCloseReceiptTest {
         assertFalse(E4SdBridge.verifiedNoWriteReceipt(NativeDs.e3Receipt(fields), fields, IMAGE));
     }
 
+    @Test public void e4hProvisioningRequiresExactZeroGuestIoAndCleanDirtyClose() throws Exception {
+        long[] fields = clean();
+        fields[7] = 260;
+        fields[16] = fields[17] = 1;
+        E4HProvisioning.requireReceipt(fields);
+        for (int index : new int[]{0,1,2,3,4,5,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21}) {
+            long[] bad = fields.clone();
+            bad[index] = bad[index] == 0 ? 1 : 0;
+            assertThrows("receipt field " + index, IOException.class,
+                    () -> E4HProvisioning.requireReceipt(bad));
+        }
+        fields[20] = 2;
+        assertThrows(IOException.class, () -> E4HProvisioning.requireReceipt(fields));
+        assertThrows(IOException.class, () -> E4HProvisioning.requireReceipt(null));
+    }
+
     @Test public void coreInjectedRomHousekeepingRequiresStrictByteLevelNormalization() throws Exception {
         long[] fields = clean();
         fields[7] = 518; // Underlying FAT16 housekeeping, not guest DLDI calls.

@@ -43,6 +43,7 @@ final class E4SdBridge {
     static final String E4D_RECOVER_PACKAGE = "dev.plump.emulator.e4recover";
     static final String E4E_PACKAGE = "dev.plump.emulator.e4clean";
     static final String E4G_PACKAGE = "dev.plump.emulator.e4injection";
+    static final String E4H_PACKAGE = "dev.plump.emulator.e4provision";
     static boolean allowlistedPackage(String packageName, String expected, boolean e4b) {
         return allowlistedPackage(packageName, expected, e4b, false);
     }
@@ -60,8 +61,14 @@ final class E4SdBridge {
     static boolean allowlistedPackage(String packageName, String expected,
                                       boolean e4b, boolean e4c, boolean e4d,
                                       boolean e4e, boolean e4g) {
+        return allowlistedPackage(packageName, expected, e4b, e4c, e4d, e4e, e4g, false);
+    }
+    static boolean allowlistedPackage(String packageName, String expected,
+                                      boolean e4b, boolean e4c, boolean e4d,
+                                      boolean e4e, boolean e4g, boolean e4h) {
         return expected != null && expected.equals(packageName) &&
-                (e4g ? (e4e && e4b && e4c && e4d && E4G_PACKAGE.equals(packageName)) :
+                (e4h ? (e4g && e4e && e4b && e4c && e4d && E4H_PACKAGE.equals(packageName)) :
+                        e4g ? (e4e && e4b && e4c && e4d && E4G_PACKAGE.equals(packageName)) :
                         e4e ? (e4b && e4c && e4d && E4E_PACKAGE.equals(packageName)) :
                         e4d ? (e4b && e4c && (E4D_EXPORT_PACKAGE.equals(packageName) ||
                         E4D_RECOVER_PACKAGE.equals(packageName))) :
@@ -145,7 +152,7 @@ final class E4SdBridge {
             if (BuildConfig.E4E_CLEAN_FINALIZE && noWrites) {
                 // Source and working images are SHA-checked by retireVerifiedUnchanged;
                 // the real guest file record must ALSO match the last verified native save.
-                E3DiagnosticFatRecord.Record unchanged = E3DiagnosticFatRecord.read(
+                E3DiagnosticFatRecord.Record unchanged = readFixtureRecord(
                         working.imageFile, previous.sequence > 1, romId);
                 if (unchanged.counter != oldCounter ||
                         unchanged.present != (previous.sequence > 1))
@@ -174,6 +181,8 @@ final class E4SdBridge {
             // cannot be dismissed as unchanged or published as a new save.
             if (fields[7] <= 0 || fields[11] <= 0)
                 throw new IOException("NOT_COMMITTED: native DLDI write counters conflict");
+            if (romId == 0)
+                throw new IOException("NOT_COMMITTED: no-write fixture unexpectedly performed guest writes");
             E3DiagnosticFatRecord.Record after = E3DiagnosticFatRecord.read(working.imageFile, true, romId);
             if (!after.present || after.previous != oldCounter || after.counter != oldCounter + 1)
                 throw new IOException("NOT_COMMITTED: actual game-written counter failed cold-record validation");
@@ -239,7 +248,8 @@ final class E4SdBridge {
         if (!BuildConfig.E4_SLICE || !allowlistedPackage(app.getPackageName(),
                 BuildConfig.E4_EXPECTED_PACKAGE, BuildConfig.E4B_JOURNEY,
                 BuildConfig.E4C_HISTORY, BuildConfig.E4D_PORTABLE,
-                BuildConfig.E4E_CLEAN_FINALIZE, BuildConfig.E4G_INJECTION_CANDIDATE) ||
+                BuildConfig.E4E_CLEAN_FINALIZE, BuildConfig.E4G_INJECTION_CANDIDATE,
+                BuildConfig.E4H_PROVISIONING) ||
                 !BuildConfig.E4_CORE_SHA256.matches("[0-9a-f]{64}") ||
                 !BuildConfig.E4_BASELINE_SHA256.matches("[0-9a-f]{64}"))
             throw new IOException("E4A storage is restricted to the disposable CC0 test package");
@@ -318,9 +328,16 @@ final class E4SdBridge {
     }
 
     synchronized Prepared prepare(String romSha, String branchId) throws IOException {
+        return prepare(romSha, branchId, null, null, VirtualSdGenerationStore.NO_CANCELLATION);
+    }
+
+    synchronized Prepared prepare(String romSha, String branchId, byte[] rom,
+            E4HProvisioning.NativeProvision provisioner,
+            VirtualSdGenerationStore.TransactionControl control) throws IOException {
         int romId;
         if (E3DiagnosticFatRecord.ROM_SHA256.equals(romSha)) romId = E3DiagnosticFatRecord.ROM_ID;
         else if (E3DiagnosticFatRecord.BETA_ROM_SHA256.equals(romSha)) romId = E3DiagnosticFatRecord.BETA_ROM_ID;
+        else if (BuildConfig.E4H_PROVISIONING && E4HProvisioning.INPUT_SHA.equals(romSha)) romId = 0;
         else throw new IOException("E4A refuses every ROM except the two pinned CC0 fixtures");
         Probe proved = probeAllocation(); // Mandatory before the first full-size allocation.
         Path seed = ensureSeed();
@@ -334,6 +351,13 @@ final class E4SdBridge {
             if (!"canonical".equals(branchId))
                 throw new IOException("An empty historical branch may never fall back to the canonical seed");
             requireBudget(IMAGE_BYTES);
+            if (BuildConfig.E4H_PROVISIONING) {
+                if (provisioner == null) throw new IOException("E4H requires detached native provisioning");
+                head = E4HProvisioning.initialize(store, root, seed, romSha, rom,
+                        provisioner, this::requireBudget, imageAllocator(proved),
+                        E4SdBridge::syncDirectory, control,
+                        event -> E4JourneyEvidence.record(app, event));
+            } else {
             VirtualSdGenerationStore.TransactionResult result = store.initializeTransaction(seed,
                     "none", "none", UUID.randomUUID().toString(), VirtualSdGenerationStore.NO_CANCELLATION);
             if (result.outcome != VirtualSdGenerationStore.Outcome.COMMITTED ||
@@ -341,10 +365,11 @@ final class E4SdBridge {
                 throw new IOException("E4A baseline " + result.outcome + " (cleanup=" +
                         result.cleanupResolved + ")", result.failure);
             head = result.generation;
+            }
         }
         if (head.sequence > 3 && !BuildConfig.E4B_JOURNEY)
             throw new IOException("E4A per-game generation cap reached; preserve existing saves");
-        E3DiagnosticFatRecord.Record old = E3DiagnosticFatRecord.read(head.imageFile,
+        E3DiagnosticFatRecord.Record old = readFixtureRecord(head.imageFile,
                 head.sequence > 1, romId);
         requireBudget(IMAGE_BYTES);
         VirtualSdGenerationStore.WorkingSession working = store.openSession();
@@ -352,10 +377,19 @@ final class E4SdBridge {
                 " seq=" + head.sequence + " counter=" + old.counter +
                 " workingSha=verified priorSha=" + head.imageSha256);
         E4JourneyEvidence.record(app, "COLD_READBACK game=" +
-                (romId == E3DiagnosticFatRecord.ROM_ID ? "ALPHA" : "BETA") +
+                (romId == 0 ? "INPUT" : romId == E3DiagnosticFatRecord.ROM_ID ? "ALPHA" : "BETA") +
                 " branch=" + branchId + " seq=" + head.sequence + " counter=" + old.counter +
                 " sha256=" + head.imageSha256);
         return new Prepared(store, working, head, old.counter, romId, romSha, branchId, proved);
+    }
+
+    private static E3DiagnosticFatRecord.Record readFixtureRecord(Path image, boolean required,
+                                                                   int romId) throws IOException {
+        if (romId != 0) return E3DiagnosticFatRecord.read(image, required, romId);
+        if (!BuildConfig.E4H_PROVISIONING || required)
+            throw new IOException("No-write fixture has no game-save record");
+        new VirtualSdFat16Validator().validate(image);
+        return new E3DiagnosticFatRecord.Record(0, 0, false);
     }
 
     private VirtualSdGenerationStore newStore(String romSha, String branchId, Probe proved)
@@ -364,7 +398,13 @@ final class E4SdBridge {
         Path canonical = branchRoot(romSha, branchId);
         StorageCapacity capacity = StorageCapacity.withAllocationPreflight(
                 path -> usableAfterFloor(path), path -> allocatableAfterFloor(path));
-        VirtualSdGenerationStore.ImageAllocation allocator = (dest, length) -> {
+        return new VirtualSdGenerationStore(canonical,
+                identity, branchId, IMAGE_BYTES, E4SdBridge::syncDirectory,
+                new VirtualSdFat16Validator(), point -> { }, capacity, imageAllocator(proved));
+    }
+
+    private VirtualSdGenerationStore.ImageAllocation imageAllocator(Probe proved) {
+        return (dest, length) -> {
             if (!proved.allocated) return false;
             if (Build.VERSION.SDK_INT < 27)
                 throw new IOException("E4A cannot use file allocation on Android API below 27");
@@ -387,14 +427,12 @@ final class E4SdBridge {
             Log.i(TAG, "E4A_NEW_IMAGE_ALLOCATED bytes=" + length + " fdIdentity=verified");
             return true;
         };
-        return new VirtualSdGenerationStore(canonical,
-                identity, branchId, IMAGE_BYTES, E4SdBridge::syncDirectory,
-                new VirtualSdFat16Validator(), point -> { }, capacity, allocator);
     }
 
     private CheckpointStore.Identity identity(String romSha) throws IOException {
         if (!E3DiagnosticFatRecord.ROM_SHA256.equals(romSha) &&
-                !E3DiagnosticFatRecord.BETA_ROM_SHA256.equals(romSha))
+                !E3DiagnosticFatRecord.BETA_ROM_SHA256.equals(romSha) &&
+                !(BuildConfig.E4H_PROVISIONING && E4HProvisioning.INPUT_SHA.equals(romSha)))
             throw new IOException("Unknown CC0 ROM identity");
         return new CheckpointStore.Identity("ds", romSha,
                 "melondsds-libretro", CORE_REV, FRONTEND_REV, BuildConfig.E4_CORE_SHA256,
@@ -672,7 +710,7 @@ final class E4SdBridge {
             }
         }
         if (!permitsImageCount(images, newBytes >= IMAGE_BYTES,
-                BuildConfig.E4C_HISTORY ? 16 : MAX_IMAGES))
+                BuildConfig.E4H_PROVISIONING ? MAX_IMAGES : BuildConfig.E4C_HISTORY ? 16 : MAX_IMAGES))
             throw new IOException("E4A bounded image-count cap reached; no historical files were removed");
     }
 

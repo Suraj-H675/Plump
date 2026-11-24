@@ -94,15 +94,18 @@ Poll = ct.CFUNCTYPE(None)
 Input = ct.CFUNCTYPE(ct.c_int16, ct.c_uint, ct.c_uint, ct.c_uint, ct.c_uint)
 
 
-def run_once(run_root, game_key, frames, readonly=False, hard_stop=False):
+def run_once(run_root, game_key, frames, readonly=False, hard_stop=False, provision_only=False):
     root = run_root.resolve(strict=True)
     allowed = (ROOT / "app/build").resolve(strict=True)
     if not root.is_relative_to(allowed) or root == allowed:
         raise ValueError("E1 experiments must use a dedicated ignored app/build directory")
     if root.is_symlink():
         raise ValueError("E1 experiment root must not be a symlink")
-    if not 1 <= frames <= 360:
+    if not (frames == 0 and provision_only) and not 1 <= frames <= 360:
         raise ValueError("Unbounded or empty frame count")
+    if provision_only and (frames != 0 or readonly or hard_stop or CORE_SHA !=
+            "55035f7f0e471e6816264eac2481c493682da2812fa724623a3b0c8a77b3373d"):
+        raise ValueError("Provision-only requires the frozen E4F host candidate and zero frames")
     rom_path, expected_rom_sha = GAMES[game_key]
     if game_key in WRITER_GAMES:
         writer_root = (ROOT / "app/build/p4-e1-b").resolve(strict=True)
@@ -221,7 +224,7 @@ def run_once(run_root, game_key, frames, readonly=False, hard_stop=False):
     core.retro_load_game.restype = ct.c_bool
     core.retro_run.argtypes = []
     rom_data = ct.create_string_buffer(rom_path.read_bytes())
-    game = GameInfo(os.fsencode(rom_path), ct.cast(rom_data, ct.c_void_p),
+    game = GameInfo(b"plump-local.nds" if provision_only else os.fsencode(rom_path), ct.cast(rom_data, ct.c_void_p),
                     len(rom_data) - 1, None)
     core.retro_init()
     loaded = False
@@ -265,7 +268,7 @@ def run_once(run_root, game_key, frames, readonly=False, hard_stop=False):
     if not {"melonds_homebrew_sdcard", "melonds_homebrew_sync_sdcard_to_host",
             "melonds_homebrew_readonly"}.issubset(seen):
         raise AssertionError("Pinned core never requested E1 experimental DLDI options")
-    if game_key in WRITER_GAMES and rendered[0] == 0:
+    if game_key in WRITER_GAMES and rendered[0] == 0 and not provision_only:
         raise AssertionError("Plump DLDI diagnostic did not render a DS frame")
     if last_frame[0] is not None:
         width, height, pitch, pixels = last_frame[0]
@@ -306,9 +309,10 @@ def run_once(run_root, game_key, frames, readonly=False, hard_stop=False):
 
 if __name__ == "__main__":
     if len(sys.argv) not in (4, 5) or sys.argv[2] not in GAMES or (
-        len(sys.argv) == 5 and sys.argv[4] not in ("readonly", "hard-stop")
+        len(sys.argv) == 5 and sys.argv[4] not in ("readonly", "hard-stop", "provision-only")
     ):
-        raise SystemExit("usage: verify-p4-e1-virtual-sd.py IGNORED_RUN_DIR upstream-memory|cc0-input|plump-alpha|plump-beta FRAMES [readonly|hard-stop]")
+        raise SystemExit("usage: verify-p4-e1-virtual-sd.py IGNORED_RUN_DIR upstream-memory|cc0-input|plump-alpha|plump-beta FRAMES [readonly|hard-stop|provision-only]")
     run_once(Path(sys.argv[1]), sys.argv[2], int(sys.argv[3]),
              len(sys.argv) == 5 and sys.argv[4] == "readonly",
-             len(sys.argv) == 5 and sys.argv[4] == "hard-stop")
+             len(sys.argv) == 5 and sys.argv[4] == "hard-stop",
+             len(sys.argv) == 5 and sys.argv[4] == "provision-only")

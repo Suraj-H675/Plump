@@ -36,6 +36,8 @@ final class E4JourneyStatus {
                 return game + " — SAVED to verified generation " + sequence +
                         " (in-game count " + counter + ").";
             case UNCHANGED:
+                if (BuildConfig.E4H_PROVISIONING && counter == 0)
+                    return game + " — Closed — verified initial storage retained. No game save was created.";
                 return game + " — Closed — last verified save preserved (generation " +
                         sequence + ", in-game count " + counter + "). No new save was created.";
             case NOT_COMMITTED:

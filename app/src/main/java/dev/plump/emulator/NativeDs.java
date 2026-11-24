@@ -25,6 +25,8 @@ final class NativeDs {
     static native String initializeE3(String privateSystemDir, String workingSaveDir);
     /** Quiesced E3 core only. Returns 21 fixed ABI fields plus close() result. */
     static native long[] closeE3Dldi();
+    /** E4H-only atomic load/close/unload, never calls retro_run. */
+    static native long[] provisionE4h(byte[] rom);
     /** E3 test library only. Refuses any package other than isolated e3native. */
     static native boolean configureE3NativeFault(String packageName, String mode);
     /** Non-mutating native DLDI status snapshot; 22nd field means close was not invoked. */

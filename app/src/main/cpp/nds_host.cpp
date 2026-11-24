@@ -429,9 +429,7 @@ Java_dev_plump_emulator_NativeDs_closeE3Dldi(JNIEnv* env, jclass) {
 }
 #endif
 
-extern "C" JNIEXPORT jstring JNICALL
-Java_dev_plump_emulator_NativeDs_load(JNIEnv* env, jclass, jbyteArray bytes) {
-    std::lock_guard<std::mutex> lock(coreMutex);
+static jstring loadCoreLocked(JNIEnv* env, jbyteArray bytes) {
     if (!api.handle || !bytes) return problem(env, "DS core unavailable");
     unload();
     const jsize size = env->GetArrayLength(bytes);
@@ -458,6 +456,37 @@ Java_dev_plump_emulator_NativeDs_load(JNIEnv* env, jclass, jbyteArray bytes) {
                         av.geometry.baseWidth, av.geometry.baseHeight, fps);
     return nullptr;
 }
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_dev_plump_emulator_NativeDs_load(JNIEnv* env, jclass, jbyteArray bytes) {
+    std::lock_guard<std::mutex> lock(coreMutex);
+    return loadCoreLocked(env, bytes);
+}
+
+#if defined(PLUMP_E4H_PROVISION) && defined(PLUMP_E3_DLDI_TEST)
+// Only the isolated E4H native host exports this operation. With the
+// frozen software/direct-boot core, load installs the ROM before retro_run.
+// Hold the same mutex as frame() across load, close AND unload: even an
+// accidentally queued frame cannot execute a single guest frame here.
+extern "C" JNIEXPORT jlongArray JNICALL
+Java_dev_plump_emulator_NativeDs_provisionE4h(JNIEnv* env, jclass, jbyteArray bytes) {
+    std::lock_guard<std::mutex> lock(coreMutex);
+    if (!experimentalDldi || loaded || !api.handle || !api.dldiStatus || !api.dldiClose)
+        return nullptr;
+    if (loadCoreLocked(env, bytes) || env->ExceptionCheck() || !loaded) return nullptr;
+    DldiStatusV1 before{}, after{};
+    jlongArray result = nullptr;
+    if (api.dldiStatus(&before) && before.version == 1 && before.state == 2 &&
+            before.imageBytes == 128ULL * 1024 * 1024 &&
+            before.dldiReadCalls == 0 && before.dldiWriteCalls == 0 &&
+            videoFrames.load() == 0) {
+        const bool closed = api.dldiClose();
+        if (api.dldiStatus(&after)) result = encodeE3DldiStatus(env, after, closed);
+    }
+    unload(); // No live game can escape the provisioning operation.
+    return result;
+}
+#endif
 
 extern "C" JNIEXPORT void JNICALL
 Java_dev_plump_emulator_NativeDs_frame(JNIEnv*, jclass) {

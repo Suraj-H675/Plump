@@ -51,6 +51,7 @@ android {
         buildConfigField 'boolean', 'E4D_PORTABLE', 'false'
         buildConfigField 'boolean', 'E4E_CLEAN_FINALIZE', 'false'
         buildConfigField 'boolean', 'E4G_INJECTION_CANDIDATE', 'false'
+        buildConfigField 'boolean', 'E4H_PROVISIONING', 'false'
         buildConfigField 'String', 'E4_EXPECTED_PACKAGE', '""'
         buildConfigField 'String', 'E4_CORE_SHA256', '""'
         buildConfigField 'String', 'E4_BASELINE_SHA256', '""'
@@ -207,6 +208,22 @@ android {
             buildConfigField 'String', 'E4_BASELINE_SHA256', '"' + verifiedE3BaselineSha + '"'
             externalNativeBuild { cmake { cppFlags '-DPLUMP_E3_DLDI_TEST=1' } }
         }
+        e4provision {
+            dimension 'mode'
+            applicationId 'dev.plump.emulator.e4provision'
+            versionNameSuffix '-e4h-verified-provisioning'
+            buildConfigField 'boolean', 'E4_SLICE', 'true'
+            buildConfigField 'boolean', 'E4B_JOURNEY', 'true'
+            buildConfigField 'boolean', 'E4C_HISTORY', 'true'
+            buildConfigField 'boolean', 'E4D_PORTABLE', 'true'
+            buildConfigField 'boolean', 'E4E_CLEAN_FINALIZE', 'true'
+            buildConfigField 'boolean', 'E4G_INJECTION_CANDIDATE', 'true'
+            buildConfigField 'boolean', 'E4H_PROVISIONING', 'true'
+            buildConfigField 'String', 'E4_EXPECTED_PACKAGE', '"dev.plump.emulator.e4provision"'
+            buildConfigField 'String', 'E4_CORE_SHA256', '"' + verifiedE4GCoreSha + '"'
+            buildConfigField 'String', 'E4_BASELINE_SHA256', '"' + verifiedE3BaselineSha + '"'
+            externalNativeBuild { cmake { cppFlags '-DPLUMP_E3_DLDI_TEST=1 -DPLUMP_E4H_PROVISION=1' } }
+        }
     }
     // The existing accepted production core files never change or get
     // overwritten. The experimental flavor uses a separately verified,
@@ -255,6 +272,10 @@ android {
         e4injection {
             jniLibs.srcDirs = ['build/e4g-core/jniLibs']
             assets.srcDirs = ['build/e4g-core/assets']
+        }
+        e4provision {
+            jniLibs.srcDirs = ['build/e4g-core/jniLibs']
+            assets.srcDirs = ['build/e4g-core/assets', 'build/e4h-only/assets']
         }
     }
 
@@ -441,7 +462,22 @@ tasks.register('verifyAndStageE4GInputs') {
         file('build/e4g-core/core.sha256').text = verifiedE4GCoreSha + '\n'
     }
 }
+tasks.register('verifyAndStageE4HInputs') {
+    dependsOn tasks.named('verifyAndStageE4GInputs')
+    doLast {
+        def fixture = file('build/p3-input-diagnostic/p3_input_diagnostic.nds')
+        if (!fixture.isFile() || java.security.MessageDigest.getInstance('SHA-256')
+                .digest(fixture.bytes).encodeHex().toString() !=
+                '109b7c302ade948e73b8b52081c37a380d8f1ea6a4c1be2cee062e1cd304482d')
+            throw new GradleException('E4H pinned CC0 input fixture identity mismatch')
+        copy { from fixture; into file('build/e4h-only/assets'); rename { 'e4h-input.nds' } }
+    }
+}
 tasks.configureEach {
+    if (name in ['mergeE4provisionDebugJniLibFolders', 'mergeE4provisionReleaseJniLibFolders',
+                 'mergeE4provisionDebugAssets', 'mergeE4provisionReleaseAssets']) {
+        dependsOn tasks.named('verifyAndStageE4HInputs')
+    }
     if (name in ['mergeE4injectionDebugJniLibFolders',
                  'mergeE4injectionReleaseJniLibFolders',
                  'mergeE4injectionDebugAssets',

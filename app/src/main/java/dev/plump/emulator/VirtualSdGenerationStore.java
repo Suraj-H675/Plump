@@ -386,6 +386,14 @@ final class VirtualSdGenerationStore {
     synchronized TransactionResult initializeTransaction(Path preformattedImage,
             String parentBranchId, String parentGenerationId, String candidateGenerationId,
             TransactionControl control) {
+        return initializeTransaction(preformattedImage, parentBranchId, parentGenerationId,
+                candidateGenerationId, control, null);
+    }
+
+    /** Optional independently verified bootstrap SHA, checked BEFORE any HEAD publication. */
+    synchronized TransactionResult initializeTransaction(Path preformattedImage,
+            String parentBranchId, String parentGenerationId, String candidateGenerationId,
+            TransactionControl control, String expectedImageSha) {
         control = control == null ? NO_CANCELLATION : control;
         LockLease lease = null;
         boolean retainLease = false;
@@ -421,6 +429,9 @@ final class VirtualSdGenerationStore {
             validateImageBounds(imageBytes);
             capacity.require(root, imageBytes, "the immutable virtual-SD baseline");
             imageValidator.validate(source);
+            if (expectedImageSha != null &&
+                    !requireSha256(expectedImageSha).equals(sha256(source, control)))
+                throw new IOException("Verified bootstrap source SHA changed");
             control.checkCancellation();
 
             Path stage = workingDirectory.resolve("bootstrap-" + candidateGenerationId);
@@ -434,6 +445,8 @@ final class VirtualSdGenerationStore {
             control.checkCancellation();
 
             String imageSha = sha256(image, control);
+            if (expectedImageSha != null && !expectedImageSha.equals(imageSha))
+                throw new IOException("Verified bootstrap publication copy SHA changed");
             byte[] manifest = encodeManifest(1, candidateGenerationId, imageBytes, imageSha,
                     parentBranchId, parentGenerationId, "none");
             String manifestSha = sha256(manifest);
@@ -1576,7 +1589,7 @@ final class VirtualSdGenerationStore {
         copyAndForce(source, destination, NO_CANCELLATION, NO_ALLOCATION);
     }
 
-    private static void copyAndForce(Path source, Path destination,
+    static void copyAndForce(Path source, Path destination,
                                      TransactionControl control, ImageAllocation allocation) throws IOException {
         requireRegularFile(source);
         try (FileChannel input = FileChannel.open(source, StandardOpenOption.READ);

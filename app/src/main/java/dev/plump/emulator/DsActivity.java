@@ -170,7 +170,8 @@ public final class DsActivity extends Activity {
         if (BuildConfig.E4_SLICE && !E4SdBridge.allowlistedPackage(getPackageName(),
                 BuildConfig.E4_EXPECTED_PACKAGE, BuildConfig.E4B_JOURNEY,
                 BuildConfig.E4C_HISTORY, BuildConfig.E4D_PORTABLE,
-                BuildConfig.E4E_CLEAN_FINALIZE, BuildConfig.E4G_INJECTION_CANDIDATE)) {
+                BuildConfig.E4E_CLEAN_FINALIZE, BuildConfig.E4G_INJECTION_CANDIDATE,
+                BuildConfig.E4H_PROVISIONING)) {
             finish(); // A debug build may not reuse this entry point in any other package.
             return;
         }
@@ -198,7 +199,11 @@ public final class DsActivity extends Activity {
         open.setOnClickListener(v -> {
             if (BuildConfig.E4_SLICE) {
                 new android.app.AlertDialog.Builder(this).setTitle("Licensed CC0 DS games")
-                        .setItems(BuildConfig.E4D_PORTABLE ?
+                        .setItems(BuildConfig.E4H_PROVISIONING ?
+                                        new String[]{"DLDI Alpha", "DLDI Beta", "History & backups",
+                                                "Import portable backup · Alpha",
+                                                "Import portable backup · Beta", "CC0 Input (no writes)"} :
+                                BuildConfig.E4D_PORTABLE ?
                                         new String[]{"DLDI Alpha", "DLDI Beta", "History & backups",
                                                 "Import portable backup · Alpha",
                                                 "Import portable backup · Beta"} :
@@ -206,7 +211,9 @@ public final class DsActivity extends Activity {
                                                 new String[]{"DLDI Alpha", "DLDI Beta", "History & backups"} :
                                                 new String[]{"DLDI Alpha", "DLDI Beta"},
                                 (dialog, index) -> {
-                                    if (BuildConfig.E4D_PORTABLE && index >= 3)
+                                    if (BuildConfig.E4H_PROVISIONING && index == 5)
+                                        openE4Fixture("input", E4CAction.OPEN, "canonical", null);
+                                    else if (BuildConfig.E4D_PORTABLE && index >= 3)
                                         chooseE4DImport(index == 3 ?
                                                 E3DiagnosticFatRecord.ROM_SHA256 :
                                                 E3DiagnosticFatRecord.BETA_ROM_SHA256);
@@ -228,7 +235,8 @@ public final class DsActivity extends Activity {
             saveSd.setTextSize(10);
             saveSd.setOnClickListener(v -> {
                 if (gameId == null || !loaded) { message("No DS game loaded to save"); return; }
-                openE4Fixture(E3DiagnosticFatRecord.ROM_SHA256.equals(gameId) ? "alpha" : "beta");
+                openE4Fixture(E4HProvisioning.INPUT_SHA.equals(gameId) ? "input" :
+                        E3DiagnosticFatRecord.ROM_SHA256.equals(gameId) ? "alpha" : "beta");
             });
             toolbar.addView(saveSd, new LinearLayout.LayoutParams(
                     dp(BuildConfig.E4B_JOURNEY ? 78 : 115), dp(56)));
@@ -496,8 +504,10 @@ public final class DsActivity extends Activity {
                 // A fresh *disposable-package* launch may select either pinned
                 // CC0 ROM without first allocating an unrelated game's image.
                 // This is never consulted by the production Plump package.
-                String selected = getIntent() != null && "beta".equals(getIntent().getStringExtra(
-                        "dev.plump.emulator.E4_FIXTURE")) ? "beta" : "alpha";
+                String requested = getIntent() == null ? null :
+                        getIntent().getStringExtra("dev.plump.emulator.E4_FIXTURE");
+                String selected = "beta".equals(requested) ? "beta" :
+                        BuildConfig.E4H_PROVISIONING && !"alpha".equals(requested) ? "input" : "alpha";
                 root.post(() -> e4PromptColdRecovery(selected));
             }
         } catch (IllegalStateException unavailable) {
@@ -616,8 +626,7 @@ public final class DsActivity extends Activity {
     }
 
     private void openE4Fixture(String label) {
-        String selectedRom = "alpha".equals(label) ? E3DiagnosticFatRecord.ROM_SHA256 :
-                E3DiagnosticFatRecord.BETA_ROM_SHA256;
+        String selectedRom = e4FixtureSha(label);
         String currentBranch = BuildConfig.E4C_HISTORY && e4Active != null &&
                 selectedRom.equals(e4Active.romSha) ? e4Active.branchId : "canonical";
         openE4Fixture(label, E4CAction.OPEN, currentBranch, null);
@@ -625,7 +634,9 @@ public final class DsActivity extends Activity {
 
     private void openE4Fixture(String label, E4CAction action, String branch, String backupId) {
         if (!BuildConfig.E4_SLICE || e4Bridge == null || e4Switching || e4Destroyed) return;
-        if (!"alpha".equals(label) && !"beta".equals(label)) return;
+        if (!"alpha".equals(label) && !"beta".equals(label) &&
+                !(BuildConfig.E4H_PROVISIONING && "input".equals(label))) return;
+        if ("input".equals(label) && (action != E4CAction.OPEN || !"canonical".equals(branch))) return;
         if (!BuildConfig.E4C_HISTORY && action != E4CAction.OPEN) return;
         // Pause on the UI thread *before* performing any worker-side allocation
         // or opening a new session. Backgrounding while switching is safe.
@@ -664,6 +675,10 @@ public final class DsActivity extends Activity {
             return;
         }
         String rom = gameId;
+        if (BuildConfig.E4H_PROVISIONING && E4HProvisioning.INPUT_SHA.equals(rom)) {
+            message("The no-write provisioning fixture has no player-save history to manage.");
+            return;
+        }
         String label = E3DiagnosticFatRecord.ROM_SHA256.equals(rom) ? "alpha" : "beta";
         String branch = e4Active.branchId;
         new android.app.AlertDialog.Builder(this).setTitle("Local DS save history — " + e4GameName(rom))
@@ -879,6 +894,7 @@ public final class DsActivity extends Activity {
     }
 
     private static String e4GameName(String romSha) {
+        if (BuildConfig.E4H_PROVISIONING && E4HProvisioning.INPUT_SHA.equals(romSha)) return "Input";
         if (E3DiagnosticFatRecord.ROM_SHA256.equals(romSha)) return "Alpha";
         if (E3DiagnosticFatRecord.BETA_ROM_SHA256.equals(romSha)) return "Beta";
         return "DS";
@@ -894,8 +910,7 @@ public final class DsActivity extends Activity {
     private void e4PromptColdRecovery(String label) {
         if (e4Destroyed) return;
         if (!BuildConfig.E4B_JOURNEY) { openE4Fixture(label); return; }
-        String romSha = "beta".equals(label) ? E3DiagnosticFatRecord.BETA_ROM_SHA256 :
-                E3DiagnosticFatRecord.ROM_SHA256;
+        String romSha = e4FixtureSha(label);
         SessionReceiptStore.ReadResult previous = sessionOwner.readReceipt(
                 EmulatorSessionOwner.Console.DS, romSha);
         if (!previous.corrupt && previous.state != SessionReceiptStore.State.RUNNING &&
@@ -921,9 +936,9 @@ public final class DsActivity extends Activity {
     }
 
     private byte[] readE4Asset(String label) throws IOException {
-        String asset = "alpha".equals(label) ? "e4-dldi-alpha.nds" : "e4-dldi-beta.nds";
-        String expected = "alpha".equals(label) ? E3DiagnosticFatRecord.ROM_SHA256 :
-                E3DiagnosticFatRecord.BETA_ROM_SHA256;
+        String asset = "input".equals(label) && BuildConfig.E4H_PROVISIONING ? "e4h-input.nds" :
+                "alpha".equals(label) ? "e4-dldi-alpha.nds" : "e4-dldi-beta.nds";
+        String expected = e4FixtureSha(label);
         try (InputStream input = getAssets().open(asset)) {
             ByteArrayOutputStream out = new ByteArrayOutputStream();
             byte[] chunk = new byte[16384];
@@ -938,12 +953,19 @@ public final class DsActivity extends Activity {
         }
     }
 
+    private static String e4FixtureSha(String label) {
+        if (BuildConfig.E4H_PROVISIONING && "input".equals(label)) return E4HProvisioning.INPUT_SHA;
+        return "beta".equals(label) ? E3DiagnosticFatRecord.BETA_ROM_SHA256 :
+                E3DiagnosticFatRecord.ROM_SHA256;
+    }
+
     private void openRomBytes(byte[] bytes) {
         String identity = identity(bytes);
         if (BuildConfig.E4_SLICE &&
                 !E3DiagnosticFatRecord.ROM_SHA256.equals(identity) &&
-                !E3DiagnosticFatRecord.BETA_ROM_SHA256.equals(identity)) {
-            message("E4A rejected a game outside the two pinned CC0 identities");
+                !E3DiagnosticFatRecord.BETA_ROM_SHA256.equals(identity) &&
+                !(BuildConfig.E4H_PROVISIONING && E4HProvisioning.INPUT_SHA.equals(identity))) {
+            message("E4A rejected a game outside the pinned CC0 identities");
             return;
         }
         final GameSaveStore.Recovery[] recovery = new GameSaveStore.Recovery[1];
@@ -1094,7 +1116,8 @@ public final class DsActivity extends Activity {
                 !E4SdBridge.allowlistedPackage(getPackageName(),
                         BuildConfig.E4_EXPECTED_PACKAGE, BuildConfig.E4B_JOURNEY,
                         BuildConfig.E4C_HISTORY, BuildConfig.E4D_PORTABLE,
-                        BuildConfig.E4E_CLEAN_FINALIZE, BuildConfig.E4G_INJECTION_CANDIDATE))
+                        BuildConfig.E4E_CLEAN_FINALIZE, BuildConfig.E4G_INJECTION_CANDIDATE,
+                        BuildConfig.E4H_PROVISIONING))
             return "E4 package gate failed";
         try {
             if (BuildConfig.E4B_JOURNEY && e4DenyBetaOnce &&
@@ -1118,7 +1141,19 @@ public final class DsActivity extends Activity {
                         e4DPendingBackupRom = romSha;
                     }
                 }
-                e4Active = e4Bridge.prepare(romSha, branch);
+                e4Active = BuildConfig.E4H_PROVISIONING ?
+                        e4Bridge.prepare(romSha, branch, bytes, this::provisionE4hNative,
+                                new VirtualSdGenerationStore.TransactionControl() {
+                                    @Override public void checkCancellation() throws IOException {
+                                        if (e4Destroyed || Thread.currentThread().isInterrupted())
+                                            throw new IOException("E4H provisioning canceled before HEAD publication");
+                                    }
+                                    @Override public boolean authorizePublication(String id) {
+                                        return !e4Destroyed && !Thread.currentThread().isInterrupted();
+                                    }
+                                    @Override public void publicationResolved(String id,
+                                            VirtualSdGenerationStore.Outcome outcome) { }
+                                }) : e4Bridge.prepare(romSha, branch);
             } else e4Active = e4Bridge.prepare(romSha);
             // Reuse the normal two-screen renderer/audio/touch host, but only
             // mount the new immutable-store working image in the E3F core.
@@ -1158,11 +1193,25 @@ public final class DsActivity extends Activity {
             frames = 0;
             userPaused = false;
             android.util.Log.i("PlumpE4A", "E4A_REAL_CORE_LOADED rom=" +
-                    (e4Active.romId == E3DiagnosticFatRecord.ROM_ID ? "ALPHA" : "BETA") +
+                    e4GameName(romSha) +
                     " priorSeq=" + e4Active.previous.sequence + " priorCounter=" + e4Active.oldCounter);
             return null;
         } catch (IOException | RuntimeException failure) {
             return "E4A working image unavailable: " + failure.getMessage();
+        }
+    }
+
+    private long[] provisionE4hNative(java.nio.file.Path stage, byte[] bytes) throws IOException {
+        // Called only within the exclusive session-owner load transition.
+        // No surface is attached and no frame loop is started on this core.
+        retireCoreWithoutSave();
+        String issue = NativeDs.initializeE3(systemDirectory.getAbsolutePath(), stage.toString());
+        if (issue != null) throw new IOException("E4H detached core initialization failed");
+        coreReady = true;
+        try {
+            return NativeDs.provisionE4h(bytes);
+        } finally {
+            retireCoreWithoutSave();
         }
     }
 
@@ -1199,7 +1248,7 @@ public final class DsActivity extends Activity {
                     result.failure);
         if (result.outcome == VirtualSdGenerationStore.Outcome.UNCHANGED) {
             e4LastOutcome = "UNCHANGED " +
-                    (active.romId == E3DiagnosticFatRecord.ROM_ID ? "ALPHA" : "BETA") +
+                    e4GameName(active.romSha) +
                     " seq=" + result.generation.sequence + " counter=" + active.oldCounter;
             E4JourneyEvidence.record(this, "UNCHANGED_VERIFIED game=" +
                     e4GameName(active.romSha) + " branch=" + active.branchId +
