@@ -74,6 +74,8 @@ final class VirtualSdPortableBackup {
         if (destination == null || reopen == null || backups == null || source == null ||
                 identity == null || privateWork == null || fault == null)
             throw new IOException("Portable export input unavailable");
+        backups.requireProspective(2*MAX_ZIP+MAX_IMAGE);
+        backups.requireScratch(privateWork);
         VirtualSdBackupStore.Snapshot original = backups.verify(source.directory, identity);
         if (!sameSource(original, source)) throw new IOException("Export source changed");
         IOException writing = null;
@@ -115,6 +117,8 @@ final class VirtualSdPortableBackup {
         if (provider == null || backups == null || identity == null ||
                 privateWork == null || fault == null)
             throw new IOException("Portable input unavailable");
+        backups.requireProspective(MAX_ZIP+MAX_IMAGE);
+        backups.requireScratch(privateWork);
         if (Files.isSymbolicLink(privateWork)) throw new IOException("Linked import scratch directory");
         Files.createDirectories(privateWork);
         Path zipFile = privateWork.resolve("portable-" + UUID.randomUUID() + ".zip");

@@ -83,14 +83,21 @@ final class SessionReceiptStore {
 
     private final Path directory;
     private final FaultInjector faults;
+    private final StorageOwnership ownership;
 
     SessionReceiptStore(Path directory) {
         this(directory, NO_FAULTS);
     }
 
     SessionReceiptStore(Path directory, FaultInjector faults) {
+        this(directory,faults,null);
+    }
+
+    SessionReceiptStore(Path directory, FaultInjector faults, StorageOwnership ownership) {
         this.directory = directory.toAbsolutePath().normalize();
         this.faults = faults == null ? NO_FAULTS : faults;
+        this.ownership=ownership;
+        if(ownership!=null) ownership.requirePath(this.directory);
     }
 
     synchronized ReadResult read(Console console, String gameId) {
@@ -120,6 +127,15 @@ final class SessionReceiptStore {
     }
 
     synchronized ReadResult publish(Console console, String gameId, State state) throws IOException {
+        if (ownership!=null)
+            return ownership.run(VirtualSdGenerationStore.NO_CANCELLATION,() -> {
+                ownership.require(64*1024);
+                return publishOwned(console,gameId,state);
+            });
+        return publishOwned(console,gameId,state);
+    }
+
+    private ReadResult publishOwned(Console console,String gameId,State state) throws IOException {
         if (state == null || state == State.UNKNOWN) throw new IllegalArgumentException("Receipt state must be durable");
         validateIdentity(console, gameId);
         boolean directoryExisted = Files.isDirectory(directory);

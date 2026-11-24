@@ -171,7 +171,7 @@ public final class DsActivity extends Activity {
                 BuildConfig.E4_EXPECTED_PACKAGE, BuildConfig.E4B_JOURNEY,
                 BuildConfig.E4C_HISTORY, BuildConfig.E4D_PORTABLE,
                 BuildConfig.E4E_CLEAN_FINALIZE, BuildConfig.E4G_INJECTION_CANDIDATE,
-                BuildConfig.E4H_PROVISIONING, BuildConfig.E4J_SPARSE)) {
+                BuildConfig.E4H_PROVISIONING, BuildConfig.E4J_SPARSE, BuildConfig.E4K_COORDINATED)) {
             finish(); // A debug build may not reuse this entry point in any other package.
             return;
         }
@@ -430,10 +430,10 @@ public final class DsActivity extends Activity {
                     }
                 }
                 @Override public boolean startLoops(long token) { return startOwnedLoops(token); }
-                @Override public CheckpointStore checkpointStore() { return checkpointStore; }
-                @Override public HistoricalBranchStore historicalBranchStore() { return branchStore; }
-                @Override public ActiveTimelineStore activeTimelineStore() { return timelineStore; }
-                @Override public GameSaveStore canonicalGameSaveStore() { return saveStore; }
+                @Override public CheckpointStore checkpointStore() { return BuildConfig.E4K_COORDINATED ? null : checkpointStore; }
+                @Override public HistoricalBranchStore historicalBranchStore() { return BuildConfig.E4K_COORDINATED ? null : branchStore; }
+                @Override public ActiveTimelineStore activeTimelineStore() { return BuildConfig.E4K_COORDINATED ? null : timelineStore; }
+                @Override public GameSaveStore canonicalGameSaveStore() { return BuildConfig.E4K_COORDINATED ? null : saveStore; }
                 @Override public EmulatorSessionOwner.RestoreDisposition restoreHistoricalBranch(
                         HistoricalBranchStore.Branch branch) { return restoreBranch(branch); }
                 @Override public CheckpointStore.Identity checkpointIdentity() {
@@ -483,7 +483,9 @@ public final class DsActivity extends Activity {
                     if (coreReady) NativeDs.shutdown();
                     coreReady = false;
                 }
-            }, new SessionReceiptStore(new File(getFilesDir(), "session-receipts").toPath()));
+            }, new SessionReceiptStore(new File(BuildConfig.E4K_COORDINATED ?
+                    getFilesDir().getCanonicalFile() : getFilesDir(), "session-receipts").toPath(),
+                    SessionReceiptStore.NO_FAULTS, e4Bridge==null?null:e4Bridge.ownership()));
             if (!sessionOwner.initialize(hostToken)) {
                 message("DS core initialization failed or a previous host is unresolved");
                 return;
@@ -1117,7 +1119,7 @@ public final class DsActivity extends Activity {
                         BuildConfig.E4_EXPECTED_PACKAGE, BuildConfig.E4B_JOURNEY,
                         BuildConfig.E4C_HISTORY, BuildConfig.E4D_PORTABLE,
                         BuildConfig.E4E_CLEAN_FINALIZE, BuildConfig.E4G_INJECTION_CANDIDATE,
-                        BuildConfig.E4H_PROVISIONING, BuildConfig.E4J_SPARSE))
+                        BuildConfig.E4H_PROVISIONING, BuildConfig.E4J_SPARSE, BuildConfig.E4K_COORDINATED))
             return "E4 package gate failed";
         try {
             if (BuildConfig.E4B_JOURNEY && e4DenyBetaOnce &&

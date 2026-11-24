@@ -53,6 +53,7 @@ android {
         buildConfigField 'boolean', 'E4G_INJECTION_CANDIDATE', 'false'
         buildConfigField 'boolean', 'E4H_PROVISIONING', 'false'
         buildConfigField 'boolean', 'E4J_SPARSE', 'false'
+        buildConfigField 'boolean', 'E4K_COORDINATED', 'false'
         buildConfigField 'String', 'E4_EXPECTED_PACKAGE', '""'
         buildConfigField 'String', 'E4_CORE_SHA256', '""'
         buildConfigField 'String', 'E4_BASELINE_SHA256', '""'
@@ -242,6 +243,24 @@ android {
             buildConfigField 'String', 'E4_BASELINE_SHA256', '"' + verifiedE3BaselineSha + '"'
             externalNativeBuild { cmake { cppFlags '-DPLUMP_E3_DLDI_TEST=1 -DPLUMP_E4H_PROVISION=1' } }
         }
+        e4coord {
+            dimension 'mode'
+            applicationId 'dev.plump.emulator.e4coord'
+            versionNameSuffix '-e4k-coordinated'
+            buildConfigField 'boolean', 'E4_SLICE', 'true'
+            buildConfigField 'boolean', 'E4B_JOURNEY', 'true'
+            buildConfigField 'boolean', 'E4C_HISTORY', 'true'
+            buildConfigField 'boolean', 'E4D_PORTABLE', 'true'
+            buildConfigField 'boolean', 'E4E_CLEAN_FINALIZE', 'true'
+            buildConfigField 'boolean', 'E4G_INJECTION_CANDIDATE', 'true'
+            buildConfigField 'boolean', 'E4H_PROVISIONING', 'true'
+            buildConfigField 'boolean', 'E4J_SPARSE', 'true'
+            buildConfigField 'boolean', 'E4K_COORDINATED', 'true'
+            buildConfigField 'String', 'E4_EXPECTED_PACKAGE', '"dev.plump.emulator.e4coord"'
+            buildConfigField 'String', 'E4_CORE_SHA256', '"' + verifiedE4GCoreSha + '"'
+            buildConfigField 'String', 'E4_BASELINE_SHA256', '"' + verifiedE3BaselineSha + '"'
+            externalNativeBuild { cmake { cppFlags '-DPLUMP_E3_DLDI_TEST=1 -DPLUMP_E4H_PROVISION=1' } }
+        }
     }
     // The existing accepted production core files never change or get
     // overwritten. The experimental flavor uses a separately verified,
@@ -296,6 +315,10 @@ android {
             assets.srcDirs = ['build/e4g-core/assets', 'build/e4h-only/assets']
         }
         e4sparse {
+            jniLibs.srcDirs = ['build/e4g-core/jniLibs']
+            assets.srcDirs = ['build/e4g-core/assets', 'build/e4h-only/assets']
+        }
+        e4coord {
             jniLibs.srcDirs = ['build/e4g-core/jniLibs']
             assets.srcDirs = ['build/e4g-core/assets', 'build/e4h-only/assets']
         }
@@ -499,7 +522,9 @@ tasks.configureEach {
     if (name in ['mergeE4provisionDebugJniLibFolders', 'mergeE4provisionReleaseJniLibFolders',
                  'mergeE4provisionDebugAssets', 'mergeE4provisionReleaseAssets',
                  'mergeE4sparseDebugJniLibFolders', 'mergeE4sparseReleaseJniLibFolders',
-                 'mergeE4sparseDebugAssets', 'mergeE4sparseReleaseAssets']) {
+                 'mergeE4sparseDebugAssets', 'mergeE4sparseReleaseAssets',
+                 'mergeE4coordDebugJniLibFolders', 'mergeE4coordReleaseJniLibFolders',
+                 'mergeE4coordDebugAssets', 'mergeE4coordReleaseAssets']) {
         dependsOn tasks.named('verifyAndStageE4HInputs')
     }
     if (name in ['mergeE4injectionDebugJniLibFolders',

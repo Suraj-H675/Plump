@@ -52,9 +52,9 @@ def require(condition, message):
         raise Rejected(message)
 
 
-def owned(path):
+def owned(path, scope=OWNED):
     path = Path(os.path.abspath(path))
-    require(path != OWNED and path.is_relative_to(OWNED), "outside fresh E4I host area")
+    require(path != scope and path.is_relative_to(scope), "outside fresh owned host area")
     for entry in (path, *path.parents):
         require(not entry.is_symlink(), "linked path: " + str(entry))
     return path
@@ -144,8 +144,8 @@ def verified_image(directory, fields):
     return s.st_blocks*512
 
 
-def identity(fields):
-    require(all(fields.get(k)==v for k,v in IDENTITY.items()), "wrong ROM/core/ABI identity")
+def identity(fields, expected=IDENTITY):
+    require(all(fields.get(k)==v for k,v in expected.items()), "wrong ROM/core/ABI identity")
     require(fields["checkpoint_id"] == "none", "unresolved external checkpoint dependency")
 
 
@@ -171,8 +171,8 @@ def expected_head(fields, manifest_sha):
     return sha(data+b"head_sha256="+sha(data).encode()+b"\n")
 
 
-def inspect(root, pins=()):
-    root = owned(root)
+def inspect(root, pins=(), *, scope=OWNED, expected_identity=IDENTITY):
+    root = owned(root, scope)
     before = snapshot(root)
     top = children(root)
     require("canonical" in top and top <= {"canonical","branches","exports"},
@@ -208,7 +208,7 @@ def inspect(root, pins=()):
                 directory=path/"generations"/name
                 exact(directory,{"manifest.vsd","melonDS DS"})
                 raw,m=record(directory/"manifest.vsd",MANIFEST,"manifest_sha256")
-                identity(m)
+                identity(m, expected_identity)
                 seq=pos(m["sequence"]); gid=m["generation_id"]
                 require(m["format"]=="PLUMP_VIRTUAL_SD_GENERATION" and
                         m["version"]=="1" and m["status"]=="committed" and
@@ -252,7 +252,7 @@ def inspect(root, pins=()):
                 directory=root/"exports"/name
                 exact(directory,{"backup.vsdb","melonDS DS"})
                 raw,b=record(directory/"backup.vsdb",BACKUP,"record_sha256",4096)
-                identity(b); pos(b["created_ms"]); seq=pos(b["source_sequence"])
+                identity(b, expected_identity); pos(b["created_ms"]); seq=pos(b["source_sequence"])
                 require(b["format"]=="PLUMP_DS_VIRTUAL_SD_BACKUP" and b["version"]=="1" and
                         b["status"]=="complete" and b["backup_id"]==name[7:],"bad backup identity")
                 source=key(b["source_branch_id"],b["source_generation_id"])
@@ -273,7 +273,7 @@ def inspect(root, pins=()):
             # Cold candidates retain all metadata AND reconstructible image bytes.
         plan={"version":1,"scope":"owned-host-game-only","deletion_allowed":False,
               "migration_allowed":False,"global_namespace_lock_proven":False,
-              "identity":IDENTITY,"generations":generations,"heads":heads,"backups":backups,
+              "identity":expected_identity,"generations":generations,"heads":heads,"backups":backups,
               "pins":sorted(set(pins)),"inventory_sha256":sha(json.dumps(before,sort_keys=True).encode()),
               "caveat":"No app-wide lock for branch/export creation, checkpoints or detached stages. Not a production plan."}
         plan["plan_sha256"]=sha(json.dumps(plan,sort_keys=True,separators=(",",":")).encode())

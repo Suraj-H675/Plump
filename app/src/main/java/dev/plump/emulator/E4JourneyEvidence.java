@@ -22,7 +22,9 @@ final class E4JourneyEvidence {
 
     static synchronized void record(Context context, String event) {
         if (!BuildConfig.E4B_JOURNEY || context == null ||
-                !(BuildConfig.E4J_SPARSE ?
+                !(BuildConfig.E4K_COORDINATED ?
+                        E4SdBridge.E4K_PACKAGE.equals(context.getPackageName()) :
+                        BuildConfig.E4J_SPARSE ?
                         E4SdBridge.E4J_PACKAGE.equals(context.getPackageName()) :
                         BuildConfig.E4H_PROVISIONING ?
                         E4SdBridge.E4H_PACKAGE.equals(context.getPackageName()) :
@@ -39,7 +41,8 @@ final class E4JourneyEvidence {
                 event == null || event.length() > 350 || event.indexOf('\n') != -1 ||
                 event.indexOf('\r') != -1) return;
         try {
-            Path path = context.getFilesDir().toPath().resolve(BuildConfig.E4J_SPARSE ?
+            Path path = context.getFilesDir().toPath().resolve(BuildConfig.E4K_COORDINATED ?
+                    "e4k-coordinated-evidence.log" : BuildConfig.E4J_SPARSE ?
                     "e4j-sparse-evidence.log" : BuildConfig.E4H_PROVISIONING ?
                     "e4h-provisioning-evidence.log" : BuildConfig.E4G_INJECTION_CANDIDATE ?
                     "e4g-injection-evidence.log" : BuildConfig.E4E_CLEAN_FINALIZE ?

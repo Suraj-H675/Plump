@@ -73,9 +73,16 @@ final class VirtualSdBackupStore {
     private final VirtualSdGenerationStore.ImageValidator validate;
     private final long maximum;
     private final Fault fault;
+    private final StorageOwnership ownership;
 
     VirtualSdBackupStore(Path root, VirtualSdGenerationStore.DirectorySync sync,
                          VirtualSdGenerationStore.ImageValidator validate, long maximum, Fault fault) {
+        this(root,sync,validate,maximum,fault,null);
+    }
+
+    VirtualSdBackupStore(Path root, VirtualSdGenerationStore.DirectorySync sync,
+                         VirtualSdGenerationStore.ImageValidator validate, long maximum, Fault fault,
+                         StorageOwnership ownership) {
         if (root == null || sync == null || validate == null || fault == null ||
                 maximum < 512 || maximum % 512 != 0) throw new IllegalArgumentException();
         this.root = root.toAbsolutePath().normalize();
@@ -83,6 +90,19 @@ final class VirtualSdBackupStore {
         this.validate = validate;
         this.maximum = maximum;
         this.fault = fault;
+        this.ownership=ownership;
+        if(ownership!=null) ownership.requirePath(this.root);
+    }
+
+    void requireOwnership() throws IOException {
+        if(ownership!=null) ownership.requireHeld();
+    }
+    void requireProspective(long bytes) throws IOException {
+        requireOwnership();
+        if(ownership!=null) ownership.require(bytes);
+    }
+    void requireScratch(Path path) {
+        if(ownership!=null) ownership.requirePath(path);
     }
 
     /**
@@ -92,12 +112,14 @@ final class VirtualSdBackupStore {
      */
     synchronized Snapshot export(VirtualSdGenerationStore source,
                                  CheckpointStore.Identity identity, String branch) throws IOException {
+        requireOwnership();
         if (source == null || identity == null) throw new IOException("Missing source authority");
         checkBranch(branch);
         if (!source.matchesBackupAuthority(identity, branch))
             throw new IOException("Backup source does not own the exact game/core/branch");
         VirtualSdGenerationStore.Generation head = source.currentForWrite();
         if (head == null) throw new IOException("Cannot back up an empty virtual SD");
+        if(ownership!=null) ownership.require(head.imageBytes);
         if (head.imageBytes > maximum) throw new IOException("Backup exceeds bounded image size");
         boolean exportsExisted = Files.isDirectory(root, LinkOption.NOFOLLOW_LINKS);
         safeDir(root, true);
@@ -285,6 +307,7 @@ final class VirtualSdBackupStore {
     synchronized VirtualSdGenerationStore.Generation restoreIntoNewBranch(Path backup,
             CheckpointStore.Identity identity, String destinationBranch,
             VirtualSdGenerationStore destination) throws IOException {
+        requireOwnership();
         checkBranch(destinationBranch);
         if ("canonical".equals(destinationBranch) || destination == null)
             throw new IOException("Restore cannot replace canonical or an existing branch");

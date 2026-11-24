@@ -45,6 +45,7 @@ final class E4SdBridge {
     static final String E4G_PACKAGE = "dev.plump.emulator.e4injection";
     static final String E4H_PACKAGE = "dev.plump.emulator.e4provision";
     static final String E4J_PACKAGE = "dev.plump.emulator.e4sparse";
+    static final String E4K_PACKAGE = "dev.plump.emulator.e4coord";
     static boolean allowlistedPackage(String packageName, String expected, boolean e4b) {
         return allowlistedPackage(packageName, expected, e4b, false);
     }
@@ -72,8 +73,14 @@ final class E4SdBridge {
     static boolean allowlistedPackage(String packageName, String expected,
                                       boolean e4b, boolean e4c, boolean e4d,
                                       boolean e4e, boolean e4g, boolean e4h, boolean e4j) {
+        return allowlistedPackage(packageName,expected,e4b,e4c,e4d,e4e,e4g,e4h,e4j,false);
+    }
+    static boolean allowlistedPackage(String packageName, String expected,
+                                      boolean e4b, boolean e4c, boolean e4d,
+                                      boolean e4e, boolean e4g, boolean e4h, boolean e4j, boolean e4k) {
         return expected != null && expected.equals(packageName) &&
-                (e4j ? (e4h && e4g && e4e && e4b && e4c && e4d && E4J_PACKAGE.equals(packageName)) :
+                (e4k ? (e4j && e4h && e4g && e4e && e4b && e4c && e4d && E4K_PACKAGE.equals(packageName)) :
+                        e4j ? (e4h && e4g && e4e && e4b && e4c && e4d && E4J_PACKAGE.equals(packageName)) :
                         e4h ? (e4g && e4e && e4b && e4c && e4d && E4H_PACKAGE.equals(packageName)) :
                         e4g ? (e4e && e4b && e4c && e4d && E4G_PACKAGE.equals(packageName)) :
                         e4e ? (e4b && e4c && e4d && E4E_PACKAGE.equals(packageName)) :
@@ -85,6 +92,9 @@ final class E4SdBridge {
     static final long IMAGE_BYTES = VirtualSdFat16Validator.IMAGE_BYTES;
     static final long FREE_FLOOR = (2L * 1024 + 768) * 1024 * 1024;
     private static final int MAX_IMAGES = 10; // 1,280 MiB total, including quarantines and seed.
+    // Experimental admission ceiling only, NOT a retention or expiry policy.
+    static final long E4K_BYTE_BUDGET = 2L * 1024 * 1024 * 1024;
+    static final long E4K_METADATA_RESERVE = 4L * 1024 * 1024;
     private static final String TAG = "PlumpE4A";
     private static final String CORE_REV = "16f127dbb587a73371827ce79689c5d237c4b59b";
     private static final String FRONTEND_REV = "f394adbacb5722ee97c1b37c8064da9a25818310";
@@ -129,10 +139,11 @@ final class E4SdBridge {
         final String romSha;
         final String branchId;
         final Probe probe;
+        final StorageOwnership ownership;
 
         Prepared(VirtualSdGenerationStore store, VirtualSdGenerationStore.WorkingSession working,
                  VirtualSdGenerationStore.Generation previous, long oldCounter,
-                 int romId, String romSha, String branchId, Probe probe) {
+                 int romId, String romSha, String branchId, Probe probe, StorageOwnership ownership) {
             this.store = store;
             this.working = working;
             this.previous = previous;
@@ -141,9 +152,15 @@ final class E4SdBridge {
             this.romSha = romSha;
             this.branchId = branchId;
             this.probe = probe;
+            this.ownership = ownership;
         }
 
         Finalized finishAfterNativeClose(long[] fields) throws IOException {
+            return ownership == null ? finishOwned(fields) :
+                    ownership.run(VirtualSdGenerationStore.NO_CANCELLATION, () -> finishOwned(fields));
+        }
+
+        private Finalized finishOwned(long[] fields) throws IOException {
             if (closeConsumed) throw new IOException("RECOVERY_REQUIRED: duplicate native close or commit refused");
             closeConsumed = true;
             if (fields == null || fields.length != 22)
@@ -207,7 +224,10 @@ final class E4SdBridge {
         }
 
         void abortUnloaded() throws IOException {
-            if (!working.isTerminal()) working.close();
+            if (ownership == null) { if (!working.isTerminal()) working.close(); }
+            else ownership.run(VirtualSdGenerationStore.NO_CANCELLATION, () -> {
+                if (!working.isTerminal()) working.close(); return null;
+            });
         }
     }
 
@@ -248,6 +268,7 @@ final class E4SdBridge {
     private final Context app;
     private final Path root;
     private final StorageManager storage;
+    private final StorageOwnership ownership;
     private Probe probe;
 
     E4SdBridge(Context context) throws IOException {
@@ -256,7 +277,7 @@ final class E4SdBridge {
                 BuildConfig.E4_EXPECTED_PACKAGE, BuildConfig.E4B_JOURNEY,
                 BuildConfig.E4C_HISTORY, BuildConfig.E4D_PORTABLE,
                 BuildConfig.E4E_CLEAN_FINALIZE, BuildConfig.E4G_INJECTION_CANDIDATE,
-                BuildConfig.E4H_PROVISIONING, BuildConfig.E4J_SPARSE) ||
+                BuildConfig.E4H_PROVISIONING, BuildConfig.E4J_SPARSE, BuildConfig.E4K_COORDINATED) ||
                 !BuildConfig.E4_CORE_SHA256.matches("[0-9a-f]{64}") ||
                 !BuildConfig.E4_BASELINE_SHA256.matches("[0-9a-f]{64}"))
             throw new IOException("E4A storage is restricted to the disposable CC0 test package");
@@ -270,10 +291,28 @@ final class E4SdBridge {
         File core = new File(app.getApplicationInfo().nativeLibraryDir, "libmelondsds_libretro.so");
         if (!BuildConfig.E4_CORE_SHA256.equals(sha256(core.toPath())))
             throw new IOException("The installed DS core does not match this package's frozen SHA-256");
-        Files.createDirectories(root);
+        ownership=BuildConfig.E4K_COORDINATED ? new StorageOwnership(files.toPath(),
+                E4K_BYTE_BUDGET,FREE_FLOOR,
+                p -> new StatFs(p.toString()).getAvailableBytes(),
+                p -> storage.getAllocatableBytes(storage.getUuidForPath(p.toFile())),
+                p -> {
+                    try { return Math.multiplyExact(Os.lstat(p.toString()).st_blocks,512L); }
+                    catch(ErrnoException | ArithmeticException error) { throw new IOException("Allocated block query failed",error); }
+                }) : null;
+        coordinated(() -> { Files.createDirectories(root); return null; });
+    }
+
+    StorageOwnership ownership() { return ownership; }
+    private <T> T coordinated(StorageOwnership.Operation<T> operation) throws IOException {
+        return ownership == null ? operation.run() :
+                ownership.run(VirtualSdGenerationStore.NO_CANCELLATION,operation);
     }
 
     synchronized Probe probeAllocation() throws IOException {
+        return coordinated(this::probeAllocationOwned);
+    }
+
+    private Probe probeAllocationOwned() throws IOException {
         if (probe != null) return probe;
         requireBudget(2L * 1024 * 1024);
         Path path = root.resolve("allocation-probe-" + UUID.randomUUID());
@@ -341,6 +380,13 @@ final class E4SdBridge {
     synchronized Prepared prepare(String romSha, String branchId, byte[] rom,
             E4HProvisioning.NativeProvision provisioner,
             VirtualSdGenerationStore.TransactionControl control) throws IOException {
+        return ownership == null ? prepareOwned(romSha,branchId,rom,provisioner,control) :
+                ownership.run(control,() -> prepareOwned(romSha,branchId,rom,provisioner,control));
+    }
+
+    private Prepared prepareOwned(String romSha, String branchId, byte[] rom,
+            E4HProvisioning.NativeProvision provisioner,
+            VirtualSdGenerationStore.TransactionControl control) throws IOException {
         int romId;
         if (E3DiagnosticFatRecord.ROM_SHA256.equals(romSha)) romId = E3DiagnosticFatRecord.ROM_ID;
         else if (E3DiagnosticFatRecord.BETA_ROM_SHA256.equals(romSha)) romId = E3DiagnosticFatRecord.BETA_ROM_ID;
@@ -358,6 +404,10 @@ final class E4SdBridge {
             if (!"canonical".equals(branchId))
                 throw new IOException("An empty historical branch may never fall back to the canonical seed");
             requireBudget(IMAGE_BYTES);
+            if (ownership!=null) {
+                ownership.require(2*IMAGE_BYTES+E4K_METADATA_RESERVE);
+                requireImageSlots(2);
+            }
             if (BuildConfig.E4H_PROVISIONING) {
                 if (provisioner == null) throw new IOException("E4H requires detached native provisioning");
                 head = E4HProvisioning.initialize(store, root, seed, romSha, rom,
@@ -379,7 +429,8 @@ final class E4SdBridge {
         E3DiagnosticFatRecord.Record old = readFixtureRecord(head.imageFile,
                 head.sequence > 1, romId);
         requireBudget(IMAGE_BYTES);
-        VirtualSdGenerationStore.WorkingSession working = store.openSession();
+        VirtualSdGenerationStore.WorkingSession working = BuildConfig.E4K_COORDINATED ?
+                store.openSession(control) : store.openSession();
         Log.i(TAG, "E4A_COLD_HEAD rom=" + (romId == E3DiagnosticFatRecord.ROM_ID ? "ALPHA" : "BETA") +
                 " seq=" + head.sequence + " counter=" + old.counter +
                 " workingSha=verified priorSha=" + head.imageSha256);
@@ -387,7 +438,7 @@ final class E4SdBridge {
                 (romId == 0 ? "INPUT" : romId == E3DiagnosticFatRecord.ROM_ID ? "ALPHA" : "BETA") +
                 " branch=" + branchId + " seq=" + head.sequence + " counter=" + old.counter +
                 " sha256=" + head.imageSha256);
-        return new Prepared(store, working, head, old.counter, romId, romSha, branchId, proved);
+        return new Prepared(store, working, head, old.counter, romId, romSha, branchId, proved,ownership);
     }
 
     private static E3DiagnosticFatRecord.Record readFixtureRecord(Path image, boolean required,
@@ -409,7 +460,7 @@ final class E4SdBridge {
                 identity, branchId, IMAGE_BYTES, E4SdBridge::syncDirectory,
                 new VirtualSdFat16Validator(), point -> { }, capacity, imageAllocator(proved),
                 BuildConfig.E4J_SPARSE ? this::recordSparseCopy : null,
-                BuildConfig.E4J_SPARSE ? this::requireBudget : null);
+                BuildConfig.E4J_SPARSE ? this::requireBudget : null,ownership);
     }
 
     private void recordSparseCopy(Path source, Path target, boolean writable, boolean preallocated,
@@ -484,18 +535,23 @@ final class E4SdBridge {
         identity(romSha);
         return new VirtualSdBackupStore(root.resolve("rom-" + romSha).resolve("exports"),
                 E4SdBridge::syncDirectory,
-                new VirtualSdFat16Validator(), IMAGE_BYTES, VirtualSdBackupStore.NO_FAULT);
+                new VirtualSdFat16Validator(), IMAGE_BYTES, VirtualSdBackupStore.NO_FAULT,ownership);
     }
 
     /** Called only after an E4D owner-finalized close and verified private export. */
     synchronized VirtualSdPortableBackup.Export exportToSelectedDocument(
             String romSha, String backupId, Uri selected) throws IOException {
+        return coordinated(() -> exportToSelectedDocumentOwned(romSha,backupId,selected));
+    }
+    private VirtualSdPortableBackup.Export exportToSelectedDocumentOwned(
+            String romSha,String backupId,Uri selected) throws IOException {
         if (!BuildConfig.E4D_PORTABLE) throw new IOException("Portable SAF export is test-gated");
         requireContentUri(selected);
         VirtualSdBackupStore archive = backups(romSha);
         VirtualSdBackupStore.Snapshot source = archive.verify(
                 archive.rootDirectory().resolve("backup-" + canonicalUuid(backupId)), identity(romSha));
         requireBudget(IMAGE_BYTES);
+        if (ownership!=null) ownership.require(2*VirtualSdPortableBackup.MAX_ZIP+IMAGE_BYTES+E4K_METADATA_RESERVE);
         if (freeBytes() < FREE_FLOOR + IMAGE_BYTES)
             throw new IOException("SAF verification would cross the phone's storage safety floor");
         OutputStream output;
@@ -515,10 +571,15 @@ final class E4SdBridge {
 
     /** The SAF URI is an untrusted stream; no existing branch is writable during import. */
     synchronized String importSelectedDocumentAsNewBranch(String romSha, Uri selected) throws IOException {
+        return coordinated(() -> importSelectedDocumentOwned(romSha,selected));
+    }
+    private String importSelectedDocumentOwned(String romSha,Uri selected) throws IOException {
         if (!BuildConfig.E4D_PORTABLE) throw new IOException("Portable SAF import is test-gated");
         requireContentUri(selected);
         identity(romSha);
         requireBudget(IMAGE_BYTES);
+        if (ownership!=null) ownership.require(VirtualSdPortableBackup.MAX_ZIP+2*IMAGE_BYTES+E4K_METADATA_RESERVE);
+        if (ownership!=null) requireImageSlots(2);
         if (freeBytes() < FREE_FLOOR + IMAGE_BYTES * 3)
             throw new IOException("Import staging and restored branch exceed safety floor");
         VirtualSdPortableBackup.Verified verified;
@@ -550,6 +611,9 @@ final class E4SdBridge {
 
     /** Fork only a verified canonical HEAD, never an emulator state or live writer. */
     synchronized String forkCanonical(String romSha) throws IOException {
+        return coordinated(() -> forkCanonicalOwned(romSha));
+    }
+    private String forkCanonicalOwned(String romSha) throws IOException {
         if (!BuildConfig.E4C_HISTORY) throw new IOException("E4C-only branch operation");
         Probe proved = probeAllocation();
         Path canonical = branchRoot(romSha, "canonical");
@@ -579,6 +643,9 @@ final class E4SdBridge {
     }
 
     synchronized VirtualSdBackupStore.Snapshot export(String romSha, String branch) throws IOException {
+        return coordinated(() -> exportOwned(romSha,branch));
+    }
+    private VirtualSdBackupStore.Snapshot exportOwned(String romSha,String branch) throws IOException {
         if (!BuildConfig.E4C_HISTORY) throw new IOException("E4C-only export");
         requireBudget(IMAGE_BYTES);
         VirtualSdBackupStore.Snapshot verified = backups(romSha).export(
@@ -631,6 +698,9 @@ final class E4SdBridge {
     }
 
     synchronized String restoreAsNewBranch(String romSha, String backupId) throws IOException {
+        return coordinated(() -> restoreAsNewBranchOwned(romSha,backupId));
+    }
+    private String restoreAsNewBranchOwned(String romSha,String backupId) throws IOException {
         if (!BuildConfig.E4C_HISTORY) throw new IOException("E4C-only restore");
         String uuid = canonicalUuid(backupId);
         Path source = root.resolve("rom-" + romSha).resolve("exports").resolve("backup-" + uuid);
@@ -673,7 +743,7 @@ final class E4SdBridge {
 
     synchronized VirtualSdRetentionPlanner.Plan retentionDryRun(String romSha) throws IOException {
         if (!BuildConfig.E4C_HISTORY) throw new IOException("E4C-only retention planner");
-        return VirtualSdRetentionPlanner.inspect(branchRoot(romSha, "canonical").getParent());
+        return coordinated(() -> VirtualSdRetentionPlanner.inspect(branchRoot(romSha, "canonical").getParent()));
     }
 
     private static String canonicalUuid(String id) throws IOException {
@@ -725,8 +795,18 @@ final class E4SdBridge {
     }
 
     private void requireBudget(long newBytes) throws IOException {
+        if (ownership!=null) {
+            StorageOwnership.Admission admission=ownership.require(Math.addExact(newBytes,E4K_METADATA_RESERVE));
+            if (newBytes>0) E4JourneyEvidence.record(app,"E4K_ADMISSION allocated="+admission.allocated+
+                    " prospective="+admission.prospective+" cap="+E4K_BYTE_BUDGET+
+                    " free="+admission.filesystem+" allocatable="+admission.platform+" floor="+FREE_FLOOR);
+        }
         if (newBytes < 0 || freeBytes() < FREE_FLOOR + newBytes)
             throw new IOException("E4A stopped: 2 GiB preservation plus 768 MiB headroom would be crossed");
+        requireImageSlots(newBytes>=IMAGE_BYTES?1:0);
+    }
+
+    private void requireImageSlots(int additional) throws IOException {
         int images = 0;
         try (java.util.stream.Stream<Path> paths = Files.walk(root)) {
             for (Path path : (Iterable<Path>)paths::iterator) {
@@ -738,8 +818,8 @@ final class E4SdBridge {
                          path.getFileName().toString().startsWith("seed-"))) images++;
             }
         }
-        if (!permitsImageCount(images, newBytes >= IMAGE_BYTES,
-                BuildConfig.E4H_PROVISIONING ? MAX_IMAGES : BuildConfig.E4C_HISTORY ? 16 : MAX_IMAGES))
+        int cap=BuildConfig.E4H_PROVISIONING ? MAX_IMAGES : BuildConfig.E4C_HISTORY ? 16 : MAX_IMAGES;
+        if (additional<0 || additional>cap || images>cap-additional)
             throw new IOException("E4A bounded image-count cap reached; no historical files were removed");
     }
 

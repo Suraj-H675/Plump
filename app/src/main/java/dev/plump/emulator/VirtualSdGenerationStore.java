@@ -329,6 +329,7 @@ final class VirtualSdGenerationStore {
     interface CopyAdmission { void require(long bytes) throws IOException; }
     private final SparseImageCopy.Evidence sparseEvidence;
     private final CopyAdmission sparseAdmission;
+    private final StorageOwnership ownership;
     private LockLease recoveryLease;
     private WorkingSession recoverySession;
     private TransactionIdentity recoveryIdentity;
@@ -361,6 +362,16 @@ final class VirtualSdGenerationStore {
                              ImageValidator imageValidator, FaultInjector faultInjector,
                              StorageCapacity capacity, ImageAllocation imageAllocation,
                              SparseImageCopy.Evidence sparseEvidence, CopyAdmission sparseAdmission) {
+        this(root,identity,branchId,maxImageBytes,directorySync,imageValidator,faultInjector,
+                capacity,imageAllocation,sparseEvidence,sparseAdmission,null);
+    }
+
+    VirtualSdGenerationStore(Path root, CheckpointStore.Identity identity, String branchId,
+                             long maxImageBytes, DirectorySync directorySync,
+                             ImageValidator imageValidator, FaultInjector faultInjector,
+                             StorageCapacity capacity, ImageAllocation imageAllocation,
+                             SparseImageCopy.Evidence sparseEvidence, CopyAdmission sparseAdmission,
+                             StorageOwnership ownership) {
         if (identity == null || !"ds".equals(identity.console))
             throw new IllegalArgumentException("Virtual SD generations require a DS identity");
         if (branchId == null || !("canonical".equals(branchId) || isUuid(branchId)))
@@ -386,6 +397,18 @@ final class VirtualSdGenerationStore {
             throw new IllegalArgumentException("Sparse copy requires explicit admission and evidence");
         this.sparseEvidence = sparseEvidence;
         this.sparseAdmission = sparseAdmission;
+        this.ownership=ownership;
+        if(ownership!=null) ownership.requirePath(this.root);
+    }
+
+    private void requireOwnership() throws IOException {
+        if (ownership!=null) ownership.requireHeld();
+    }
+    private TransactionResult ownershipFailure() {
+        try { requireOwnership(); return null; }
+        catch(IOException error) {
+            return new TransactionResult(Outcome.RECOVERY_REQUIRED,null,null,error,false,false,false);
+        }
     }
 
     synchronized Generation initialize(Path preformattedImage) throws IOException {
@@ -410,6 +433,8 @@ final class VirtualSdGenerationStore {
     synchronized TransactionResult initializeTransaction(Path preformattedImage,
             String parentBranchId, String parentGenerationId, String candidateGenerationId,
             TransactionControl control, String expectedImageSha) {
+        TransactionResult denied=ownershipFailure();
+        if(denied!=null)return denied;
         control = control == null ? NO_CANCELLATION : control;
         LockLease lease = null;
         boolean retainLease = false;
@@ -444,6 +469,7 @@ final class VirtualSdGenerationStore {
             long imageBytes = Files.size(source);
             validateImageBounds(imageBytes);
             capacity.require(root, imageBytes, "the immutable virtual-SD baseline");
+            if (ownership!=null) ownership.require(imageBytes);
             imageValidator.validate(source);
             if (expectedImageSha != null &&
                     !requireSha256(expectedImageSha).equals(sha256(source, control)))
@@ -559,6 +585,7 @@ final class VirtualSdGenerationStore {
     }
 
     synchronized WorkingSession openSession(TransactionControl control) throws IOException {
+        requireOwnership();
         control = control == null ? NO_CANCELLATION : control;
         control.checkCancellation();
         ensureDirectories();
@@ -572,6 +599,7 @@ final class VirtualSdGenerationStore {
             quarantineStaleHeadTemps();
             quarantineAbandonedWorking();
             capacity.require(root, base.imageBytes, "an isolated virtual-SD working image");
+            if (ownership!=null) ownership.require(base.imageBytes);
             control.checkCancellation();
 
             String sessionId = UUID.randomUUID().toString();
@@ -621,6 +649,8 @@ final class VirtualSdGenerationStore {
     synchronized TransactionResult commitTransaction(WorkingSession session,
             CoreCloseReceipt receipt, String checkpointId, String candidateGenerationId,
             TransactionControl control) {
+        TransactionResult denied=ownershipFailure();
+        if(denied!=null)return denied;
         control = control == null ? NO_CANCELLATION : control;
         boolean retainLease = false;
         PublicationProgress progress = new PublicationProgress();
@@ -669,6 +699,7 @@ final class VirtualSdGenerationStore {
                 // Only a closed, exclusively owned WORKING image is replaced.
                 // Old HEAD and all immutable generations remain untouched.
                 capacity.require(root,imageBytes,"an additional sparse publication candidate");
+                if (ownership!=null) ownership.require(imageBytes);
                 sparseAdmission.require(imageBytes);
                 Path candidate=session.imageFile.resolveSibling("sparse-candidate-"+UUID.randomUUID());
                 SparseImageCopy.copy(session.imageFile,candidate,control,imageAllocation,false,imageSha,sparseEvidence);
@@ -777,6 +808,7 @@ final class VirtualSdGenerationStore {
     }
 
     synchronized void abort(WorkingSession session) throws IOException {
+        requireOwnership();
         requireSession(session);
         IOException failure = null;
         try {
@@ -809,6 +841,7 @@ final class VirtualSdGenerationStore {
      */
     synchronized Generation retireVerifiedUnchanged(WorkingSession session,
                                                     CoreCloseReceipt receipt) throws IOException {
+        requireOwnership();
         requireSession(session);
         try {
             requireNoPendingTransaction();
@@ -850,6 +883,7 @@ final class VirtualSdGenerationStore {
     }
 
     synchronized Generation current() throws IOException {
+        requireOwnership();
         ensureDirectories();
         requireNoRetainedRecoveryLease();
         try (LockLease ignored = acquireLock()) {
@@ -859,6 +893,7 @@ final class VirtualSdGenerationStore {
     }
 
     synchronized Generation currentForWrite() throws IOException {
+        requireOwnership();
         ensureDirectories();
         requireNoRetainedRecoveryLease();
         try (LockLease ignored = acquireLock()) {
@@ -893,6 +928,8 @@ final class VirtualSdGenerationStore {
 
     private TransactionResult reconcilePendingStrict(TransactionIdentity expected,
             TransactionControl control) {
+        TransactionResult denied=ownershipFailure();
+        if(denied!=null)return denied;
         control = control == null ? NO_CANCELLATION : control;
         LockLease lease = recoveryLease;
         boolean borrowedLease = lease != null;
@@ -1785,13 +1822,17 @@ final class VirtualSdGenerationStore {
     }
 
     private static String sha256(Path path) throws IOException {
+        long start=ImageVerificationProfile.start(), bytes=0;
         try {
             MessageDigest digest = MessageDigest.getInstance("SHA-256");
             try (var input = Files.newInputStream(path)) {
                 byte[] buffer = new byte[64 * 1024];
                 int count;
-                while ((count = input.read(buffer)) >= 0) if (count > 0) digest.update(buffer, 0, count);
+                while ((count = input.read(buffer)) >= 0) if (count > 0) {
+                    digest.update(buffer, 0, count);bytes+=count;
+                }
             }
+            ImageVerificationProfile.finish(start,"store-sha",path,bytes);
             return hex(digest.digest());
         } catch (NoSuchAlgorithmException impossible) {
             throw new IOException("SHA-256 is unavailable", impossible);
@@ -1799,6 +1840,7 @@ final class VirtualSdGenerationStore {
     }
 
     private static String sha256(Path path, TransactionControl control) throws IOException {
+        long start=ImageVerificationProfile.start(), bytes=0;
         try {
             MessageDigest digest = MessageDigest.getInstance("SHA-256");
             try (var input = Files.newInputStream(path)) {
@@ -1806,10 +1848,11 @@ final class VirtualSdGenerationStore {
                 int count;
                 while ((count = input.read(buffer)) >= 0) {
                     control.checkCancellation();
-                    if (count > 0) digest.update(buffer, 0, count);
+                    if (count > 0) {digest.update(buffer, 0, count);bytes+=count;}
                 }
             }
             control.checkCancellation();
+            ImageVerificationProfile.finish(start,"store-sha-cancellable",path,bytes);
             return hex(digest.digest());
         } catch (NoSuchAlgorithmException impossible) {
             throw new IOException("SHA-256 is unavailable", impossible);

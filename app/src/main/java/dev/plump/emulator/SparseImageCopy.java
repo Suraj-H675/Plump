@@ -26,6 +26,7 @@ final class SparseImageCopy {
         if (Files.isSymbolicLink(source) || !Files.isRegularFile(source, LinkOption.NOFOLLOW_LINKS))
             throw new IOException("Sparse source is not a regular image");
         long start = System.nanoTime(), length = Files.size(source), written = 0;
+        long profileStart=ImageVerificationProfile.start();
         if (length <= 0) throw new IOException("Empty sparse source");
         boolean reserved = false;
         MessageDigest sourceDigest = digest();
@@ -82,6 +83,7 @@ final class SparseImageCopy {
             out.force(true);
         }
         long copied=System.nanoTime();
+        ImageVerificationProfile.finish(profileStart,"copy-scan-force",source,length);
         byte[] observed=sourceDigest.digest();
         if (expectedSha!=null && !expectedSha.equals(hex(observed)) ||
                 Files.size(source)!=length || Files.size(target)!=length ||
@@ -100,10 +102,12 @@ final class SparseImageCopy {
     }
     private static byte[] hash(Path path, VirtualSdGenerationStore.TransactionControl control) throws IOException {
         MessageDigest md=digest();
+        long start=ImageVerificationProfile.start(),bytes=0;
         try (var in=Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS)) {
             byte[] b=new byte[BUFFER];
-            for(int n;(n=in.read(b))!=-1;) { control.checkCancellation();md.update(b,0,n); }
+            for(int n;(n=in.read(b))!=-1;) { control.checkCancellation();md.update(b,0,n);bytes+=n; }
         }
+        ImageVerificationProfile.finish(start,"copy-readback-sha",path,bytes);
         return md.digest();
     }
     private static MessageDigest digest() {
