@@ -22,7 +22,7 @@ final class E4JourneyEvidence {
 
     static synchronized void record(Context context, String event) {
         if (!BuildConfig.E4B_JOURNEY || context == null ||
-                !(BuildConfig.E4L_GENERAL ? E4LFixtureCatalog.PACKAGE.equals(context.getPackageName()) :
+                !(BuildConfig.E4M_RUNTIME ? E4MAdmission.PACKAGE.equals(context.getPackageName()) : BuildConfig.E4L_GENERAL ? E4LFixtureCatalog.PACKAGE.equals(context.getPackageName()) :
                         BuildConfig.E4K_COORDINATED ?
                         E4SdBridge.E4K_PACKAGE.equals(context.getPackageName()) :
                         BuildConfig.E4J_SPARSE ?
@@ -42,7 +42,7 @@ final class E4JourneyEvidence {
                 event == null || event.length() > 350 || event.indexOf('\n') != -1 ||
                 event.indexOf('\r') != -1) return;
         try {
-            Path path = context.getFilesDir().toPath().resolve(BuildConfig.E4L_GENERAL ? "e4l-general-evidence.log" : BuildConfig.E4K_COORDINATED ?
+            Path path = context.getFilesDir().toPath().resolve(BuildConfig.E4M_RUNTIME ? "e4m-runtime-evidence.log" : BuildConfig.E4L_GENERAL ? "e4l-general-evidence.log" : BuildConfig.E4K_COORDINATED ?
                     "e4k-coordinated-evidence.log" : BuildConfig.E4J_SPARSE ?
                     "e4j-sparse-evidence.log" : BuildConfig.E4H_PROVISIONING ?
                     "e4h-provisioning-evidence.log" : BuildConfig.E4G_INJECTION_CANDIDATE ?
@@ -59,7 +59,7 @@ final class E4JourneyEvidence {
                     StandardOpenOption.WRITE, StandardOpenOption.CREATE, StandardOpenOption.APPEND)) {
                 ByteBuffer buffer = ByteBuffer.wrap(line);
                 while (buffer.hasRemaining()) out.write(buffer);
-                if (event.startsWith("E4L_") || event.startsWith("COMMITTED ") || event.startsWith("COLD_READBACK ") ||
+                if (event.startsWith("E4M_") || event.startsWith("E4L_") || event.startsWith("COMMITTED ") || event.startsWith("COLD_READBACK ") ||
                         event.startsWith("SAVE_AND_CLOSE ") || event.startsWith("RECOVERY_CHOICE ") ||
                         event.startsWith("PROVISION") || event.startsWith("SPARSE_COPY "))
                     out.force(true);

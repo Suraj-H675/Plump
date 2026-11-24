@@ -49,6 +49,25 @@ public final class ActiveTimelineStoreTest {
         assertFalse(afterWrite.potentialExactStateAvailable());
     }
 
+    @Test public void identicalNativeSkipRequiresExactCommittedJournalAndNeverCreatesGeneration()throws Exception {
+        Path root=temporary.newFolder().toPath();
+        GameSaveStore canonical=saves(root.resolve("canonical"));
+        HistoricalBranchStore branches=branches(root.resolve("branches"));
+        ActiveTimelineStore store=timelines(root.resolve("timelines"));
+        assertTrue(store.resolveCold(true,ID,canonical,branches).mayLoad());
+        assertFalse(store.matchesVerifiedNative(ID,null,canonical,NATIVE));
+        canonical.write(ROM,NATIVE);
+        assertTrue(store.recordDurableSave(ID,null,canonical,NATIVE).committed);
+        assertTrue(store.matchesVerifiedNative(ID,null,canonical,NATIVE.clone()));
+        byte[] changed=NATIVE.clone();changed[0]^=1;
+        assertFalse(store.matchesVerifiedNative(ID,null,canonical,changed));
+        assertEquals(1,canonical.load(ROM).generation);
+        // A journal newer than its committed selector cannot be suppressed.
+        canonical.write(ROM,NATIVE);
+        assertThrows(IOException.class,()->store.matchesVerifiedNative(ID,null,canonical,NATIVE));
+        assertEquals(2,canonical.load(ROM).generation);
+    }
+
     @Test public void legacyV1CanonicalSaveWithoutBranchEvidenceGetsVerifiedSelector() throws Exception {
         Path root = temporary.newFolder().toPath();
         GameSaveStore canonical = saves(root.resolve("canonical"));

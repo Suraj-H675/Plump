@@ -17,15 +17,26 @@ import java.util.concurrent.TimeUnit;
 public final class E4LStorageHostProbe {
     private static final long MIB=1024*1024,SIZE=128*MIB,FLOOR=2816*MIB,BUDGET=640*MIB;
     private static final String CORE="55035f7f0e471e6816264eac2481c493682da2812fa724623a3b0c8a77b3373d";
-    private static final Path SCOPE=Path.of("app/build/p4-e4l").toAbsolutePath().normalize();
+    private static Path SCOPE=Path.of("app/build/p4-e4l").toAbsolutePath().normalize();
     private static final Path SEED=Path.of("app/build/p4-e3a/baseline/dldi_sd_card.bin").toAbsolutePath();
     private static final VirtualSdGenerationStore.TransactionControl NORMAL=VirtualSdGenerationStore.NO_CANCELLATION;
 
     public static void main(String[] args)throws Exception {
-        if(args.length!=4 || !(args[0].equals("example")||args[0].equals("multi")))
+        boolean runtime=args.length==4 && args[0].equals("paint");
+        if(runtime) SCOPE=Path.of("app/build/p4-e4m").toAbsolutePath().normalize();
+        if(args.length!=4 || !(args[0].equals("example")||args[0].equals("multi")||runtime))
             throw new IllegalArgumentException("example|multi FRESH_ROOT LICENSED_ROM ORACLE_PATCHED_ROM");
         String fixture=args[0];Path root=owned(args[1]);
-        byte[] rom=Files.readAllBytes(Path.of(args[2]));Path patched=owned(args[3]);
+        Path raw=runtime?owned(args[2]):Path.of(args[2]);
+        byte[] rom=Files.readAllBytes(raw);Path patched=owned(args[3]);
+        if(runtime) {
+            if(!raw.equals(SCOPE.resolve("roms/paint/plump_e4m_paint.nds")))
+                throw new IOException("Host workload must be locally built CC0 painter");
+            long start=System.nanoTime();
+            String result=command(SCOPE.resolve("runtime-probe").toString(),raw.toString(),patched.toString());
+            if(!result.contains("ADMITTED mode=3 sram=0"))throw new IOException("Runtime admission rejected");
+            System.out.println("RUNTIME_ORACLE "+ms(start)+"ms "+result);
+        }
         var proof=new E4HProvisioning.RomProof(hash(rom),hash(patched),Math.toIntExact(Files.size(patched)));
         if(E4LNativeStorage.inspect(rom)!=E4LNativeStorage.Mode.HOMEBREW_DLDI_CANDIDATE)
             throw new IOException("Not a bounded DS DLDI candidate");
@@ -157,7 +168,7 @@ public final class E4LStorageHostProbe {
     private static long[] run(Path root,String fixture,Path save,String mode,int frames,String action,String label)
             throws IOException {
         Path result=Files.createDirectory(root.resolve(label)),system=Files.createDirectory(result.resolve("system"));
-        Process process=new ProcessBuilder("python3","tests/roms/verify-p4-e4l-native.py",fixture,
+        Process process=new ProcessBuilder("python3",(fixture.equals("paint")?"tests/roms/verify-p4-e4m-native.py":"tests/roms/verify-p4-e4l-native.py"),fixture,
                 save.toString(),system.toString(),result.toString(),mode,Integer.toString(frames),action)
                 .redirectErrorStream(true).redirectOutput(result.resolve("native.log").toFile()).start();
         try {

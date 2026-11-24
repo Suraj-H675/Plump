@@ -36,24 +36,25 @@ RECEIPT_KEYS = ("version","state","first_error","last_error","last_fat_result",
                 "read_only","folder_sync","dirty","flush_attempted","flush_succeeded",
                 "close_attempted","close_succeeded")
 
-def owned(raw):
+def owned(raw, build=BUILD):
     p=Path(raw).absolute()
-    if not p.is_relative_to(BUILD) or p == BUILD or p.resolve() != p:
+    if not p.is_relative_to(build) or p == build or p.resolve() != p:
         raise ValueError("Only owned nonsymlink E4L build paths allowed")
     return p
 
-def main():
-    if len(sys.argv)!=8: raise SystemExit("FIXTURE SAVE SYSTEM RESULT plain|sd|provision|cut-provision FRAMES none|write|rewrite")
-    fixture, save, system, result, mode, frames, action=sys.argv[1:]
+def main(argv=None, *, build=BUILD, fixtures=FIXTURES, schedule=None, sram_in=None, sram_out=False, rewind=False):
+    argv=sys.argv if argv is None else argv
+    if len(argv)!=8: raise SystemExit("FIXTURE SAVE SYSTEM RESULT plain|sd|provision|cut-provision FRAMES none|write|rewrite")
+    fixture, save, system, result, mode, frames, action=argv[1:]
     frames=int(frames)
-    if fixture not in FIXTURES or mode not in ("plain","sd","provision","cut-provision") or action not in ("none","write","rewrite"):
+    if fixture not in fixtures or mode not in ("plain","sd","provision","cut-provision") or action not in ("none","write","rewrite"):
         raise ValueError("Unknown licensed fixture or mode")
     if not (mode in ("provision","cut-provision") and frames==0 and action=="none") and not (mode in ("plain","sd") and 1<=frames<=360):
         raise ValueError("Unbounded or contradictory frame plan")
-    save,system,result=map(owned,(save,system,result))
+    save,system,result=(owned(p,build) for p in (save,system,result))
     if not save.is_dir() or not system.is_dir() or not result.is_dir():
         raise ValueError("Missing disposable directories")
-    raw,expected=FIXTURES[fixture];rom=ROOT/raw
+    raw,expected=fixtures[fixture];rom=ROOT/raw
     if rom.is_symlink() or digest(rom)!=expected or digest(CORE)!=CORE_SHA:
         raise ValueError("Pinned licensed fixture/core mismatch")
     image=save/"melonDS DS/dldi_sd_card.bin"
@@ -78,7 +79,7 @@ def main():
         b"melonds_dsi_sdcard":b"disabled",b"melonds_dsi_sdcard_sync_sdcard_to_host":b"disabled",
     }
     paths={9:os.fsencode(system),30:os.fsencode(system),31:os.fsencode(save)}
-    seen=set();video_count=audio_count=polls=frame=0;crc=None;center=None
+    seen=set();video_count=audio_count=nonzero_samples=polls=frame=0;crc=None;center=None
     @Environment
     def environment(command,pointer):
         if not pointer:return False
@@ -105,18 +106,23 @@ def main():
                 (result/"last-frame.xrgb").write_bytes(pixels)
     @Audio
     def audio(left,right):
-        nonlocal audio_count
-        audio_count+=1
+        nonlocal audio_count,nonzero_samples
+        audio_count+=1;nonzero_samples+=bool(left or right)
     @AudioBatch
     def audio_batch(data,count):
-        nonlocal audio_count
-        audio_count+=count;return count
+        nonlocal audio_count,nonzero_samples
+        audio_count+=count
+        if count:
+            samples=ct.cast(data,ct.POINTER(ct.c_int16*(2*count))).contents
+            nonzero_samples+=sum(x!=0 for x in samples)
+        return count
     @Poll
     def poll():
         nonlocal polls
         polls+=1
     @Input
     def input_state(port,device,index,key):
+        if schedule is not None:return schedule(fixture,frame,action,port,device,index,key)
         if port or device!=1 or index or action=="none":return 0
         if fixture=="example":
             return int((action=="write" and 80<=frame<82 and key==8) or
@@ -133,6 +139,8 @@ def main():
     core.retro_get_memory_size.argtypes=[ct.c_uint];core.retro_get_memory_size.restype=ct.c_size_t
     core.retro_get_memory_data.argtypes=[ct.c_uint];core.retro_get_memory_data.restype=ct.c_void_p
     core.retro_serialize_size.restype=ct.c_size_t
+    core.retro_serialize.argtypes=[ct.c_void_p,ct.c_size_t];core.retro_serialize.restype=ct.c_bool
+    core.retro_unserialize.argtypes=[ct.c_void_p,ct.c_size_t];core.retro_unserialize.restype=ct.c_bool
     core.melondsds_dldi_close_v1.restype=ct.c_bool
     data=ct.create_string_buffer(rom.read_bytes())
     info=GameInfo(b"plump-local.nds",ct.cast(data,ct.c_void_p),len(data)-1,None)
@@ -147,13 +155,42 @@ def main():
                 raise RuntimeError("Missing ready bounded SD at load")
         elif initial["state"]!=0 or image.exists():
             raise RuntimeError("No-SD route opened DLDI storage")
+        if sram_in is not None:
+            data_in=owned(sram_in,build).read_bytes()
+            memory=core.retro_get_memory_data(0)
+            if not memory or len(data_in)!=sram:raise RuntimeError("Wrong restore SRAM length")
+            ct.memmove(memory,data_in,sram)
+            if ct.string_at(memory,sram)!=data_in:raise RuntimeError("Native restore mismatch")
         if mode=="cut-provision":
             # No close or publication. Controller must SIGKILL this exact process.
             print("PROVISION_CUT_AFTER_NATIVE_LOAD",flush=True)
             sys.stdin.read(1)
             raise RuntimeError("Expected process interruption")
-        for frame in range(frames):core.retro_run()
+        saved_state=None; before_rewind=None
+        for frame in range(frames):
+            if rewind and frame==90:
+                state_size=core.retro_serialize_size()
+                if not 0<state_size<=64*1024*1024:raise RuntimeError("Unbounded serializer")
+                saved_state=ct.create_string_buffer(state_size)
+                if not core.retro_serialize(saved_state,state_size):raise RuntimeError("State capture refused")
+                before_rewind=ct.string_at(core.retro_get_memory_data(0),sram)
+            core.retro_run()
+        if rewind:
+            assert saved_state is not None
+            newer=ct.string_at(core.retro_get_memory_data(0),sram)
+            if newer==before_rewind:raise RuntimeError("Guest write missing before rewind")
+            if not core.retro_unserialize(saved_state,len(saved_state)):raise RuntimeError("State restore failed")
+            older=ct.string_at(core.retro_get_memory_data(0),sram)
+            if older!=before_rewind or older==newer:raise RuntimeError("Unexpected rewind behavior")
+            for label,payload in (("before-state",before_rewind),("newer-native",newer),("after-state",older)):
+                (result/(label+".bin")).write_bytes(payload)
+            print("NATIVE_REWIND_CONFIRMED",len(saved_state),"bytes",hashlib.sha256(newer).hexdigest(),
+                  hashlib.sha256(older).hexdigest(),flush=True)
         executed_at=time.monotonic_ns()
+        if sram_out:
+            memory=core.retro_get_memory_data(0)
+            if not memory or sram<=0:raise RuntimeError("No native SRAM")
+            (result/"sram.bin").write_bytes(ct.string_at(memory,sram))
         pre=status(core)
         state_size=core.retro_serialize_size() if frames else None
         if sd:
@@ -177,7 +214,7 @@ def main():
             raise RuntimeError("No-SD route created an image")
         after=None
     report={"fixture":fixture,"rom_sha256":expected,"core_sha256":CORE_SHA,"mode":mode,"action":action,
-            "frames":video_count,"audio_samples":audio_count,"input_polls":polls,"frame_crc":crc,"center_rgb":center,
+            "frames":video_count,"audio_samples":audio_count,"nonzero_audio_values":nonzero_samples,"input_polls":polls,"frame_crc":crc,"center_rgb":center,
             "image_before":before,"image_after":after,"sram_bytes":sram,"serializer_bytes":state_size,
             "initial":initial,"before_close":pre,"after_close":post,"close_returned":closed,
             "load_ms":(loaded_at-t)//1000000,"execution_ms":(executed_at-loaded_at)//1000000,

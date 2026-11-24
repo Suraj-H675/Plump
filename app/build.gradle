@@ -55,6 +55,7 @@ android {
         buildConfigField 'boolean', 'E4J_SPARSE', 'false'
         buildConfigField 'boolean', 'E4K_COORDINATED', 'false'
         buildConfigField 'boolean', 'E4L_GENERAL', 'false'
+        buildConfigField 'boolean', 'E4M_RUNTIME', 'false'
         buildConfigField 'String', 'E4_EXPECTED_PACKAGE', '""'
         buildConfigField 'String', 'E4_CORE_SHA256', '""'
         buildConfigField 'String', 'E4_BASELINE_SHA256', '""'
@@ -281,6 +282,26 @@ android {
             buildConfigField 'String', 'E4_BASELINE_SHA256', '"' + verifiedE3BaselineSha + '"'
             externalNativeBuild { cmake { cppFlags '-DPLUMP_E3_DLDI_TEST=1 -DPLUMP_E4H_PROVISION=1' } }
         }
+        e4runtime {
+            dimension 'mode'
+            applicationId 'dev.plump.emulator.e4runtime'
+            versionNameSuffix '-e4m-runtime'
+            buildConfigField 'boolean', 'E4_SLICE', 'true'
+            buildConfigField 'boolean', 'E4B_JOURNEY', 'true'
+            buildConfigField 'boolean', 'E4C_HISTORY', 'true'
+            buildConfigField 'boolean', 'E4D_PORTABLE', 'true'
+            buildConfigField 'boolean', 'E4E_CLEAN_FINALIZE', 'true'
+            buildConfigField 'boolean', 'E4G_INJECTION_CANDIDATE', 'true'
+            buildConfigField 'boolean', 'E4H_PROVISIONING', 'true'
+            buildConfigField 'boolean', 'E4J_SPARSE', 'true'
+            buildConfigField 'boolean', 'E4K_COORDINATED', 'true'
+            buildConfigField 'boolean', 'E4L_GENERAL', 'true'
+            buildConfigField 'boolean', 'E4M_RUNTIME', 'true'
+            buildConfigField 'String', 'E4_EXPECTED_PACKAGE', '"dev.plump.emulator.e4runtime"'
+            buildConfigField 'String', 'E4_CORE_SHA256', '"' + verifiedE4GCoreSha + '"'
+            buildConfigField 'String', 'E4_BASELINE_SHA256', '"' + verifiedE3BaselineSha + '"'
+            externalNativeBuild { cmake { cppFlags '-DPLUMP_E3_DLDI_TEST=1 -DPLUMP_E4H_PROVISION=1 -DPLUMP_E4M_RUNTIME=1'; arguments '-DPLUMP_E4M_RUNTIME=ON' } }
+        }
     }
     // The existing accepted production core files never change or get
     // overwritten. The experimental flavor uses a separately verified,
@@ -345,6 +366,10 @@ android {
         e4general {
             jniLibs.srcDirs = ['build/e4g-core/jniLibs']
             assets.srcDirs = ['build/e4l-only/assets']
+        }
+        e4runtime {
+            jniLibs.srcDirs = ['build/e4g-core/jniLibs']
+            assets.srcDirs = ['build/e4m-only/assets']
         }
     }
 
@@ -632,4 +657,16 @@ tasks.configureEach {
     if (name in ['mergeE4generalDebugJniLibFolders', 'mergeE4generalReleaseJniLibFolders',
                  'mergeE4generalDebugAssets', 'mergeE4generalReleaseAssets'])
         dependsOn tasks.named('verifyAndStageE4LInputs')
+}
+
+tasks.register('verifyAndStageE4MInputs') {
+    dependsOn tasks.named('verifyAndStageE4GInputs')
+    doLast {
+        copy { from file('build/e4g-core/assets/e4-fat16-baseline.e4seed'); into file('build/e4m-only/assets') }
+    }
+}
+tasks.configureEach {
+    if (name in ['mergeE4runtimeDebugJniLibFolders', 'mergeE4runtimeReleaseJniLibFolders',
+                 'mergeE4runtimeDebugAssets', 'mergeE4runtimeReleaseAssets'])
+        dependsOn tasks.named('verifyAndStageE4MInputs')
 }

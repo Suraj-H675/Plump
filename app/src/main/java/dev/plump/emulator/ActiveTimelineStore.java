@@ -388,6 +388,18 @@ final class ActiveTimelineStore {
         requireNative(target, identity, entry.nativeGeneration, entry.nativeSha256);
     }
 
+    /** Only a verified committed selector and its exact durable bytes may
+     * suppress an identical native save. Missing/corrupt evidence is not equal. */
+    synchronized boolean matchesVerifiedNative(CheckpointStore.Identity identity,String branchId,
+            GameSaveStore target,byte[] candidate) throws IOException {
+        promotions.assertUnblocked(identity);
+        Entry current=requireCommitted(identity);
+        requireTimeline(current,branchId);
+        GameSaveStore.Recovery durable=requireNative(target,identity,current.nativeGeneration,current.nativeSha256);
+        return current.nativeGeneration>0 && durable.bytes!=null && candidate!=null &&
+                MessageDigest.isEqual(durable.bytes,candidate);
+    }
+
     /** Called after every durable PLSV write; publishes and verifies the new selector generation. */
     synchronized SelectionResult recordDurableSave(CheckpointStore.Identity identity, String branchId,
                                                    GameSaveStore target, byte[] written) throws IOException {

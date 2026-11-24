@@ -474,6 +474,9 @@ Java_dev_plump_emulator_NativeDs_provisionE4h(JNIEnv* env, jclass, jbyteArray by
     if (!experimentalDldi || loaded || !api.handle || !api.dldiStatus || !api.dldiClose)
         return nullptr;
     if (loadCoreLocked(env, bytes) || env->ExceptionCheck() || !loaded) return nullptr;
+#ifdef PLUMP_E4M_RUNTIME
+    if(api.memorySize(0)!=0) { unload(); return nullptr; }
+#endif
     DldiStatusV1 before{}, after{};
     jlongArray result = nullptr;
     if (api.dldiStatus(&before) && before.version == 1 && before.state == 2 &&

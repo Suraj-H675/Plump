@@ -61,6 +61,8 @@ public final class DsActivity extends Activity {
     private HistoricalBranchStore.Branch activeBranch;
     private CheckpointStore.Identity activeIdentity;
     private byte[] activeRom;
+    private E4MAdmission activeRuntime;
+    private volatile boolean runtimePrompt;
     private File systemDirectory, canonicalCoreDirectory;
     private String gameId;
     private long frames, lastStats;
@@ -191,9 +193,10 @@ public final class DsActivity extends Activity {
         if (!BuildConfig.E4B_JOURNEY)
             toolbar.addView(status, new LinearLayout.LayoutParams(0, dp(56), 1));
         Button open = new Button(this);
-        open.setText(BuildConfig.E4_SLICE ? "Games" : "Open");
+        open.setText(BuildConfig.E4_SLICE && !BuildConfig.E4M_RUNTIME ? "Games" : "Open");
         open.setOnClickListener(v -> {
-            if (BuildConfig.E4L_GENERAL) {
+            if(BuildConfig.E4M_RUNTIME) { if(!e4Switching && !runtimePrompt) openRom(); }
+            else if (BuildConfig.E4L_GENERAL) {
                 E4LFixtureCatalog.Entry[] entries=E4LFixtureCatalog.entries();
                 String[] titles=new String[entries.length];
                 for(int i=0;i<entries.length;i++) titles[i]=entries[i].title;
@@ -237,6 +240,10 @@ public final class DsActivity extends Activity {
             saveSd.setTextSize(10);
             saveSd.setOnClickListener(v -> {
                 if (gameId == null || !loaded) { message("No DS game loaded to save"); return; }
+                if(BuildConfig.E4M_RUNTIME) {
+                    if(activeRuntime!=null && activeRom!=null) startRuntimeOpen(activeRom,activeRuntime);
+                    return;
+                }
                 if(BuildConfig.E4L_GENERAL) {
                     E4LFixtureCatalog.Entry entry=E4LFixtureCatalog.bySha(gameId);
                     if(entry!=null) openE4Fixture(entry.label);
@@ -257,7 +264,7 @@ public final class DsActivity extends Activity {
             // E4E disposable-only deliberately invalidates a COPY of the native
             // receipt after close. The native image and previous HEAD are never
             // altered. Useful for a safe device rejected-close acceptance proof.
-            if (BuildConfig.E4E_CLEAN_FINALIZE) {
+            if (BuildConfig.E4E_CLEAN_FINALIZE && !BuildConfig.E4M_RUNTIME) {
                 Button reject = new Button(this);
                 reject.setText("Reject close");
                 reject.setTextSize(9);
@@ -411,8 +418,11 @@ public final class DsActivity extends Activity {
                 @Override public EmulatorSessionOwner.StopResult finalizeStorageBeforeUnload() {
                     if (!BuildConfig.E4_SLICE) return EmulatorSessionOwner.StopResult.legacy(true);
                     if (BuildConfig.E4L_GENERAL && e4Active==null) {
+                        if(BuildConfig.E4M_RUNTIME && activeRuntime!=null && !activeRuntime.sd() &&
+                                nativeGameLoaded && coreReady && activeRuntime.sha.equals(gameId))
+                            return EmulatorSessionOwner.StopResult.legacy(true);
                         E4LFixtureCatalog.Entry entry=E4LFixtureCatalog.bySha(gameId);
-                        if(entry!=null && !entry.sd() && nativeGameLoaded && coreReady)
+                        if(!BuildConfig.E4M_RUNTIME && entry!=null && !entry.sd() && nativeGameLoaded && coreReady)
                             return EmulatorSessionOwner.StopResult.legacy(true);
                     }
                     E4SdBridge.Prepared active = e4Active;
@@ -520,6 +530,10 @@ public final class DsActivity extends Activity {
             if (top.getHolder().getSurface().isValid()) NativeDs.topSurface(top.getHolder().getSurface());
             if (bottom.getHolder().getSurface().isValid()) NativeDs.bottomSurface(bottom.getHolder().getSurface());
             message("Select a DS ROM. After Activity or process recreation, native cartridge save is the fallback; exact-frame resume is unavailable.");
+            if(BuildConfig.E4M_RUNTIME) {
+                message("Open a local DS ROM. SD storage requires explicit selection. No save-state restore.");
+                return;
+            }
             if (BuildConfig.E4_SLICE) {
                 message("CC0 DS — isolated storage. Gameplay changes remain unsaved until Save completes.");
                 if (BuildConfig.E4D_PORTABLE &&
@@ -650,10 +664,111 @@ public final class DsActivity extends Activity {
             return;
         }
         if (request != REQUEST_ROM || result != RESULT_OK || data == null || data.getData() == null || !coreReady) return;
+        if(BuildConfig.E4M_RUNTIME) { inspectRuntimeDocument(data.getData()); return; }
         byte[] bytes;
         try { bytes = readRom(data.getData()); }
         catch (IOException failure) { message("Cannot read DS file: " + failure.getMessage()); return; }
         openRomBytes(bytes);
+    }
+
+    private void inspectRuntimeDocument(Uri uri) {
+        if(e4Switching || runtimePrompt || e4Destroyed)return;
+        if(loaded && !sessionOwner.pause(hostToken)) {
+            message("Current game could not pause safely");return;
+        }
+        e4Switching=true;
+        message("Checking imported DS ROM…");
+        new Thread(()->{
+            try {
+                long t=android.os.SystemClock.elapsedRealtime();
+                byte[] bytes=readRom(uri);
+                long readMs=android.os.SystemClock.elapsedRealtime()-t;
+                t=android.os.SystemClock.elapsedRealtime();
+                E4MAdmission admission=E4MAdmission.inspect(bytes);
+                E4JourneyEvidence.record(this,"E4M_ADMITTED sha="+admission.sha+" bytes="+bytes.length+
+                        " mode="+admission.mode+" sram="+admission.sram+" readMs="+readMs+
+                        " inspectMs="+(android.os.SystemClock.elapsedRealtime()-t));
+                runOnUiThread(()->{
+                    e4Switching=false;
+                    if(e4Destroyed) {
+                        new Thread(()->{if(hostToken!=null)sessionOwner.closeHost(hostToken);},"Plump-runtime-abandoned").start();
+                        return;
+                    }
+                    if(admission.mode==E4MAdmission.DLDI) {
+                        runtimePrompt=true;
+                        new android.app.AlertDialog.Builder(this).setTitle("Choose homebrew storage")
+                                .setMessage("This ROM contains DLDI support. Only enable virtual SD when the homebrew explicitly needs FAT storage. No SD is the safe default. Switching storage after save history exists is not supported.")
+                                .setPositiveButton("No SD",(d,w)->{runtimePrompt=false;confirmRuntimeOpen(bytes,admission,false);})
+                                .setNegativeButton("Enable virtual SD",(d,w)->{runtimePrompt=false;confirmRuntimeOpen(bytes,admission,true);})
+                                .setNeutralButton("Cancel",(d,w)->cancelRuntimePrompt())
+                                .setOnCancelListener(d->cancelRuntimePrompt()).show();
+                    } else confirmRuntimeOpen(bytes,admission,false);
+                });
+            }catch(IOException | RuntimeException | LinkageError failure) {
+                E4JourneyEvidence.record(this,"E4M_REJECTED admission");
+                message("ROM refused: "+failure.getMessage());
+                e4Switching=false;
+                if(e4Destroyed && hostToken!=null)sessionOwner.closeHost(hostToken);
+                else runOnUiThread(()->cancelRuntimePrompt());
+            }
+        },"Plump-ROM-admission").start();
+    }
+
+    private void cancelRuntimePrompt() {
+        runtimePrompt=false;
+        if(!e4Destroyed && loaded && foreground && !userPaused && !e4Switching)
+            sessionOwner.resume(hostToken);
+    }
+
+    private void confirmRuntimeOpen(byte[] bytes,E4MAdmission admission,boolean sd) {
+        // Same active ROM switches through the existing controlled close,
+        // not the crash recovery dialog.
+        SessionReceiptStore.ReadResult prior=sessionOwner.readReceipt(EmulatorSessionOwner.Console.DS,admission.sha);
+        if(!admission.sha.equals(gameId) && (prior.corrupt || prior.state==SessionReceiptStore.State.RUNNING ||
+                prior.state==SessionReceiptStore.State.PAUSED)) {
+            runtimePrompt=true;
+            new android.app.AlertDialog.Builder(this).setTitle("Recover DS progress?")
+                    .setMessage("Previous closure was not confirmed. Only the last verified saved progress can be opened.")
+                    .setPositiveButton("Open verified save",(d,w)->{runtimePrompt=false;startRuntimeOpen(bytes,admission,sd);})
+                    .setNegativeButton("Cancel",(d,w)->cancelRuntimePrompt())
+                    .setOnCancelListener(d->cancelRuntimePrompt()).show();
+        } else startRuntimeOpen(bytes,admission,sd);
+    }
+
+    private void startRuntimeOpen(byte[] bytes,E4MAdmission admission) {
+        startRuntimeOpen(bytes,admission,admission.sd());
+    }
+
+    private void startRuntimeOpen(byte[] bytes,E4MAdmission admission,boolean sd) {
+        if(e4Switching || e4Destroyed || runtimePrompt)return;
+        if(loaded && !sessionOwner.pause(hostToken)) {message("Current game could not pause safely");return;}
+        e4Switching=true;
+        e4CAction=E4CAction.OPEN;
+        e4CRequestedBranch="canonical";
+        new Thread(()->{
+            try {
+                admission.requireRom(bytes);
+                long t=android.os.SystemClock.elapsedRealtime();
+                E4MAdmission selected=sd?(admission.sd()?admission:admission.withSd(bytes)):admission;
+                if(selected.sd()!=sd)throw new IOException("Storage choice mismatch");
+                // Verify opposite-route evidence before old session retirement
+                // and again inside the actual storage ownership interval.
+                e4Bridge.ownership().run(VirtualSdGenerationStore.NO_CANCELLATION,()->{
+                    E4MAdmission.requireRoute(getFilesDir().getCanonicalFile().toPath(),selected.sha,sd);
+                    return null;
+                });
+                E4JourneyEvidence.record(this,"E4M_ROUTE sha="+selected.sha+" sd="+sd+" proofMs="+
+                        (android.os.SystemClock.elapsedRealtime()-t)+(sd?" padded="+selected.padded+
+                                " injected="+selected.proof.injectedSha:""));
+                if(!e4Destroyed)openRomBytes(bytes,selected);
+            }catch(IOException | RuntimeException | LinkageError failure){
+                E4JourneyEvidence.record(this,"E4M_REJECTED route");
+                message("ROM storage refused: "+failure.getMessage());
+            }finally{
+                e4Switching=false;
+                if(e4Destroyed && hostToken!=null)sessionOwner.closeHost(hostToken);
+            }
+        },"Plump-runtime-storage").start();
     }
 
     private void openE4Fixture(String label) {
@@ -902,7 +1017,7 @@ public final class DsActivity extends Activity {
     }
 
     private void closeE4Game() {
-        if (!BuildConfig.E4B_JOURNEY || e4Destroyed || e4Switching || hostToken == null) return;
+        if (!BuildConfig.E4B_JOURNEY || e4Destroyed || e4Switching || runtimePrompt || hostToken == null) return;
         if (loaded && !sessionOwner.pause(hostToken)) {
             e4Update(new E4JourneyStatus(E4JourneyStatus.State.RECOVERY_REQUIRED,
                     e4GameName(gameId), 0, 0, "Cannot close until running frames stop"));
@@ -928,6 +1043,7 @@ public final class DsActivity extends Activity {
     }
 
     private static String e4GameName(String romSha) {
+        if(BuildConfig.E4M_RUNTIME)return romSha==null?"DS":"DS "+romSha.substring(0,8);
         if(BuildConfig.E4L_GENERAL) {
             E4LFixtureCatalog.Entry entry=E4LFixtureCatalog.bySha(romSha);
             return entry==null?"DS":entry.label;
@@ -1005,14 +1121,18 @@ public final class DsActivity extends Activity {
                 E3DiagnosticFatRecord.ROM_SHA256;
     }
 
-    private void openRomBytes(byte[] bytes) {
+    private void openRomBytes(byte[] bytes) { openRomBytes(bytes,null); }
+    private void openRomBytes(byte[] bytes,E4MAdmission runtime) {
         String identity = identity(bytes);
-        final E4LFixtureCatalog.Entry general=BuildConfig.E4L_GENERAL?E4LFixtureCatalog.bySha(identity):null;
-        if(BuildConfig.E4L_GENERAL && (general==null || E4LNativeStorage.inspect(bytes)!=general.mode)) {
+        if(BuildConfig.E4M_RUNTIME && (runtime==null || !identity.equals(runtime.sha))) {
+            message("Runtime ROM admission missing or mismatched");return;
+        }
+        final E4LFixtureCatalog.Entry general=BuildConfig.E4L_GENERAL && !BuildConfig.E4M_RUNTIME?E4LFixtureCatalog.bySha(identity):null;
+        if(BuildConfig.E4L_GENERAL && !BuildConfig.E4M_RUNTIME && (general==null || E4LNativeStorage.inspect(bytes)!=general.mode)) {
             message("E4L rejected unknown licensed ROM or storage mode");
             return;
         }
-        final boolean sd=BuildConfig.E4_SLICE && (!BuildConfig.E4L_GENERAL || general.sd());
+        final boolean sd=BuildConfig.E4_SLICE && (BuildConfig.E4M_RUNTIME ? runtime.sd() : (!BuildConfig.E4L_GENERAL || general.sd()));
         if (BuildConfig.E4_SLICE && !BuildConfig.E4L_GENERAL &&
                 !E3DiagnosticFatRecord.ROM_SHA256.equals(identity) &&
                 !E3DiagnosticFatRecord.BETA_ROM_SHA256.equals(identity) &&
@@ -1026,10 +1146,14 @@ public final class DsActivity extends Activity {
         EmulatorSessionOwner.OpenResult opened = sessionOwner.open(hostToken, identity,
                 new EmulatorSessionOwner.GameLoader() {
                     @Override public String loadAndRestore() {
-                        if (sd) return loadE4Game(bytes, identity);
+                        if (sd) return loadE4Game(bytes, identity,runtime);
                         if (BuildConfig.E4L_GENERAL) {
                             try {
-                                return e4Bridge.ownership().run(VirtualSdGenerationStore.NO_CANCELLATION,()->{e4Bridge.ownership().require(8L*1024*1024);return loadPlain();});
+                                return e4Bridge.ownership().run(VirtualSdGenerationStore.NO_CANCELLATION,()->{
+                                    if(BuildConfig.E4M_RUNTIME)
+                                        E4MAdmission.requireRoute(getFilesDir().getCanonicalFile().toPath(),identity,false);
+                                    e4Bridge.ownership().require(8L*1024*1024);return loadPlain();
+                                });
                             } catch(IOException e) { return "E4L no-SD load refused: "+e.getMessage(); }
                         }
                         return loadPlain();
@@ -1046,6 +1170,14 @@ public final class DsActivity extends Activity {
                         } catch (IOException failure) {
                             return "Pinned DS identity is unavailable; saved histories were preserved";
                         }
+                        if(BuildConfig.E4M_RUNTIME) {
+                            String initError=initializeForTimeline(null);
+                            if(initError!=null)return "DS core initialization refused: "+initError;
+                            String issue=NativeDs.load(bytes);
+                            if(issue!=null)return "DS ROM rejected: "+issue;
+                            nativeGameLoaded=true;
+                            if(NativeDs.saveSize()!=runtime.sram)return "Native save region differs from admission";
+                        }
                         timeline[0] = timelineStore.resolveCold(true, pinnedIdentity[0], saveStore, branchStore);
                         if (!timeline[0].mayLoad())
                             return "Timeline recovery requires an explicit internal choice: " + timeline[0].detail;
@@ -1054,6 +1186,7 @@ public final class DsActivity extends Activity {
                         activeIdentity = pinnedIdentity[0];
                         activeBranch = timeline[0].branch;
                         activeSaveStore = activeBranch == null ? saveStore : activeBranch.saves;
+                        if(!BuildConfig.E4M_RUNTIME) {
                         String initError = initializeForTimeline(activeBranch);
                         if (initError != null) return "DS core could not open selected timeline storage: " + initError;
                         String issue = NativeDs.load(bytes);
@@ -1061,6 +1194,7 @@ public final class DsActivity extends Activity {
                         nativeGameLoaded = true;
                         if(BuildConfig.E4L_GENERAL && NativeDs.saveSize()!=general.sramBytes)
                             return "E4L native cartridge region differs from verified route";
+                        }
                         recovery[0] = new GameSaveStore.Recovery(timeline[0].nativeSave,
                                 timeline[0].detail, timeline[0].nativeGeneration,
                                 timeline[0].nativeSave == null ? GameSaveStore.Status.UNKNOWN : GameSaveStore.Status.AVAILABLE);
@@ -1077,6 +1211,7 @@ public final class DsActivity extends Activity {
                                     " restored="+(timeline[0].nativeSave!=null)+" generation="+timeline[0].nativeGeneration);
                         loaded = true;
                         activeRom = bytes.clone();
+                        activeRuntime=runtime;
                         gameId = identity;
                         frames = 0;
                         userPaused = false;
@@ -1097,6 +1232,7 @@ public final class DsActivity extends Activity {
                         nativeGameLoaded = loaded = false;
                         gameId = null;
                         activeRom = null;
+                        activeRuntime=null;
                         activeBranch = null;
                         activeIdentity = null;
                         activeSaveStore = saveStore;
@@ -1185,7 +1321,7 @@ public final class DsActivity extends Activity {
             message("DS loaded, but run start is blocked by an unresolved session transition");
     }
 
-    private String loadE4Game(byte[] bytes, String romSha) {
+    private String loadE4Game(byte[] bytes, String romSha,E4MAdmission runtime) {
         if (!BuildConfig.E4_SLICE || e4Bridge == null || !e4Switching ||
                 !E4SdBridge.allowlistedRuntime(getPackageName()))
             return "E4 package gate failed";
@@ -1223,7 +1359,7 @@ public final class DsActivity extends Activity {
                                     }
                                     @Override public void publicationResolved(String id,
                                             VirtualSdGenerationStore.Outcome outcome) { }
-                                }) : e4Bridge.prepare(romSha, branch);
+                                },runtime) : e4Bridge.prepare(romSha, branch);
             } else e4Active = e4Bridge.prepare(romSha);
             // Reuse the normal two-screen renderer/audio/touch host, but only
             // mount the new immutable-store working image in the E3F core.
@@ -1251,6 +1387,9 @@ public final class DsActivity extends Activity {
             }
             if (issue != null) return "E4A pinned homebrew refused: " + issue;
             nativeGameLoaded = true;
+            if(BuildConfig.E4M_RUNTIME && NativeDs.saveSize()!=0)
+                return "Combined cartridge and SD authority unsupported";
+            activeRuntime=runtime;
             activeIdentity = new CheckpointStore.Identity("ds", romSha, "melondsds-libretro",
                     "16f127dbb587a73371827ce79689c5d237c4b59b",
                     "f394adbacb5722ee97c1b37c8064da9a25818310",
@@ -1404,7 +1543,7 @@ public final class DsActivity extends Activity {
     }
 
     private void togglePause() {
-        if (BuildConfig.E4_SLICE && e4Switching) {
+        if (BuildConfig.E4_SLICE && (e4Switching || runtimePrompt)) {
             message("E4A cannot change pause state during a storage transition");
             return;
         }
@@ -1616,6 +1755,12 @@ public final class DsActivity extends Activity {
             byte[] data = NativeDs.snapshot();
             if (data == null || data.length != size)
                 throw new IOException("DS cartridge SRAM returned no complete snapshot");
+            long saveStart=BuildConfig.E4M_RUNTIME?android.os.SystemClock.elapsedRealtime():0;
+            if(BuildConfig.E4M_RUNTIME && timelineStore.matchesVerifiedNative(activeIdentity,branchId,destination,data)) {
+                E4JourneyEvidence.record(this,"E4M_CARTRIDGE_UNCHANGED rom="+gameId+" sha256="+ActiveTimelineStore.sha256(data)+
+                        " ms="+(android.os.SystemClock.elapsedRealtime()-saveStart));
+                return true;
+            }
             writeAttempted = true;
             destination.write(gameId, data);
             ActiveTimelineStore.SelectionResult pointer = timelineStore.recordDurableSave(
@@ -1624,8 +1769,9 @@ public final class DsActivity extends Activity {
                     !ActiveTimelineStore.sha256(data).equals(pointer.nativeSha256))
                 throw new IOException("Active timeline native generation failed post-write verification");
             if(BuildConfig.E4L_GENERAL)
-                E4JourneyEvidence.record(this,"E4L_CARTRIDGE_COMMITTED rom="+gameId+
-                        " generation="+pointer.nativeGeneration+" sha256="+pointer.nativeSha256);
+                E4JourneyEvidence.record(this,(BuildConfig.E4M_RUNTIME?"E4M_CARTRIDGE_COMMITTED":"E4L_CARTRIDGE_COMMITTED")+" rom="+gameId+
+                        " generation="+pointer.nativeGeneration+" sha256="+pointer.nativeSha256+
+                        (BuildConfig.E4M_RUNTIME?" ms="+(android.os.SystemClock.elapsedRealtime()-saveStart):""));
             return true;
         } catch (IOException failure) {
             if (writeAttempted && activeIdentity != null && timelineStore != null)
@@ -1714,7 +1860,7 @@ public final class DsActivity extends Activity {
     @Override protected void onResume() {
         super.onResume();
         foreground = true;
-        if (loaded && !userPaused && !e4Switching && !sessionOwner.resume(hostToken))
+        if (loaded && !userPaused && !e4Switching && !runtimePrompt && !sessionOwner.resume(hostToken))
             message("DS resume blocked; prior stop, save or receipt is unresolved");
     }
 

@@ -91,8 +91,8 @@ final class E4SdBridge {
     }
     static boolean allowlistedRuntime(String packageName) {
         if (BuildConfig.E4L_GENERAL)
-            return E4LFixtureCatalog.allowlisted(packageName,BuildConfig.E4_EXPECTED_PACKAGE,
-                    BuildConfig.E4L_GENERAL,BuildConfig.E4K_COORDINATED) &&
+            return (BuildConfig.E4M_RUNTIME ? E4MAdmission.PACKAGE.equals(packageName) && E4MAdmission.PACKAGE.equals(BuildConfig.E4_EXPECTED_PACKAGE) && BuildConfig.E4K_COORDINATED : E4LFixtureCatalog.allowlisted(packageName,BuildConfig.E4_EXPECTED_PACKAGE,
+                    BuildConfig.E4L_GENERAL,BuildConfig.E4K_COORDINATED)) &&
                     BuildConfig.E4B_JOURNEY && BuildConfig.E4C_HISTORY && BuildConfig.E4D_PORTABLE &&
                     BuildConfig.E4E_CLEAN_FINALIZE && BuildConfig.E4G_INJECTION_CANDIDATE &&
                     BuildConfig.E4H_PROVISIONING && BuildConfig.E4J_SPARSE;
@@ -405,16 +405,32 @@ final class E4SdBridge {
     synchronized Prepared prepare(String romSha, String branchId, byte[] rom,
             E4HProvisioning.NativeProvision provisioner,
             VirtualSdGenerationStore.TransactionControl control) throws IOException {
-        return ownership == null ? prepareOwned(romSha,branchId,rom,provisioner,control) :
-                ownership.run(control,() -> prepareOwned(romSha,branchId,rom,provisioner,control));
+        return prepare(romSha,branchId,rom,provisioner,control,null);
+    }
+    synchronized Prepared prepare(String romSha,String branchId,byte[] rom,
+            E4HProvisioning.NativeProvision provisioner,VirtualSdGenerationStore.TransactionControl control,
+            E4MAdmission admission) throws IOException {
+        return ownership == null ? prepareOwned(romSha,branchId,rom,provisioner,control,admission) :
+                ownership.run(control,() -> prepareOwned(romSha,branchId,rom,provisioner,control,admission));
     }
 
     private Prepared prepareOwned(String romSha, String branchId, byte[] rom,
             E4HProvisioning.NativeProvision provisioner,
-            VirtualSdGenerationStore.TransactionControl control) throws IOException {
+            VirtualSdGenerationStore.TransactionControl control,E4MAdmission admission) throws IOException {
         E4HProvisioning.RomProof generalProof = null;
         int romId;
-        if (BuildConfig.E4L_GENERAL) {
+        if(BuildConfig.E4M_RUNTIME) {
+            if(admission==null || !admission.sd() || !romSha.equals(admission.sha) || !"canonical".equals(branchId))
+                throw new IOException("Runtime SD admission missing or mismatched");
+            admission.requireRom(rom);
+            E4MAdmission.requireRoute(root.getParent(),romSha,true);
+            // Reject insufficient capacity before creating a seed or branch.
+            int images=E4MAdmission.prospectiveSdImages(root,romSha);
+            ownership.require(images*IMAGE_BYTES+E4K_METADATA_RESERVE);
+            requireImageSlots(images);
+            generalProof=admission.proof;
+            romId=-1;
+        } else if (BuildConfig.E4L_GENERAL) {
             E4LFixtureCatalog.Entry entry=E4LFixtureCatalog.bySha(romSha);
             if (entry==null || !entry.sd() || !"canonical".equals(branchId))
                 throw new IOException("E4L requires a pinned SD candidate and canonical branch");
@@ -552,7 +568,9 @@ final class E4SdBridge {
     }
 
     private CheckpointStore.Identity identity(String romSha) throws IOException {
-        if (BuildConfig.E4L_GENERAL) {
+        if(BuildConfig.E4M_RUNTIME) {
+            if(romSha==null || !romSha.matches("[0-9a-f]{64}"))throw new IOException("Invalid runtime ROM identity");
+        } else if (BuildConfig.E4L_GENERAL) {
             E4LFixtureCatalog.Entry entry=E4LFixtureCatalog.bySha(romSha);
             if(entry==null || !entry.sd()) throw new IOException("Unknown E4L SD ROM identity");
         } else if (!E3DiagnosticFatRecord.ROM_SHA256.equals(romSha) &&
