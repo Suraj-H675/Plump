@@ -22,18 +22,19 @@ public final class E4LStorageHostProbe {
     private static final VirtualSdGenerationStore.TransactionControl NORMAL=VirtualSdGenerationStore.NO_CANCELLATION;
 
     public static void main(String[] args)throws Exception {
-        boolean runtime=args.length==4 && args[0].equals("paint");
-        if(runtime) SCOPE=Path.of("app/build/p4-e4m").toAbsolutePath().normalize();
+        boolean e4n=args.length==4 && (args[0].equals("directory")||args[0].equals("nested"));
+        boolean runtime=args.length==4 && (args[0].equals("paint")||e4n);
+        if(runtime) SCOPE=Path.of(e4n?"app/build/p4-e4n":"app/build/p4-e4m").toAbsolutePath().normalize();
         if(args.length!=4 || !(args[0].equals("example")||args[0].equals("multi")||runtime))
             throw new IllegalArgumentException("example|multi FRESH_ROOT LICENSED_ROM ORACLE_PATCHED_ROM");
         String fixture=args[0];Path root=owned(args[1]);
         Path raw=runtime?owned(args[2]):Path.of(args[2]);
         byte[] rom=Files.readAllBytes(raw);Path patched=owned(args[3]);
         if(runtime) {
-            if(!raw.equals(SCOPE.resolve("roms/paint/plump_e4m_paint.nds")))
+            if(!raw.equals(SCOPE.resolve(e4n?"roms/"+(fixture.equals("directory")?"directory.nds":"nested-64m.nds"):"roms/paint/plump_e4m_paint.nds")))
                 throw new IOException("Host workload must be locally built CC0 painter");
             long start=System.nanoTime();
-            String result=command(SCOPE.resolve("runtime-probe").toString(),raw.toString(),patched.toString());
+            String result=command(SCOPE.resolve(e4n?"runtime-probe-final":"runtime-probe").toString(),raw.toString(),patched.toString());
             if(!result.contains("ADMITTED mode=3 sram=0"))throw new IOException("Runtime admission rejected");
             System.out.println("RUNTIME_ORACLE "+ms(start)+"ms "+result);
         }
@@ -92,7 +93,7 @@ public final class E4LStorageHostProbe {
         System.out.println("PROVISION_SUCCESS fixture="+fixture+" ms="+ms(t)+" sha="+first.imageSha256);
         var history=new ArrayList<VirtualSdGenerationStore.Generation>();history.add(first);
         var head=first;
-        String[] actions={"none","write","write","none","rewrite"};
+        String[] actions=fixture.equals("directory")?new String[]{"none","none"}:new String[]{"none","write","write","none","rewrite"};
         for(int i=0;i<actions.length;i++) {
             String action=actions[i];t=System.nanoTime();
             // Distinct Java store instance on each cold open; prior history retained.
@@ -168,7 +169,7 @@ public final class E4LStorageHostProbe {
     private static long[] run(Path root,String fixture,Path save,String mode,int frames,String action,String label)
             throws IOException {
         Path result=Files.createDirectory(root.resolve(label)),system=Files.createDirectory(result.resolve("system"));
-        Process process=new ProcessBuilder("python3",(fixture.equals("paint")?"tests/roms/verify-p4-e4m-native.py":"tests/roms/verify-p4-e4l-native.py"),fixture,
+        Process process=new ProcessBuilder("python3",(fixture.equals("directory")||fixture.equals("nested")?"tests/roms/verify-p4-e4n-native.py":fixture.equals("paint")?"tests/roms/verify-p4-e4m-native.py":"tests/roms/verify-p4-e4l-native.py"),fixture,
                 save.toString(),system.toString(),result.toString(),mode,Integer.toString(frames),action)
                 .redirectErrorStream(true).redirectOutput(result.resolve("native.log").toFile()).start();
         try {

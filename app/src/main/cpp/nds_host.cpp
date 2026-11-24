@@ -434,7 +434,12 @@ static jstring loadCoreLocked(JNIEnv* env, jbyteArray bytes) {
     unload();
     const jsize size = env->GetArrayLength(bytes);
     if (size < 512 || size > 64 * 1024 * 1024) return problem(env, "Invalid DS cartridge size");
+#ifdef PLUMP_E4M_RUNTIME
+    try {rom.resize(size);}
+    catch(const std::bad_alloc&) {return problem(env,"Insufficient native memory for ROM input");}
+#else
     rom.resize(size);
+#endif
     env->GetByteArrayRegion(bytes, 0, size, reinterpret_cast<jbyte*>(rom.data()));
     if (env->ExceptionCheck()) { rom.clear(); return problem(env, "Could not read DS ROM"); }
     // Reset *after* validating/copying input so an invalid picker result does
@@ -442,7 +447,13 @@ static jstring loadCoreLocked(JNIEnv* env, jbyteArray bytes) {
     resetBeforeNextLoad();
     const GameInfo content{"plump-local.nds", rom.data(), rom.size(), nullptr};
     needsCoreReset = true; // A failed load may also leave partial core state.
-    if (!api.load(&content)) {
+    const bool accepted=api.load(&content);
+#ifdef PLUMP_E4M_RUNTIME
+    // Exact accepted frontend GameInfo owns its own deep copy. Retaining
+    // the host input allocation after retro_load_game is redundant.
+    std::vector<uint8_t>().swap(rom);
+#endif
+    if (!accepted) {
         api.unload(); // Clean up any partially loaded core tasks/console.
         unload();
         return problem(env, "melonDS rejected DS ROM");

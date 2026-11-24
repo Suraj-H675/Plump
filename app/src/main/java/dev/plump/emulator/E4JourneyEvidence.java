@@ -59,7 +59,7 @@ final class E4JourneyEvidence {
                     StandardOpenOption.WRITE, StandardOpenOption.CREATE, StandardOpenOption.APPEND)) {
                 ByteBuffer buffer = ByteBuffer.wrap(line);
                 while (buffer.hasRemaining()) out.write(buffer);
-                if (event.startsWith("E4M_") || event.startsWith("E4L_") || event.startsWith("COMMITTED ") || event.startsWith("COLD_READBACK ") ||
+                if (event.startsWith("E4N_") || event.startsWith("E4M_") || event.startsWith("E4L_") || event.startsWith("COMMITTED ") || event.startsWith("COLD_READBACK ") ||
                         event.startsWith("SAVE_AND_CLOSE ") || event.startsWith("RECOVERY_CHOICE ") ||
                         event.startsWith("PROVISION") || event.startsWith("SPARSE_COPY "))
                     out.force(true);

@@ -14,7 +14,7 @@ final class E4MAdmission {
     static final int CARTRIDGE=1, PLAIN=2, DLDI=3;
     static final int MAX=64*1024*1024;
     private static native int[] nativeInspect(byte[] bytes) throws IOException;
-    private static native byte[] nativePatched(byte[] bytes) throws IOException;
+    private static native String nativePatchedSha(byte[] bytes) throws IOException;
 
     final String sha;
     final int mode,sram,padded;
@@ -42,9 +42,9 @@ final class E4MAdmission {
     E4MAdmission withSd(byte[] bytes) throws IOException {
         requireRom(bytes);
         if(mode!=DLDI || sram!=0)throw new IOException("Explicit SD requires bounded DLDI homebrew");
-        byte[] patched=nativePatched(bytes);
-        if(patched==null || patched.length!=padded)throw new IOException("Incorrect padded proof length");
-        return new E4MAdmission(sha,mode,sram,padded,new E4HProvisioning.RomProof(sha,sha(patched),padded));
+        String patched=nativePatchedSha(bytes);
+        if(patched==null || !patched.matches("[0-9a-f]{64}"))throw new IOException("Invalid native proof digest");
+        return new E4MAdmission(sha,mode,sram,padded,new E4HProvisioning.RomProof(sha,patched,padded));
     }
     boolean sd(){return proof!=null;}
     void requireRom(byte[] bytes)throws IOException {
@@ -96,6 +96,19 @@ final class E4MAdmission {
         if(Files.exists(path,LinkOption.NOFOLLOW_LINKS))return true;
         if(!Files.notExists(path,LinkOption.NOFOLLOW_LINKS))throw new IOException("Storage evidence unreadable");
         return false;
+    }
+    // JNI-owned direct view is consumed synchronously, never stored.
+    private static String digestPatched(java.nio.ByteBuffer bytes) {
+        try {
+            MessageDigest md=MessageDigest.getInstance("SHA-256");
+            md.update(bytes);
+            return hex(md.digest());
+        }catch(NoSuchAlgorithmException e){throw new AssertionError(e);}
+    }
+    private static String hex(byte[] bytes) {
+        StringBuilder out=new StringBuilder(64);
+        for(byte b:bytes)out.append(Character.forDigit((b>>4)&15,16)).append(Character.forDigit(b&15,16));
+        return out.toString();
     }
     private static String sha(byte[] bytes) {
         try {

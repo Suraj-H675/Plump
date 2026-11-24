@@ -63,6 +63,11 @@ public final class DsActivity extends Activity {
     private byte[] activeRom;
     private E4MAdmission activeRuntime;
     private volatile boolean runtimePrompt;
+    private boolean runtimePicker;
+    private volatile android.os.CancellationSignal runtimeRead;
+    private volatile RuntimeImportGate runtimeGate;
+    private RuntimeImportMemory runtimeMemory;
+    private Button runtimeOpenButton;
     private File systemDirectory, canonicalCoreDirectory;
     private String gameId;
     private long frames, lastStats;
@@ -195,7 +200,10 @@ public final class DsActivity extends Activity {
         Button open = new Button(this);
         open.setText(BuildConfig.E4_SLICE && !BuildConfig.E4M_RUNTIME ? "Games" : "Open");
         open.setOnClickListener(v -> {
-            if(BuildConfig.E4M_RUNTIME) { if(!e4Switching && !runtimePrompt) openRom(); }
+            if(BuildConfig.E4M_RUNTIME) {
+                if(runtimeRead!=null)cancelRuntimeRead();
+                else if(!e4Switching && !runtimePrompt && !runtimePicker)openRom();
+            }
             else if (BuildConfig.E4L_GENERAL) {
                 E4LFixtureCatalog.Entry[] entries=E4LFixtureCatalog.entries();
                 String[] titles=new String[entries.length];
@@ -229,6 +237,7 @@ public final class DsActivity extends Activity {
                         .show();
             } else openRom();
         });
+        runtimeOpenButton=open;
         toolbar.addView(open, new LinearLayout.LayoutParams(dp(78), dp(56)));
         pauseButton = new Button(this);
         pauseButton.setText("Pause");
@@ -630,7 +639,11 @@ public final class DsActivity extends Activity {
         picker.addCategory(Intent.CATEGORY_OPENABLE);
         picker.setType("*/*");
         picker.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-        startActivityForResult(picker, REQUEST_ROM);
+        if(BuildConfig.E4M_RUNTIME)runtimePicker=true;
+        try {startActivityForResult(picker, REQUEST_ROM);}
+        catch(android.content.ActivityNotFoundException failure) {
+            runtimePicker=false;message("No document picker available");
+        }
     }
 
     @Override protected void onActivityResult(int request, int result, Intent data) {
@@ -663,8 +676,15 @@ public final class DsActivity extends Activity {
             }
             return;
         }
+        if(BuildConfig.E4M_RUNTIME && request==REQUEST_ROM) {
+            runtimePicker=false;
+            if(result!=RESULT_OK || data==null || data.getData()==null || !coreReady) {
+                E4JourneyEvidence.record(this,"E4N_PICKER_CANCEL");
+                resumeAfterRuntimeImport("Import canceled");
+            } else inspectRuntimeDocument(data.getData());
+            return;
+        }
         if (request != REQUEST_ROM || result != RESULT_OK || data == null || data.getData() == null || !coreReady) return;
-        if(BuildConfig.E4M_RUNTIME) { inspectRuntimeDocument(data.getData()); return; }
         byte[] bytes;
         try { bytes = readRom(data.getData()); }
         catch (IOException failure) { message("Cannot read DS file: " + failure.getMessage()); return; }
@@ -677,20 +697,43 @@ public final class DsActivity extends Activity {
             message("Current game could not pause safely");return;
         }
         e4Switching=true;
+        android.os.CancellationSignal signal=new android.os.CancellationSignal();
+        runtimeRead=signal;
+        RuntimeImportGate gate=new RuntimeImportGate();
+        runtimeGate=gate;
+        runtimeOpenButton.setText("Cancel");
+        runtimeMemory=new RuntimeImportMemory(this);
         message("Checking imported DS ROM…");
         new Thread(()->{
             try {
                 long t=android.os.SystemClock.elapsedRealtime();
-                byte[] bytes=readRom(uri);
+                byte[] bytes;
+                try(android.content.res.AssetFileDescriptor fd=getContentResolver().openAssetFileDescriptor(uri,"r",signal)) {
+                    if(fd==null)throw new IOException("No document descriptor");
+                    try(InputStream stream=fd.createInputStream()) {
+                        bytes=RuntimeRomReader.read(stream,fd.getLength(),gate::isCanceled);
+                    }
+                }
+                gate.beginInspection();
+                runtimeMemory.stage("inspect");
                 long readMs=android.os.SystemClock.elapsedRealtime()-t;
                 t=android.os.SystemClock.elapsedRealtime();
                 E4MAdmission admission=E4MAdmission.inspect(bytes);
+                if(gate.isCanceled())throw new IOException("ROM import canceled");
+                runtimeMemory.stage("choice");
                 E4JourneyEvidence.record(this,"E4M_ADMITTED sha="+admission.sha+" bytes="+bytes.length+
                         " mode="+admission.mode+" sram="+admission.sram+" readMs="+readMs+
                         " inspectMs="+(android.os.SystemClock.elapsedRealtime()-t));
                 runOnUiThread(()->{
+                    runtimeRead=null;
+                    runtimeGate=null;
+                    runtimeOpenButton.setText("Open");
                     e4Switching=false;
+                    if(gate.isCanceled() && !e4Destroyed) {
+                        finishRuntimeMemory();resumeAfterRuntimeImport("Import canceled");return;
+                    }
                     if(e4Destroyed) {
+                        finishRuntimeMemory();
                         new Thread(()->{if(hostToken!=null)sessionOwner.closeHost(hostToken);},"Plump-runtime-abandoned").start();
                         return;
                     }
@@ -704,20 +747,55 @@ public final class DsActivity extends Activity {
                                 .setOnCancelListener(d->cancelRuntimePrompt()).show();
                     } else confirmRuntimeOpen(bytes,admission,false);
                 });
-            }catch(IOException | RuntimeException | LinkageError failure) {
-                E4JourneyEvidence.record(this,"E4M_REJECTED admission");
-                message("ROM refused: "+failure.getMessage());
-                e4Switching=false;
-                if(e4Destroyed && hostToken!=null)sessionOwner.closeHost(hostToken);
-                else runOnUiThread(()->cancelRuntimePrompt());
+            }catch(IOException | RuntimeException | LinkageError | OutOfMemoryError failure) {
+                E4JourneyEvidence.record(this,"E4M_REJECTED admission "+failure.getClass().getSimpleName());
+                runOnUiThread(()->{
+                    runtimeRead=null;
+                    runtimeGate=null;
+                    runtimeOpenButton.setText("Open");
+                    e4Switching=false;
+                    finishRuntimeMemory();
+                    if(e4Destroyed) {
+                        new Thread(()->sessionOwner.closeHost(hostToken),"Plump-runtime-abandoned").start();
+                    } else resumeAfterRuntimeImport(gate.isCanceled()?"Import canceled":"ROM refused: "+failure.getMessage());
+                });
             }
         },"Plump-ROM-admission").start();
     }
 
+    private void cancelRuntimeRead() {
+        android.os.CancellationSignal signal=runtimeRead;
+        if(signal==null)return;
+        RuntimeImportGate gate=runtimeGate;
+        boolean detached=gate!=null && gate.cancel();
+        new Thread(signal::cancel,"Plump-document-cancel").start();
+        if(detached) {
+            // The gate precludes any late transition into the native adapter.
+            // Allow the old game to resume even if a provider ignores cancellation.
+            e4Switching=false;
+            runtimeOpenButton.setText("Cancel");
+            finishRuntimeMemory();
+            E4JourneyEvidence.record(this,"E4N_READ_CANCELED detached=true");
+            if(!e4Destroyed)resumeAfterRuntimeImport("Import canceled — old game retained; waiting for provider cleanup");
+        } else message("Cancel requested — waiting for native admission to finish");
+    }
+    private void finishRuntimeMemory() {
+        if(runtimeMemory!=null){runtimeMemory.finish();runtimeMemory=null;}
+    }
+    private void resumeAfterRuntimeImport(String outcome) {
+        if(e4Destroyed)return;
+        if(loaded && foreground && !userPaused && !e4Switching && !runtimePicker && !runtimePrompt) {
+            boolean resumed=sessionOwner.resume(hostToken);
+            E4JourneyEvidence.record(this,"E4N_IMPORT_RESUME success="+resumed);
+            if(!resumed)outcome+=" — resume blocked; close or reopen verified progress";
+        }
+        message(outcome);
+    }
     private void cancelRuntimePrompt() {
         runtimePrompt=false;
-        if(!e4Destroyed && loaded && foreground && !userPaused && !e4Switching)
-            sessionOwner.resume(hostToken);
+        finishRuntimeMemory();
+        E4JourneyEvidence.record(this,"E4N_ROUTE_CANCEL");
+        resumeAfterRuntimeImport("Storage selection canceled");
     }
 
     private void confirmRuntimeOpen(byte[] bytes,E4MAdmission admission,boolean sd) {
@@ -740,13 +818,14 @@ public final class DsActivity extends Activity {
     }
 
     private void startRuntimeOpen(byte[] bytes,E4MAdmission admission,boolean sd) {
-        if(e4Switching || e4Destroyed || runtimePrompt)return;
+        if(e4Switching || e4Destroyed || runtimePrompt || runtimePicker || runtimeRead!=null)return;
         if(loaded && !sessionOwner.pause(hostToken)) {message("Current game could not pause safely");return;}
         e4Switching=true;
         e4CAction=E4CAction.OPEN;
         e4CRequestedBranch="canonical";
         new Thread(()->{
             try {
+                if(runtimeMemory!=null)runtimeMemory.stage("proof");
                 admission.requireRom(bytes);
                 long t=android.os.SystemClock.elapsedRealtime();
                 E4MAdmission selected=sd?(admission.sd()?admission:admission.withSd(bytes)):admission;
@@ -760,13 +839,23 @@ public final class DsActivity extends Activity {
                 E4JourneyEvidence.record(this,"E4M_ROUTE sha="+selected.sha+" sd="+sd+" proofMs="+
                         (android.os.SystemClock.elapsedRealtime()-t)+(sd?" padded="+selected.padded+
                                 " injected="+selected.proof.injectedSha:""));
+                if(runtimeMemory!=null)runtimeMemory.stage("core-load");
                 if(!e4Destroyed)openRomBytes(bytes,selected);
-            }catch(IOException | RuntimeException | LinkageError failure){
+            }catch(IOException | RuntimeException | LinkageError | OutOfMemoryError failure){
                 E4JourneyEvidence.record(this,"E4M_REJECTED route");
                 message("ROM storage refused: "+failure.getMessage());
             }finally{
-                e4Switching=false;
-                if(e4Destroyed && hostToken!=null)sessionOwner.closeHost(hostToken);
+                runOnUiThread(()->{
+                    e4Switching=false;
+                    finishRuntimeMemory();
+                    if(e4Destroyed && hostToken!=null) {
+                        new Thread(()->sessionOwner.closeHost(hostToken),"Plump-runtime-abandoned").start();
+                    } else if(loaded && foreground && !userPaused) {
+                        boolean resumed=sessionOwner.resume(hostToken);
+                        E4JourneyEvidence.record(this,"E4N_IMPORT_RESUME success="+resumed);
+                        if(!resumed)message("Resume blocked; close or reopen verified progress");
+                    }
+                });
             }
         },"Plump-runtime-storage").start();
     }
@@ -1017,7 +1106,7 @@ public final class DsActivity extends Activity {
     }
 
     private void closeE4Game() {
-        if (!BuildConfig.E4B_JOURNEY || e4Destroyed || e4Switching || runtimePrompt || hostToken == null) return;
+        if (!BuildConfig.E4B_JOURNEY || e4Destroyed || e4Switching || runtimePrompt || runtimeRead!=null || hostToken == null) return;
         if (loaded && !sessionOwner.pause(hostToken)) {
             e4Update(new E4JourneyStatus(E4JourneyStatus.State.RECOVERY_REQUIRED,
                     e4GameName(gameId), 0, 0, "Cannot close until running frames stop"));
@@ -1210,7 +1299,7 @@ public final class DsActivity extends Activity {
                             E4JourneyEvidence.record(DsActivity.this,"E4L_PLAIN_ACTIVE rom="+identity+" sramBytes="+NativeDs.saveSize()+
                                     " restored="+(timeline[0].nativeSave!=null)+" generation="+timeline[0].nativeGeneration);
                         loaded = true;
-                        activeRom = bytes.clone();
+                        activeRom = BuildConfig.E4M_RUNTIME ? bytes : bytes.clone();
                         activeRuntime=runtime;
                         gameId = identity;
                         frames = 0;
@@ -1285,7 +1374,7 @@ public final class DsActivity extends Activity {
                             " seq=" + active.previous.sequence + " counter=" + active.oldCounter +
                             " sha256=" + active.previous.imageSha256);
             }
-            if (foreground && !sessionOwner.resume(hostToken))
+            if (!BuildConfig.E4M_RUNTIME && foreground && !sessionOwner.resume(hostToken))
                 e4Update(new E4JourneyStatus(E4JourneyStatus.State.RECOVERY_REQUIRED,
                         e4GameName(identity), 0, 0, "Run could not resume after storage check"));
             if (BuildConfig.E4D_PORTABLE && e4DPendingBackupId != null) {
@@ -1317,7 +1406,7 @@ public final class DsActivity extends Activity {
         else if (opened.previousReceipt.state == SessionReceiptStore.State.RUNNING)
             ready += " — last receipt says RUNNING; no frame resume";
         message(ready);
-        if (foreground && !sessionOwner.resume(hostToken))
+        if (!BuildConfig.E4M_RUNTIME && foreground && !sessionOwner.resume(hostToken))
             message("DS loaded, but run start is blocked by an unresolved session transition");
     }
 
@@ -1396,7 +1485,7 @@ public final class DsActivity extends Activity {
                     BuildConfig.E4_CORE_SHA256, android.os.Build.SUPPORTED_ABIS[0], 1);
             activeBranch = null;
             activeSaveStore = saveStore;
-            activeRom = bytes.clone();
+            activeRom = BuildConfig.E4M_RUNTIME ? bytes : bytes.clone();
             gameId = romSha;
             loaded = true;
             frames = 0;
@@ -1860,7 +1949,7 @@ public final class DsActivity extends Activity {
     @Override protected void onResume() {
         super.onResume();
         foreground = true;
-        if (loaded && !userPaused && !e4Switching && !runtimePrompt && !sessionOwner.resume(hostToken))
+        if (loaded && !userPaused && !e4Switching && !runtimePrompt && !runtimePicker && !sessionOwner.resume(hostToken))
             message("DS resume blocked; prior stop, save or receipt is unresolved");
     }
 
@@ -1877,6 +1966,8 @@ public final class DsActivity extends Activity {
     @Override protected void onDestroy() {
         if (BuildConfig.E4_SLICE) {
             e4Destroyed = true;
+            if(BuildConfig.E4M_RUNTIME && runtimeRead!=null)cancelRuntimeRead();
+            if(BuildConfig.E4M_RUNTIME && !e4Switching && runtimeRead==null)finishRuntimeMemory();
             if (!e4Switching && hostToken != null) {
                 // Allocation, native close and hashing must not block Android's UI thread.
                 new Thread(() -> {

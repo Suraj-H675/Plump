@@ -14,7 +14,7 @@ int main(int argc,char** argv) {
         auto r=plump::dsproof::inspect(bytes.data(),bytes.size(),argc==3);
         if(argc==3) {
             std::ofstream out(argv[2],std::ios::binary);
-            out.write(reinterpret_cast<const char*>(r.injected.data()),r.injected.size());
+            out.write(reinterpret_cast<const char*>(r.injected->GetROM()),r.padded);
             out.close();if(!out)throw std::runtime_error("Proof output failed");
         }
         std::cout<<"ADMITTED mode="<<r.mode<<" sram="<<r.sram<<" padded="<<r.padded<<"\n";
