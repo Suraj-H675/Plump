@@ -503,7 +503,8 @@ final class EmulatorSessionOwner {
             if (entry.failedLoadCleanup || entry.failedShutdown) return false;
             synchronized (this) {
                 if (session.phase == Phase.RUNNING) return true;
-                if (session.phase != Phase.PAUSED || exclusiveConsole != null) return false;
+                if (session.phase != Phase.PAUSED || exclusiveConsole != null ||
+                        session.finalizationResult != null) return false;
                 if (session.stopResult != null && session.stopResult.terminal) return false;
             }
             try { publish(session, SessionReceiptStore.State.RUNNING); }
@@ -534,6 +535,7 @@ final class EmulatorSessionOwner {
             if (entry.failedLoadCleanup || entry.failedShutdown) return false;
             if (session == null) return true;
             synchronized (this) {
+                if (session.finalizationResult!=null) return true;
                 if (session.phase == Phase.PAUSED) return true;
                 session.phase = Phase.QUIESCING;
                 exclusiveConsole = token.console;
@@ -765,6 +767,7 @@ final class EmulatorSessionOwner {
 
     private boolean stopAndPublishPaused(HostEntry entry, Session session) {
         synchronized (this) {
+            if (session.finalizationResult!=null) return true;
             session.phase = Phase.QUIESCING;
             exclusiveConsole = session.console;
         }
@@ -787,7 +790,8 @@ final class EmulatorSessionOwner {
 
     private StopResult stopSession(HostEntry entry, Session session) {
         synchronized (this) {
-            if (session.stopResult != null && session.stopResult.terminal) return session.stopResult;
+            if (session.stopResult != null &&
+                    (session.stopResult.terminal || session.finalizationResult!=null)) return session.stopResult;
         }
         StopResult result;
         try { result = entry.host.stopAndSaveResult(); }
@@ -803,7 +807,8 @@ final class EmulatorSessionOwner {
     /** Exactly one terminal storage result per owned game, independent of pause cycles. */
     private boolean finalizeBeforeUnload(HostEntry entry, Session session) {
         StopResult result = session.finalizationResult;
-        if (result == null) {
+        if (result == null || (!result.terminal &&
+                result.outcome==VirtualSdGenerationStore.Outcome.RECOVERY_REQUIRED)) {
             try { result = entry.host.finalizeStorageBeforeUnload(); }
             catch (RuntimeException failure) {
                 result = new StopResult(VirtualSdGenerationStore.Outcome.RECOVERY_REQUIRED, false, true);

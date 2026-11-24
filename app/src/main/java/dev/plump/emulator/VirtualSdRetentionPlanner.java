@@ -1,14 +1,10 @@
 package dev.plump.emulator;
 
 import java.io.IOException;
-import java.nio.channels.FileChannel;
-import java.nio.channels.FileLock;
-import java.nio.channels.OverlappingFileLockException;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
-import java.nio.file.StandardOpenOption;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
@@ -125,11 +121,9 @@ final class VirtualSdRetentionPlanner {
         Path lock = root.resolve("ACTIVE.lock");
         if (Files.exists(lock, LinkOption.NOFOLLOW_LINKS)) {
             if (Files.isSymbolicLink(lock)) throw new IOException("Retention lock is a symlink");
-            try (FileChannel channel = FileChannel.open(lock, StandardOpenOption.READ, StandardOpenOption.WRITE)) {
-                try (FileLock lease = channel.tryLock()) {
-                    if (lease == null) scope.busy = true;
-                } catch (OverlappingFileLockException held) { scope.busy = true; }
-            }
+            try (PermanentFileLease lease = PermanentFileLease.acquire(lock,false,false)) {
+                lease.requireValid();
+            } catch (PermanentFileLease.Busy held) { scope.busy = true; }
         }
         if (!Files.exists(root.resolve("HEAD.0"), LinkOption.NOFOLLOW_LINKS) &&
                 !Files.exists(root.resolve("HEAD.1"), LinkOption.NOFOLLOW_LINKS))

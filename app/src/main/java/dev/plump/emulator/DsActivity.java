@@ -411,6 +411,18 @@ public final class DsActivity extends Activity {
                         VirtualSdGenerationStore.Outcome result = commitE4BeforeUnload();
                         return new EmulatorSessionOwner.StopResult(
                                 result, true, true);
+                    } catch (StorageOwnership.Busy busy) {
+                        // The existing native receipt and branch owner survive.
+                        // Retry only if no publication attempt has begun.
+                        boolean retry=active!=null && active.canRetryPublication();
+                        e4Update(new E4JourneyStatus(E4JourneyStatus.State.RECOVERY_REQUIRED,
+                                active==null?"DS":e4GameLabel(active.romSha,active.branchId),
+                                active==null?0:active.previous.sequence,active==null?0:active.oldCounter,
+                                retry?"Storage busy; retry Save & close. Latest changes are not yet saved.":
+                                        "Storage ownership unresolved; save not confirmed."));
+                        E4JourneyEvidence.record(DsActivity.this,"E4K_PUBLICATION_DEFERRED retry="+retry);
+                        return new EmulatorSessionOwner.StopResult(
+                                VirtualSdGenerationStore.Outcome.RECOVERY_REQUIRED,false,!retry);
                     } catch (IOException failure) {
                         VirtualSdGenerationStore.Outcome outcome = failure.getMessage() != null &&
                                 failure.getMessage().startsWith("NOT_COMMITTED") ?
@@ -888,8 +900,9 @@ public final class DsActivity extends Activity {
             } else {
                 android.util.Log.e("PlumpE4B", "E4B_CLOSE_BLOCKED; native or storage owner unresolved");
                 E4JourneyEvidence.record(this, "SAVE_AND_CLOSE success=false");
-                e4Update(new E4JourneyStatus(E4JourneyStatus.State.RECOVERY_REQUIRED,
-                        e4GameName(gameId), 0, 0, "Save or close did not complete. No game switch allowed"));
+                if (e4Active==null || !e4Active.canRetryPublication())
+                    e4Update(new E4JourneyStatus(E4JourneyStatus.State.RECOVERY_REQUIRED,
+                            e4GameName(gameId), 0, 0, "Save or close did not complete. No game switch allowed"));
             }
             e4Switching = false;
         }, "Plump-E4B-close-worker").start();
@@ -1223,25 +1236,28 @@ public final class DsActivity extends Activity {
             throw new IOException("RECOVERY_REQUIRED: native DS image has no owned core session");
         // EmulatorSessionOwner has already quiesced both real frame/audio loops;
         // NativeDs.closeE3Dldi holds the JNI core mutex and returns native close evidence.
-        long[] fields = NativeDs.closeE3Dldi();
-        if (fields == null || fields.length != 22)
-            throw new IOException("RECOVERY_REQUIRED: native DLDI close did not return its receipt");
-        if (BuildConfig.E4E_CLEAN_FINALIZE)
-            E4JourneyEvidence.record(this, "NATIVE_CLOSE_RECEIPT state=" + fields[1] +
-                    " fatResult=" + fields[4] + " writeCalls=" + fields[11] +
-                    " sectorsWritten=" + fields[7] + " writeErrors=" + fields[9] +
-                    " dirty=" + fields[16] + " flushAttempted=" + fields[17] +
-                    " flushSucceeded=" + fields[18] + " closeAttempted=" +
-                    fields[19] + " closeSucceeded=" + fields[20] +
-                    " returned=" + fields[21]);
-        if (BuildConfig.E4E_CLEAN_FINALIZE && e4ERejectNextClose) {
-            e4ERejectNextClose = false;
-            fields = fields.clone();
-            // Simulated failure in the Java receipt only; no image mutation.
-            fields[9]++;
-            E4JourneyEvidence.record(this, "SIMULATED_CLOSE_RECEIPT_REJECTED writeFailures=1");
-        }
-        E4SdBridge.Prepared.Finalized result = active.finishAfterNativeClose(fields);
+        long[] fields=active.captureNativeClose(()->{
+            long[] raw = NativeDs.closeE3Dldi();
+            if (raw == null || raw.length != 22)
+                throw new IOException("RECOVERY_REQUIRED: native DLDI close did not return its receipt");
+            if (BuildConfig.E4E_CLEAN_FINALIZE)
+                E4JourneyEvidence.record(this, "NATIVE_CLOSE_RECEIPT state=" + raw[1] +
+                        " fatResult=" + raw[4] + " writeCalls=" + raw[11] +
+                        " sectorsWritten=" + raw[7] + " writeErrors=" + raw[9] +
+                        " dirty=" + raw[16] + " flushAttempted=" + raw[17] +
+                        " flushSucceeded=" + raw[18] + " closeAttempted=" +
+                        raw[19] + " closeSucceeded=" + raw[20] +
+                        " returned=" + raw[21]);
+            if (BuildConfig.E4E_CLEAN_FINALIZE && e4ERejectNextClose) {
+                e4ERejectNextClose = false;
+                raw = raw.clone();
+                // Simulated failure in the Java receipt only; no image mutation.
+                raw[9]++;
+                E4JourneyEvidence.record(this, "SIMULATED_CLOSE_RECEIPT_REJECTED writeFailures=1");
+            }
+            return raw.clone();
+        });
+        E4SdBridge.Prepared.Finalized result = active.finishAfterNativeClose();
         if ((result.outcome != VirtualSdGenerationStore.Outcome.COMMITTED &&
                 result.outcome != VirtualSdGenerationStore.Outcome.UNCHANGED) ||
                 !result.cleanupResolved || result.generation == null)

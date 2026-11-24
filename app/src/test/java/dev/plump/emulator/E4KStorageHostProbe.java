@@ -29,6 +29,8 @@ public final class E4KStorageHostProbe {
             case "history":
                 if(args.length!=4)throw new IllegalArgumentException("history root alpha-image beta-image");
                 history(root,owned(args[2]),owned(args[3]));break;
+            case "contention-close": contentionClose(root,owned(args[2]));break;
+            case "hold-global": holdGlobal(root);break;
             case "hold-budget": holdBudget(root);break;
             case "admit": admit(root,Long.parseLong(args[2]));break;
             case "branch-hold": branchHold(root,owned(args[2]),owned(args[3]));break;
@@ -203,6 +205,75 @@ public final class E4KStorageHostProbe {
             long[] v=e.getValue();System.out.println("PROFILE "+phase+" save="+i+" kind="+e.getKey()+
                     " passes="+v[0]+" bytes="+v[1]+" millis="+v[2]/1000000);
         }
+    }
+    private static void holdGlobal(Path files)throws Exception {
+        var owner=owner(files,BUDGET);
+        owner.run(NORMAL,()->{
+            System.out.println("GLOBAL_HELD");System.out.flush();
+            System.in.read();return null;
+        });
+    }
+    private static void contentionClose(Path root,Path alpha)throws Exception {
+        Path files=newFiles(root),rom=pinnedRom(root);
+        var o=owner(files,BUDGET);
+        var head=initialize(files,ALPHA,alpha,o);
+        var s=store(files,ALPHA,"canonical",o);
+        var w=o.run(NORMAL,s::openSession);
+        Path branch=game(files,ALPHA).resolve("canonical");
+        Path headFile=branch.resolve("HEAD.1");
+        String oldHead=hash(headFile);
+        Process child=new ProcessBuilder(Path.of(System.getProperty("java.home"),"bin","java").toString(),
+                "-cp",System.getProperty("java.class.path"),E4KStorageHostProbe.class.getName(),
+                "hold-global",files.toString()).redirectErrorStream(true).start();
+        var closed=new NativeClosePublication<VirtualSdGenerationStore.CoreCloseReceipt>();
+        var count=new java.util.concurrent.atomic.AtomicInteger();
+        String newest;
+        try {
+            var reader=new java.io.BufferedReader(new java.io.InputStreamReader(child.getInputStream()));
+            long deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(15);
+            while(!reader.ready() && child.isAlive() && System.nanoTime()<deadline)Thread.sleep(20);
+            if(!reader.ready()||!"GLOBAL_HELD".equals(reader.readLine()))
+                throw new IOException("Independent global lease not confirmed");
+            var receipt=closed.capture(()->{
+                count.incrementAndGet();
+                try {return VirtualSdRealCoreProbe.runNative(w,NATIVE,rom,
+                        Path.of(System.getenv("PLUMP_E2_PYTHON")),root,1);}
+                catch(Exception failure){throw new IOException("Native run failed",failure);}
+            });
+            if(!receipt.permitsCommit(SIZE)||E3DiagnosticFatRecord.read(w.imageFile,true).counter!=1)
+                throw new IOException("Genuine native close/progress missing");
+            newest=hash(w.imageFile);
+            System.out.println("NATIVE_CLOSE_SUCCESS counter=1 closedSha="+newest);
+            try{closed.publish(o,r->s.commit(w,r));throw new AssertionError("Publication bypassed owner");}
+            catch(StorageOwnership.Busy expected){System.out.println("PUBLICATION_DEFERRED");}
+            if(!closed.canRetry()||w.isTerminal()||!oldHead.equals(hash(headFile))||
+                    !head.imageSha256.equals(hash(head.imageFile))||!newest.equals(hash(w.imageFile))||
+                    Files.exists(branch.resolve("HEAD.0"))||Files.exists(branch.resolve("PENDING_TRANSACTION.vsd")))
+                throw new IOException("Deferred publication altered evidence or authority");
+            System.out.println("PRIOR_HEAD_AND_NEWEST_WORKING_PRESERVED");
+            if(closed.capture(()->{throw new IOException("Duplicate native close");})!=receipt)
+                throw new IOException("Native receipt not retained");
+        } finally {
+            child.getOutputStream().close();
+            if(!child.waitFor(15,TimeUnit.SECONDS)){child.destroyForcibly();throw new IOException("Holder failed to exit");}
+            if(child.exitValue()!=0)throw new IOException("Holder failed");
+        }
+        var next=closed.publish(o,r->s.commit(w,r));
+        if(count.get()!=1||!w.isTerminal()||next.sequence!=2||
+                !next.parentGenerationId.equals(head.id)||!newest.equals(next.imageSha256)||
+                E3DiagnosticFatRecord.read(next.imageFile,true).counter!=1||
+                !head.imageSha256.equals(hash(head.imageFile)))
+            throw new IOException("Deferred publication failed");
+        try{closed.publish(o,r->s.commit(w,r));throw new AssertionError("Duplicate publication");}
+        catch(IOException expected){System.out.println("DUPLICATE_PUBLICATION_DENIED");}
+        o.run(NORMAL,()->{
+            if(!next.id.equals(s.currentForWrite().id))throw new IOException("Cold HEAD mismatch");
+            try(var entries=Files.list(branch.resolve("generations"))){
+                if(entries.count()!=2)throw new IOException("Unexpected duplicate generation");
+            }
+            return null;
+        });
+        System.out.println("PASS_E4K_NATIVE_CLOSE_CONTENTION_RETRY");
     }
     private static void holdBudget(Path root)throws Exception{
         Files.createDirectory(root);var o=owner(root,16*MIB);

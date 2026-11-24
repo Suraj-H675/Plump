@@ -3,8 +3,6 @@ package dev.plump.emulator;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
-import java.nio.channels.FileLock;
-import java.nio.channels.OverlappingFileLockException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.DirectoryStream;
@@ -267,11 +265,11 @@ final class VirtualSdGenerationStore {
         final Path imageFile;
         private final VirtualSdGenerationStore owner;
         private final Path directory;
-        private final LockLease lease;
+        private final PermanentFileLease lease;
         private boolean terminal;
 
         WorkingSession(VirtualSdGenerationStore owner, String id, Generation base,
-                       Path directory, LockLease lease) {
+                       Path directory, PermanentFileLease lease) {
             this.owner = owner;
             this.id = id;
             this.baseSequence = base.sequence;
@@ -291,29 +289,6 @@ final class VirtualSdGenerationStore {
         boolean isTerminal() { return terminal; }
     }
 
-    private static final class LockLease implements AutoCloseable {
-        final FileChannel channel;
-        final FileLock lock;
-        private boolean closed;
-
-        LockLease(FileChannel channel, FileLock lock) {
-            this.channel = channel;
-            this.lock = lock;
-        }
-
-        @Override public void close() throws IOException {
-            if (closed) return;
-            closed = true;
-            IOException failure = null;
-            try { lock.release(); } catch (IOException error) { failure = error; }
-            try { channel.close(); } catch (IOException error) {
-                if (failure == null) failure = error;
-                else failure.addSuppressed(error);
-            }
-            if (failure != null) throw failure;
-        }
-    }
-
     private final Path root;
     private final Path generationsDirectory;
     private final Path workingDirectory;
@@ -330,7 +305,7 @@ final class VirtualSdGenerationStore {
     private final SparseImageCopy.Evidence sparseEvidence;
     private final CopyAdmission sparseAdmission;
     private final StorageOwnership ownership;
-    private LockLease recoveryLease;
+    private PermanentFileLease recoveryLease;
     private WorkingSession recoverySession;
     private TransactionIdentity recoveryIdentity;
 
@@ -436,7 +411,7 @@ final class VirtualSdGenerationStore {
         TransactionResult denied=ownershipFailure();
         if(denied!=null)return denied;
         control = control == null ? NO_CANCELLATION : control;
-        LockLease lease = null;
+        PermanentFileLease lease = null;
         boolean retainLease = false;
         PublicationProgress progress = new PublicationProgress();
         boolean emptyStoreProven = false;
@@ -517,6 +492,8 @@ final class VirtualSdGenerationStore {
             directorySync.sync(generationsDirectory);
             faultInjector.hit(FaultPoint.AFTER_BOOTSTRAP_GENERATION_RENAME);
             control.checkCancellation();
+            lease.requireValid();
+            requireOwnership();
             publishHead(1, candidateGenerationId, manifestSha, operation, control, progress);
             published = verifyCandidate(operation);
             if (published == null) throw new IOException("Bootstrap candidate failed strict HEAD verification");
@@ -590,7 +567,7 @@ final class VirtualSdGenerationStore {
         control.checkCancellation();
         ensureDirectories();
         requireNoRetainedRecoveryLease();
-        LockLease lease = acquireLock();
+        PermanentFileLease lease = acquireLock();
         Path partialDirectory = null;
         try {
             requireNoPendingTransaction();
@@ -746,6 +723,8 @@ final class VirtualSdGenerationStore {
             faultInjector.hit(FaultPoint.AFTER_GENERATION_RENAME);
             control.checkCancellation();
 
+            session.lease.requireValid();
+            requireOwnership();
             publishHead(sequence, candidateGenerationId, manifestSha, operation, control, progress);
             published = verifyCandidate(operation);
             if (published == null)
@@ -886,7 +865,7 @@ final class VirtualSdGenerationStore {
         requireOwnership();
         ensureDirectories();
         requireNoRetainedRecoveryLease();
-        try (LockLease ignored = acquireLock()) {
+        try (PermanentFileLease ignored = acquireLock()) {
             requireNoPendingTransaction();
             return readCurrentLocked();
         }
@@ -896,7 +875,7 @@ final class VirtualSdGenerationStore {
         requireOwnership();
         ensureDirectories();
         requireNoRetainedRecoveryLease();
-        try (LockLease ignored = acquireLock()) {
+        try (PermanentFileLease ignored = acquireLock()) {
             requireNoPendingTransaction();
             return readCurrentStrictLocked();
         }
@@ -931,7 +910,7 @@ final class VirtualSdGenerationStore {
         TransactionResult denied=ownershipFailure();
         if(denied!=null)return denied;
         control = control == null ? NO_CANCELLATION : control;
-        LockLease lease = recoveryLease;
+        PermanentFileLease lease = recoveryLease;
         boolean borrowedLease = lease != null;
         Generation generation = null;
         TransactionIdentity identity = expected;
@@ -942,6 +921,7 @@ final class VirtualSdGenerationStore {
         try {
             ensureDirectories();
             if (lease == null) lease = acquireLock();
+            lease.requireValid();
             Path pending = pendingPath();
             if (!Files.exists(pending, LinkOption.NOFOLLOW_LINKS)) {
                 if (expected != null || recoveryIdentity != null) {
@@ -1632,26 +1612,17 @@ final class VirtualSdGenerationStore {
         requireDirectory(directory);
     }
 
-    private LockLease acquireLock() throws IOException {
-        Path lockPath = root.resolve("ACTIVE.lock");
-        if (Files.isSymbolicLink(lockPath)) throw new IOException("Refusing symlinked virtual-SD lock");
-        FileChannel channel = FileChannel.open(lockPath, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
-        try {
-            FileLock lock = channel.tryLock();
-            if (lock == null) throw new IOException("Virtual-SD store already has an active writer");
-            return new LockLease(channel, lock);
-        } catch (OverlappingFileLockException busy) {
-            channel.close();
-            throw new IOException("Virtual-SD store already has an active writer", busy);
-        } catch (IOException | RuntimeException failure) {
-            try { channel.close(); } catch (IOException closeFailure) { failure.addSuppressed(closeFailure); }
-            throw failure;
+    private PermanentFileLease acquireLock() throws IOException {
+        try { return PermanentFileLease.acquire(root.resolve("ACTIVE.lock"),true,false); }
+        catch (PermanentFileLease.Busy busy) {
+            throw new IOException("Virtual-SD store already has an active writer",busy);
         }
     }
 
     private void requireSession(WorkingSession session) throws IOException {
-        if (session == null || session.owner != this || session.terminal || !session.lease.lock.isValid())
+        if (session == null || session.owner != this || session.terminal)
             throw new IOException("Invalid or already-closed virtual-SD working session");
+        session.lease.requireValid();
     }
 
     private void validateImageBounds(long bytes) throws IOException {

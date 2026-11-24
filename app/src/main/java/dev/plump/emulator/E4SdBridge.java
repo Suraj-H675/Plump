@@ -140,6 +140,7 @@ final class E4SdBridge {
         final String branchId;
         final Probe probe;
         final StorageOwnership ownership;
+        final NativeClosePublication<long[]> closePublication=new NativeClosePublication<>();
 
         Prepared(VirtualSdGenerationStore store, VirtualSdGenerationStore.WorkingSession working,
                  VirtualSdGenerationStore.Generation previous, long oldCounter,
@@ -155,10 +156,15 @@ final class E4SdBridge {
             this.ownership = ownership;
         }
 
-        Finalized finishAfterNativeClose(long[] fields) throws IOException {
-            return ownership == null ? finishOwned(fields) :
-                    ownership.run(VirtualSdGenerationStore.NO_CANCELLATION, () -> finishOwned(fields));
+        long[] captureNativeClose(StorageOwnership.Operation<long[]> close) throws IOException {
+            return closePublication.capture(close);
         }
+
+        Finalized finishAfterNativeClose() throws IOException {
+            return closePublication.publish(ownership,this::finishOwned);
+        }
+
+        boolean canRetryPublication() { return closePublication.canRetry(); }
 
         private Finalized finishOwned(long[] fields) throws IOException {
             if (closeConsumed) throw new IOException("RECOVERY_REQUIRED: duplicate native close or commit refused");

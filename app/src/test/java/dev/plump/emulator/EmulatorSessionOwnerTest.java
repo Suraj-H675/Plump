@@ -99,6 +99,33 @@ public final class EmulatorSessionOwnerTest {
         }
     }
 
+    @Test public void deferredFinalizationNeverResumesOrUnloadsAndCanRetry() throws Exception {
+        EmulatorSessionOwner owner=new EmulatorSessionOwner();
+        TerminalHost host=new TerminalHost();
+        host.outcome=VirtualSdGenerationStore.Outcome.RECOVERY_REQUIRED;
+        host.retryable=true;
+        var token=attach(owner,temporary.newFolder().toPath(),EmulatorSessionOwner.Console.DS,host);
+        assertTrue(owner.initialize(token));
+        assertTrue(open(owner,token,GAME_A).opened);
+        assertTrue(owner.resume(token));
+        assertFalse(owner.closeHost(token));
+        int stops=host.stops.get();
+        assertTrue(owner.pause(token));
+        assertFalse(owner.resume(token));
+        assertEquals(0,host.unloads.get());
+        assertEquals(1,host.finalizations.get());
+        assertFalse(owner.closeHost(token));
+        assertEquals(stops,host.stops.get());
+        assertEquals(2,host.finalizations.get());
+        assertEquals(0,host.unloads.get());
+        host.retryable=false;
+        host.outcome=VirtualSdGenerationStore.Outcome.COMMITTED;
+        assertTrue(owner.closeHost(token));
+        assertEquals(3,host.finalizations.get());
+        assertEquals(1,host.unloads.get());
+        assertEquals(stops,host.stops.get());
+    }
+
     @Test public void committedButUnresolvedCleanupCannotUnloadOrClaimRetirement() throws Exception {
         EmulatorSessionOwner owner = new EmulatorSessionOwner();
         TerminalHost host = new TerminalHost();
@@ -854,12 +881,13 @@ public final class EmulatorSessionOwnerTest {
         final AtomicInteger finalizations = new AtomicInteger();
         VirtualSdGenerationStore.Outcome outcome = VirtualSdGenerationStore.Outcome.COMMITTED;
         boolean cleanupResolved = true;
+        boolean retryable;
         @Override public EmulatorSessionOwner.StopResult finalizeStorageBeforeUnload() {
             finalizations.incrementAndGet();
             events.add("finalize-sd");
             return new EmulatorSessionOwner.StopResult(outcome,
                     cleanupResolved && (outcome == VirtualSdGenerationStore.Outcome.COMMITTED ||
-                            outcome == VirtualSdGenerationStore.Outcome.UNCHANGED), true);
+                            outcome == VirtualSdGenerationStore.Outcome.UNCHANGED), !retryable);
         }
     }
 

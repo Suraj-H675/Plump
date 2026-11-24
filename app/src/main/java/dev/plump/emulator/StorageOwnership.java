@@ -1,15 +1,9 @@
 package dev.plump.emulator;
 
 import java.io.IOException;
-import java.nio.channels.FileChannel;
-import java.nio.channels.FileLock;
-import java.nio.channels.OverlappingFileLockException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
-import java.nio.file.StandardOpenOption;
-import java.util.HashSet;
-import java.util.Set;
 
 /**
  * Cooperative namespace/admission lease, NOT a save journal or disk reservation.
@@ -28,12 +22,12 @@ final class StorageOwnership {
             this.filesystem=filesystem;this.platform=platform;
         }
     }
-    private static final Set<Path> LOCAL_HELD = new HashSet<>();
     private final Path root;
     private final long budget, floor;
     private final StorageCapacity.Probe available, allocatable;
     private final Allocation allocation;
-    private final ThreadLocal<Boolean> held = new ThreadLocal<>();
+    private final ThreadLocal<PermanentFileLease> held = new ThreadLocal<>();
+    static final class Busy extends IOException { Busy() { super("Storage ownership busy"); } }
 
     StorageOwnership(Path root, long budget, long floor, StorageCapacity.Probe available,
                      StorageCapacity.Probe allocatable, Allocation allocation) throws IOException {
@@ -50,37 +44,24 @@ final class StorageOwnership {
     <T> T run(VirtualSdGenerationStore.TransactionControl control, Operation<T> action) throws IOException {
         control.checkCancellation();
         // Only lexical nesting on this same coordinator/thread can reuse a lease.
-        if (Boolean.TRUE.equals(held.get())) return action.run();
-        Path lockPath=root.resolve(LOCK_NAME);
-        // Do not open another descriptor for the same inode inside this JVM.
-        // POSIX process-owned record locks can be affected by descriptor closure.
-        synchronized (LOCAL_HELD) {
-            if (!LOCAL_HELD.add(root)) throw new IOException("Storage ownership busy");
-        }
-        try {
-            if (Files.isSymbolicLink(lockPath)) throw new IOException("Linked storage ownership lock");
-            try (FileChannel channel=FileChannel.open(lockPath, StandardOpenOption.CREATE,
-                    StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS)) {
-                if (!Files.isRegularFile(lockPath, LinkOption.NOFOLLOW_LINKS) || channel.size()!=0)
-                    throw new IOException("Invalid storage ownership lock");
-                try (FileLock lease=channel.tryLock()) {
-                    if (lease==null) throw new IOException("Storage ownership busy");
-                    held.set(true);
-                    try {
-                        control.checkCancellation();
-                        return action.run();
-                    } finally { held.remove(); }
-                } catch (OverlappingFileLockException busy) {
-                    throw new IOException("Storage ownership busy",busy);
-                }
-            }
-        } finally {
-            synchronized (LOCAL_HELD) { LOCAL_HELD.remove(root); }
+        if (held.get()!=null) { requireHeld(); return action.run(); }
+        PermanentFileLease acquired;
+        try { acquired=PermanentFileLease.acquire(root.resolve(LOCK_NAME),true,false); }
+        catch (PermanentFileLease.Busy busy) { throw new Busy(); }
+        try (PermanentFileLease lease=acquired) {
+            held.set(lease);
+            try {
+                control.checkCancellation();
+                requireHeld();
+                return action.run();
+            } finally { held.remove(); }
         }
     }
 
     void requireHeld() throws IOException {
-        if (!Boolean.TRUE.equals(held.get())) throw new IOException("Storage operation lacks ownership");
+        PermanentFileLease lease=held.get();
+        if (lease==null) throw new IOException("Storage operation lacks ownership");
+        lease.requireValid();
     }
 
     void requirePath(Path path) {

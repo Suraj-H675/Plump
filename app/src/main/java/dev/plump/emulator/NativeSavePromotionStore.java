@@ -3,8 +3,6 @@ package dev.plump.emulator;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
-import java.nio.channels.FileLock;
-import java.nio.channels.OverlappingFileLockException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.DirectoryStream;
@@ -329,14 +327,9 @@ final class NativeSavePromotionStore {
         Path lock = game.resolve(".promotion.lock");
         if (Files.exists(lock, LinkOption.NOFOLLOW_LINKS)) {
             rejectSymlink(lock);
-            try (FileChannel channel = FileChannel.open(lock, StandardOpenOption.READ, StandardOpenOption.WRITE,
-                    LinkOption.NOFOLLOW_LINKS)) {
-                FileLock held;
-                try { held = channel.tryLock(); }
-                catch (OverlappingFileLockException busy) { throw new IOException("Promotion is in progress", busy); }
-                if (held == null) throw new IOException("Promotion is in progress");
-                held.release();
-            }
+            try (PermanentFileLease held=PermanentFileLease.acquire(lock,false,false)) {
+                held.requireValid();
+            } catch (PermanentFileLease.Busy busy) { throw new IOException("Promotion is in progress",busy); }
         }
         TxRead read = readTransactions(identity);
         if (read.classification == Classification.RECOVERY_REQUIRED ||
@@ -1266,9 +1259,8 @@ final class NativeSavePromotionStore {
         createDirectoriesSafely(game);
         Path lockPath = game.resolve(".promotion.lock");
         rejectSymlink(lockPath);
-        try (FileChannel channel = FileChannel.open(lockPath, StandardOpenOption.CREATE,
-                StandardOpenOption.READ, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS);
-             FileLock ignored = channel.lock()) {
+        try (PermanentFileLease lease=PermanentFileLease.acquire(lockPath,true,true)) {
+            lease.requireValid();
             return action.run();
         }
     }

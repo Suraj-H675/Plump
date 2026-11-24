@@ -583,6 +583,68 @@ public final class VirtualSdGenerationStoreTest {
         assertEquals(branchFirst.id, branch.current().parentGenerationId);
     }
 
+    @Test public void rejectedStoreAndRetentionCannotReleaseOriginalProcessLock() throws Exception {
+        Path game=temporary.newFolder().toPath(), root=game.resolve("canonical");
+        var parent=BranchLeaseProcessProbe.store(root);
+        var head=parent.initialize(createImage(game.getParent().resolve("fixture-"+UUID.randomUUID()),7));
+        var active=parent.openSession();
+        try {
+            assertEquals("CHILD_STORE_DENIED",childResult(root));
+            assertThrows(IOException.class,()->BranchLeaseProcessProbe.store(root).openSession());
+            System.out.println("SAME_JVM_STORE_DENIED");
+            assertTrue(VirtualSdRetentionPlanner.inspect(game).busy);
+            System.out.println("RETENTION_BUSY");
+            assertEquals("CHILD_STORE_DENIED",childResult(root));
+            assertEquals(head.imageSha256,sha(head.imageFile));
+        } finally { active.close(); }
+        assertEquals("CHILD_STORE_ACQUIRED",childResult(root));
+    }
+
+    @Test public void killedChildReleasesBranchButPreservesAbandonedWorking() throws Exception {
+        Path game=temporary.newFolder().toPath(), root=game.resolve("canonical");
+        var parent=BranchLeaseProcessProbe.store(root);
+        var head=parent.initialize(createImage(game.getParent().resolve("fixture-"+UUID.randomUUID()),8));
+        Process child=branchChild(root,true);
+        try {
+            var reader=new java.io.BufferedReader(new java.io.InputStreamReader(child.getInputStream()));
+            // Bounded readiness: the child must explicitly report its real lease.
+            long deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(15);
+            while (!reader.ready() && child.isAlive() && System.nanoTime()<deadline) Thread.sleep(20);
+            assertTrue("child readiness timed out",reader.ready());
+            assertEquals("CHILD_STORE_ACQUIRED",reader.readLine());
+            assertThrows(IOException.class,parent::openSession);
+        } finally {
+            child.destroyForcibly();
+            assertTrue(child.waitFor(15,TimeUnit.SECONDS));
+        }
+        assertEquals(head.id,parent.current().id);
+        try(var reopened=parent.openSession()) {
+            assertEquals(head.imageSha256,sha(reopened.imageFile));
+            assertTrue(countChildren(root.resolve("quarantine"))>0);
+        }
+    }
+
+    private static Process branchChild(Path root,boolean hold)throws Exception {
+        String cp=java.util.stream.Stream.of(BranchLeaseProcessProbe.class,VirtualSdGenerationStore.class)
+                .map(c->{
+                    try{return Path.of(c.getProtectionDomain().getCodeSource().getLocation().toURI()).toString();}
+                    catch(Exception e){throw new IllegalStateException(e);}
+                }).distinct().collect(java.util.stream.Collectors.joining(java.io.File.pathSeparator));
+        return new ProcessBuilder(Path.of(System.getProperty("java.home"),"bin","java").toString(),
+                "-cp",cp,BranchLeaseProcessProbe.class.getName(),root.toString(),hold?"hold":"once")
+                .redirectErrorStream(true).start();
+    }
+    private static String childResult(Path root)throws Exception {
+        Process child=branchChild(root,false);
+        try {
+            assertTrue("child timed out",child.waitFor(15,TimeUnit.SECONDS));
+            String result=new String(child.getInputStream().readAllBytes()).trim();
+            System.out.println(result);
+            assertEquals(result,0,child.exitValue());
+            return result;
+        } finally { if(child.isAlive()) child.destroyForcibly(); }
+    }
+
     @Test public void secondWriterCannotAcquireTheSameBranchLock() throws Exception {
         Path root = temporary.newFolder().toPath();
         Path storeRoot = root.resolve("canonical");
