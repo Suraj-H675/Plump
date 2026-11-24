@@ -26,8 +26,8 @@ public final class VirtualSdRealCoreProbe {
     private VirtualSdRealCoreProbe() { }
 
     public static void main(String[] args) throws Exception {
-        if (args.length != 3) throw new IllegalArgumentException(
-                "usage: VirtualSdRealCoreProbe CORE ROM OUTPUT_ROOT");
+        if (args.length != 3 && args.length != 4) throw new IllegalArgumentException(
+                "usage: VirtualSdRealCoreProbe CORE ROM OUTPUT_ROOT [E4I_SAVE_COUNT]");
         Path core = Path.of(args[0]).toAbsolutePath().normalize();
         Path rom = Path.of(args[1]).toAbsolutePath().normalize();
         Path root = Path.of(args[2]).toAbsolutePath().normalize();
@@ -39,7 +39,15 @@ public final class VirtualSdRealCoreProbe {
         requireRegular(baseline);
         if (!sha256(rom).equals(ROM_SHA)) throw new IOException("Unexpected E2 fixture ROM SHA-256");
         if (Files.size(baseline) != IMAGE_BYTES) throw new IOException("E2 baseline must be 128 MiB");
-        Files.createDirectories(root);
+        int count = args.length == 4 ? Integer.parseInt(args[3]) : 2;
+        if (args.length == 4) {
+            if (count < 11 || count > 20 ||
+                    !root.startsWith(Path.of("app/build/p4-e4i").toAbsolutePath().normalize()) ||
+                    Files.exists(root) || !sha256(core).equals(
+                    "55035f7f0e471e6816264eac2481c493682da2812fa724623a3b0c8a77b3373d"))
+                throw new IOException("E4I requires fresh owned root and pinned core, 11–20 saves");
+            Files.createDirectory(root);
+        } else Files.createDirectories(root);
 
         CheckpointStore.Identity identity = new CheckpointStore.Identity(
                 "ds", sha256(rom), "melondsds-libretro", CORE_REV, CORE_FRONTEND_REV,
@@ -51,6 +59,28 @@ public final class VirtualSdRealCoreProbe {
                 ignored -> { });
         VirtualSdGenerationStore.Generation first = store.initialize(baseline);
         String firstSha = first.imageSha256;
+
+        if (args.length == 4) {
+            VirtualSdGenerationStore.Generation head = first;
+            java.util.ArrayList<VirtualSdGenerationStore.Generation> history = new java.util.ArrayList<>();
+            history.add(first);
+            for (int i=1; i<=count; i++) {
+                long start=System.nanoTime();
+                var next=runAndCommit(store,head,core,rom,python,root,i);
+                var record=E3DiagnosticFatRecord.read(next.imageFile,true);
+                if (record.counter!=i || record.previous!=i-1 || next.sequence!=i+1 ||
+                        !next.parentGenerationId.equals(head.id) || !head.imageSha256.equals(sha256(head.imageFile)))
+                    throw new IOException("E4I genuine guest progression or immutable parent mismatch");
+                System.out.println("E4I_SAVE counter="+i+" seq="+next.sequence+" elapsed_ms="+
+                        (System.nanoTime()-start)/1000000+" sha256="+next.imageSha256);
+                history.add(next); head=next;
+            }
+            for(var gen:history) if(!gen.imageSha256.equals(sha256(gen.imageFile)))
+                throw new IOException("E4I immutable history changed");
+            if(!head.id.equals(store.currentForWrite().id)) throw new IOException("E4I HEAD mismatch");
+            System.out.println("PASS_E4I_REAL_SAVES="+count+" generations="+history.size());
+            return;
+        }
 
         VirtualSdGenerationStore.Generation second = runAndCommit(store, first, core, rom, python, root, 1);
         if (firstSha.equals(second.imageSha256)) throw new IOException("First real DLDI session did not change the image");
@@ -70,7 +100,7 @@ public final class VirtualSdRealCoreProbe {
         System.out.println("generation3=" + third.id + " sha256=" + third.imageSha256);
     }
 
-    private static VirtualSdGenerationStore.Generation runAndCommit(
+    static VirtualSdGenerationStore.Generation runAndCommit(
             VirtualSdGenerationStore store, VirtualSdGenerationStore.Generation base,
             Path core, Path rom, Path python, Path root, int generation) throws Exception {
         VirtualSdGenerationStore.WorkingSession session = store.openSession();
