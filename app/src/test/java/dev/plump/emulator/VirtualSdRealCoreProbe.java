@@ -104,6 +104,12 @@ public final class VirtualSdRealCoreProbe {
             VirtualSdGenerationStore store, VirtualSdGenerationStore.Generation base,
             Path core, Path rom, Path python, Path root, int generation) throws Exception {
         VirtualSdGenerationStore.WorkingSession session = store.openSession();
+        return store.commit(session,runNative(session,core,rom,python,root,generation));
+    }
+
+    static VirtualSdGenerationStore.CoreCloseReceipt runNative(
+            VirtualSdGenerationStore.WorkingSession session, Path core, Path rom,
+            Path python, Path root, int generation) throws Exception {
         Path result = root.resolve("core-run-" + generation);
         Files.createDirectories(result);
         Path system = root.resolve("system-" + generation);
@@ -131,7 +137,7 @@ public final class VirtualSdRealCoreProbe {
                 bool(properties, "close_returned"), bool(properties, "close_attempted"),
                 bool(properties, "close_succeeded"));
         if (!receipt.permitsCommit(IMAGE_BYTES)) throw new IOException("Native E2 close receipt did not permit publication");
-        return store.commit(session, receipt);
+        return receipt;
     }
 
     private static int integer(Properties p, String key) { return Integer.parseInt(require(p, key)); }

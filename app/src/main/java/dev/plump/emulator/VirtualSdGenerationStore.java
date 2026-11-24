@@ -326,6 +326,9 @@ final class VirtualSdGenerationStore {
     private final FaultInjector faultInjector;
     private final StorageCapacity capacity;
     private final ImageAllocation imageAllocation;
+    interface CopyAdmission { void require(long bytes) throws IOException; }
+    private final SparseImageCopy.Evidence sparseEvidence;
+    private final CopyAdmission sparseAdmission;
     private LockLease recoveryLease;
     private WorkingSession recoverySession;
     private TransactionIdentity recoveryIdentity;
@@ -349,6 +352,15 @@ final class VirtualSdGenerationStore {
                              long maxImageBytes, DirectorySync directorySync,
                              ImageValidator imageValidator, FaultInjector faultInjector,
                              StorageCapacity capacity, ImageAllocation imageAllocation) {
+        this(root, identity, branchId, maxImageBytes, directorySync, imageValidator, faultInjector,
+                capacity, imageAllocation, null, null);
+    }
+
+    VirtualSdGenerationStore(Path root, CheckpointStore.Identity identity, String branchId,
+                             long maxImageBytes, DirectorySync directorySync,
+                             ImageValidator imageValidator, FaultInjector faultInjector,
+                             StorageCapacity capacity, ImageAllocation imageAllocation,
+                             SparseImageCopy.Evidence sparseEvidence, CopyAdmission sparseAdmission) {
         if (identity == null || !"ds".equals(identity.console))
             throw new IllegalArgumentException("Virtual SD generations require a DS identity");
         if (branchId == null || !("canonical".equals(branchId) || isUuid(branchId)))
@@ -370,6 +382,10 @@ final class VirtualSdGenerationStore {
         this.faultInjector = faultInjector;
         this.capacity = capacity;
         this.imageAllocation = imageAllocation;
+        if ((sparseEvidence == null) != (sparseAdmission == null))
+            throw new IllegalArgumentException("Sparse copy requires explicit admission and evidence");
+        this.sparseEvidence = sparseEvidence;
+        this.sparseAdmission = sparseAdmission;
     }
 
     synchronized Generation initialize(Path preformattedImage) throws IOException {
@@ -438,7 +454,13 @@ final class VirtualSdGenerationStore {
             Path image = stage.resolve(IMAGE_RELATIVE);
             Files.createDirectories(image.getParent());
             faultInjector.hit(FaultPoint.BEFORE_BOOTSTRAP_IMAGE_COPY);
-            copyAndForce(source, image, control, imageAllocation);
+            if (sparseEvidence == null) copyAndForce(source, image, control, imageAllocation);
+            else {
+                sparseAdmission.require(imageBytes);
+                String copiedSha=SparseImageCopy.copy(source,image,control,imageAllocation,false,expectedImageSha,sparseEvidence);
+                if (!copiedSha.equals(sha256(image,control)))
+                    throw new IOException("Sparse baseline changed after copy");
+            }
             control.checkCancellation();
             imageValidator.validate(image);
             faultInjector.hit(FaultPoint.AFTER_BOOTSTRAP_IMAGE_FORCE);
@@ -558,7 +580,9 @@ final class VirtualSdGenerationStore {
             Path image = directory.resolve(IMAGE_RELATIVE);
             Files.createDirectories(image.getParent());
             faultInjector.hit(FaultPoint.BEFORE_WORKING_IMAGE_COPY);
-            copyAndForce(base.imageFile, image, control, imageAllocation);
+            if (sparseEvidence == null) copyAndForce(base.imageFile, image, control, imageAllocation);
+            else SparseImageCopy.copy(base.imageFile,image,control,imageAllocation,true,
+                    base.imageSha256,sparseEvidence);
             if (!base.imageSha256.equals(sha256(image, control)))
                 throw new IOException("Working virtual-SD copy failed independent readback");
             control.checkCancellation();
@@ -640,6 +664,27 @@ final class VirtualSdGenerationStore {
             imageValidator.validate(session.imageFile);
             control.checkCancellation();
             String imageSha = sha256(session.imageFile, control);
+
+            if (sparseEvidence != null) {
+                // Only a closed, exclusively owned WORKING image is replaced.
+                // Old HEAD and all immutable generations remain untouched.
+                capacity.require(root,imageBytes,"an additional sparse publication candidate");
+                sparseAdmission.require(imageBytes);
+                Path candidate=session.imageFile.resolveSibling("sparse-candidate-"+UUID.randomUUID());
+                SparseImageCopy.copy(session.imageFile,candidate,control,imageAllocation,false,imageSha,sparseEvidence);
+                imageValidator.validate(candidate);
+                if (!imageSha.equals(sha256(candidate,control)) ||
+                        !imageSha.equals(sha256(session.imageFile,control)))
+                    throw new IOException("Sparse candidate changed before replacement");
+                directorySync.sync(candidate.getParent());
+                control.checkCancellation();
+                moveAtomic(candidate,session.imageFile,true);
+                directorySync.sync(session.imageFile.getParent());
+                validateWorkingTree(session.directory,false);
+                if (!imageSha.equals(sha256(session.imageFile,control)))
+                    throw new IOException("Sparse replacement failed readback");
+                control.checkCancellation();
+            }
 
             if (oldHead.sequence == Long.MAX_VALUE)
                 throw new IOException("Virtual-SD generation sequence is exhausted");

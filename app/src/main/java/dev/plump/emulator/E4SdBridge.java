@@ -44,6 +44,7 @@ final class E4SdBridge {
     static final String E4E_PACKAGE = "dev.plump.emulator.e4clean";
     static final String E4G_PACKAGE = "dev.plump.emulator.e4injection";
     static final String E4H_PACKAGE = "dev.plump.emulator.e4provision";
+    static final String E4J_PACKAGE = "dev.plump.emulator.e4sparse";
     static boolean allowlistedPackage(String packageName, String expected, boolean e4b) {
         return allowlistedPackage(packageName, expected, e4b, false);
     }
@@ -66,8 +67,14 @@ final class E4SdBridge {
     static boolean allowlistedPackage(String packageName, String expected,
                                       boolean e4b, boolean e4c, boolean e4d,
                                       boolean e4e, boolean e4g, boolean e4h) {
+        return allowlistedPackage(packageName,expected,e4b,e4c,e4d,e4e,e4g,e4h,false);
+    }
+    static boolean allowlistedPackage(String packageName, String expected,
+                                      boolean e4b, boolean e4c, boolean e4d,
+                                      boolean e4e, boolean e4g, boolean e4h, boolean e4j) {
         return expected != null && expected.equals(packageName) &&
-                (e4h ? (e4g && e4e && e4b && e4c && e4d && E4H_PACKAGE.equals(packageName)) :
+                (e4j ? (e4h && e4g && e4e && e4b && e4c && e4d && E4J_PACKAGE.equals(packageName)) :
+                        e4h ? (e4g && e4e && e4b && e4c && e4d && E4H_PACKAGE.equals(packageName)) :
                         e4g ? (e4e && e4b && e4c && e4d && E4G_PACKAGE.equals(packageName)) :
                         e4e ? (e4b && e4c && e4d && E4E_PACKAGE.equals(packageName)) :
                         e4d ? (e4b && e4c && (E4D_EXPORT_PACKAGE.equals(packageName) ||
@@ -249,7 +256,7 @@ final class E4SdBridge {
                 BuildConfig.E4_EXPECTED_PACKAGE, BuildConfig.E4B_JOURNEY,
                 BuildConfig.E4C_HISTORY, BuildConfig.E4D_PORTABLE,
                 BuildConfig.E4E_CLEAN_FINALIZE, BuildConfig.E4G_INJECTION_CANDIDATE,
-                BuildConfig.E4H_PROVISIONING) ||
+                BuildConfig.E4H_PROVISIONING, BuildConfig.E4J_SPARSE) ||
                 !BuildConfig.E4_CORE_SHA256.matches("[0-9a-f]{64}") ||
                 !BuildConfig.E4_BASELINE_SHA256.matches("[0-9a-f]{64}"))
             throw new IOException("E4A storage is restricted to the disposable CC0 test package");
@@ -400,7 +407,28 @@ final class E4SdBridge {
                 path -> usableAfterFloor(path), path -> allocatableAfterFloor(path));
         return new VirtualSdGenerationStore(canonical,
                 identity, branchId, IMAGE_BYTES, E4SdBridge::syncDirectory,
-                new VirtualSdFat16Validator(), point -> { }, capacity, imageAllocator(proved));
+                new VirtualSdFat16Validator(), point -> { }, capacity, imageAllocator(proved),
+                BuildConfig.E4J_SPARSE ? this::recordSparseCopy : null,
+                BuildConfig.E4J_SPARSE ? this::requireBudget : null);
+    }
+
+    private void recordSparseCopy(Path source, Path target, boolean writable, boolean preallocated,
+                                  long bytes, long written, long copyMs, long verifyMs) throws IOException {
+        try {
+            long allocated = Math.multiplyExact(Os.stat(target.toString()).st_blocks,512L);
+            long sourceAllocated = Math.multiplyExact(Os.stat(source.toString()).st_blocks,512L);
+            // The sparse optimization is never permission to expose a hole-backed
+            // writable working file. Fall back to dense writes or refuse.
+            if (writable && allocated < bytes)
+                throw new IOException("E4J working image lacks full allocation");
+            requireBudget(0);
+            E4JourneyEvidence.record(app,"SPARSE_COPY writable="+writable+" preallocated="+preallocated+
+                    " logical="+bytes+" written="+written+" allocated="+allocated+
+                    " sourceAllocated="+sourceAllocated+" copyMs="+copyMs+" verifyMs="+verifyMs+
+                    " free="+freeBytes());
+        } catch (ErrnoException | ArithmeticException error) {
+            throw new IOException("E4J allocation measurement failed",error);
+        }
     }
 
     private VirtualSdGenerationStore.ImageAllocation imageAllocator(Probe proved) {
@@ -705,6 +733,7 @@ final class E4SdBridge {
                 if (Files.isSymbolicLink(path)) throw new IOException("E4A rejected a symlink in its sandbox");
                 if (Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS) &&
                         (path.getFileName().toString().equals("dldi_sd_card.bin") ||
+                         (BuildConfig.E4J_SPARSE && path.getFileName().toString().startsWith("sparse-candidate-")) ||
                          path.getFileName().toString().equals("seed.img") ||
                          path.getFileName().toString().startsWith("seed-"))) images++;
             }

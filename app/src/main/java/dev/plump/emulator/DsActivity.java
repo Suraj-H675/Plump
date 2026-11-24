@@ -171,7 +171,7 @@ public final class DsActivity extends Activity {
                 BuildConfig.E4_EXPECTED_PACKAGE, BuildConfig.E4B_JOURNEY,
                 BuildConfig.E4C_HISTORY, BuildConfig.E4D_PORTABLE,
                 BuildConfig.E4E_CLEAN_FINALIZE, BuildConfig.E4G_INJECTION_CANDIDATE,
-                BuildConfig.E4H_PROVISIONING)) {
+                BuildConfig.E4H_PROVISIONING, BuildConfig.E4J_SPARSE)) {
             finish(); // A debug build may not reuse this entry point in any other package.
             return;
         }
@@ -1117,7 +1117,7 @@ public final class DsActivity extends Activity {
                         BuildConfig.E4_EXPECTED_PACKAGE, BuildConfig.E4B_JOURNEY,
                         BuildConfig.E4C_HISTORY, BuildConfig.E4D_PORTABLE,
                         BuildConfig.E4E_CLEAN_FINALIZE, BuildConfig.E4G_INJECTION_CANDIDATE,
-                        BuildConfig.E4H_PROVISIONING))
+                        BuildConfig.E4H_PROVISIONING, BuildConfig.E4J_SPARSE))
             return "E4 package gate failed";
         try {
             if (BuildConfig.E4B_JOURNEY && e4DenyBetaOnce &&
