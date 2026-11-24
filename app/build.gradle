@@ -54,6 +54,7 @@ android {
         buildConfigField 'boolean', 'E4H_PROVISIONING', 'false'
         buildConfigField 'boolean', 'E4J_SPARSE', 'false'
         buildConfigField 'boolean', 'E4K_COORDINATED', 'false'
+        buildConfigField 'boolean', 'E4L_GENERAL', 'false'
         buildConfigField 'String', 'E4_EXPECTED_PACKAGE', '""'
         buildConfigField 'String', 'E4_CORE_SHA256', '""'
         buildConfigField 'String', 'E4_BASELINE_SHA256', '""'
@@ -261,6 +262,25 @@ android {
             buildConfigField 'String', 'E4_BASELINE_SHA256', '"' + verifiedE3BaselineSha + '"'
             externalNativeBuild { cmake { cppFlags '-DPLUMP_E3_DLDI_TEST=1 -DPLUMP_E4H_PROVISION=1' } }
         }
+        e4general {
+            dimension 'mode'
+            applicationId 'dev.plump.emulator.e4general'
+            versionNameSuffix '-e4l-general'
+            buildConfigField 'boolean', 'E4_SLICE', 'true'
+            buildConfigField 'boolean', 'E4B_JOURNEY', 'true'
+            buildConfigField 'boolean', 'E4C_HISTORY', 'true'
+            buildConfigField 'boolean', 'E4D_PORTABLE', 'true'
+            buildConfigField 'boolean', 'E4E_CLEAN_FINALIZE', 'true'
+            buildConfigField 'boolean', 'E4G_INJECTION_CANDIDATE', 'true'
+            buildConfigField 'boolean', 'E4H_PROVISIONING', 'true'
+            buildConfigField 'boolean', 'E4J_SPARSE', 'true'
+            buildConfigField 'boolean', 'E4K_COORDINATED', 'true'
+            buildConfigField 'boolean', 'E4L_GENERAL', 'true'
+            buildConfigField 'String', 'E4_EXPECTED_PACKAGE', '"dev.plump.emulator.e4general"'
+            buildConfigField 'String', 'E4_CORE_SHA256', '"' + verifiedE4GCoreSha + '"'
+            buildConfigField 'String', 'E4_BASELINE_SHA256', '"' + verifiedE3BaselineSha + '"'
+            externalNativeBuild { cmake { cppFlags '-DPLUMP_E3_DLDI_TEST=1 -DPLUMP_E4H_PROVISION=1' } }
+        }
     }
     // The existing accepted production core files never change or get
     // overwritten. The experimental flavor uses a separately verified,
@@ -321,6 +341,10 @@ android {
         e4coord {
             jniLibs.srcDirs = ['build/e4g-core/jniLibs']
             assets.srcDirs = ['build/e4g-core/assets', 'build/e4h-only/assets']
+        }
+        e4general {
+            jniLibs.srcDirs = ['build/e4g-core/jniLibs']
+            assets.srcDirs = ['build/e4l-only/assets']
         }
     }
 
@@ -582,4 +606,30 @@ tasks.configureEach {
 
 dependencies {
     testImplementation 'junit:junit:4.13.2'
+}
+
+tasks.register('verifyAndStageE4LInputs') {
+    dependsOn tasks.named('verifyAndStageE4HInputs')
+    doLast {
+        def inputs = [
+            input: ['build/p3-input-diagnostic/p3_input_diagnostic.nds', '109b7c302ade948e73b8b52081c37a380d8f1ea6a4c1be2cee062e1cd304482d'],
+            nitro: ['build/p4-e4l/nitrofs/plump_e4l_nitrofs.nds', '1cfcedb0d3f441abaa2fd7fec1ead4c76164368ef5b1faca6817593f555a10f3'],
+            cartridge: ['build/p3-native-save-diagnostic/p3_save_diagnostic.nds', '6d863811a7831129b06a0aa07db5955553b69b0fc4748f1fa6e3506de45d4f70'],
+            example: ['build/p4-e1-b/blocksds-example-check/fs_save_data.nds', 'b95e477d2d31cb0b0ec17ccc76009da82a2c7335c8728f74f6670178896ca1e4'],
+            multi: ['build/p4-e4l/multifile/plump_e4l_filesystem.nds', '5e14c63ddf9d7c1260105bc62f4674f0c11504de42ae795047bdb353acc0b642']
+        ]
+        inputs.each { name, pin ->
+            def fixture = file(pin[0])
+            if (!fixture.isFile() || java.security.MessageDigest.getInstance('SHA-256')
+                    .digest(fixture.bytes).encodeHex().toString() != pin[1])
+                throw new GradleException("E4L pinned licensed fixture mismatch: " + name)
+            copy { from fixture; into file('build/e4l-only/assets'); rename { "e4l-" + name + ".nds" } }
+        }
+        copy { from file('build/e4g-core/assets/e4-fat16-baseline.e4seed'); into file('build/e4l-only/assets') }
+    }
+}
+tasks.configureEach {
+    if (name in ['mergeE4generalDebugJniLibFolders', 'mergeE4generalReleaseJniLibFolders',
+                 'mergeE4generalDebugAssets', 'mergeE4generalReleaseAssets'])
+        dependsOn tasks.named('verifyAndStageE4LInputs')
 }

@@ -167,11 +167,7 @@ public final class DsActivity extends Activity {
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
-        if (BuildConfig.E4_SLICE && !E4SdBridge.allowlistedPackage(getPackageName(),
-                BuildConfig.E4_EXPECTED_PACKAGE, BuildConfig.E4B_JOURNEY,
-                BuildConfig.E4C_HISTORY, BuildConfig.E4D_PORTABLE,
-                BuildConfig.E4E_CLEAN_FINALIZE, BuildConfig.E4G_INJECTION_CANDIDATE,
-                BuildConfig.E4H_PROVISIONING, BuildConfig.E4J_SPARSE, BuildConfig.E4K_COORDINATED)) {
+        if (BuildConfig.E4_SLICE && !E4SdBridge.allowlistedRuntime(getPackageName())) {
             finish(); // A debug build may not reuse this entry point in any other package.
             return;
         }
@@ -197,7 +193,13 @@ public final class DsActivity extends Activity {
         Button open = new Button(this);
         open.setText(BuildConfig.E4_SLICE ? "Games" : "Open");
         open.setOnClickListener(v -> {
-            if (BuildConfig.E4_SLICE) {
+            if (BuildConfig.E4L_GENERAL) {
+                E4LFixtureCatalog.Entry[] entries=E4LFixtureCatalog.entries();
+                String[] titles=new String[entries.length];
+                for(int i=0;i<entries.length;i++) titles[i]=entries[i].title;
+                new android.app.AlertDialog.Builder(this).setTitle("Licensed DS compatibility workloads")
+                        .setItems(titles,(dialog,index)->openE4Fixture(entries[index].label)).show();
+            } else if (BuildConfig.E4_SLICE) {
                 new android.app.AlertDialog.Builder(this).setTitle("Licensed CC0 DS games")
                         .setItems(BuildConfig.E4H_PROVISIONING ?
                                         new String[]{"DLDI Alpha", "DLDI Beta", "History & backups",
@@ -235,6 +237,11 @@ public final class DsActivity extends Activity {
             saveSd.setTextSize(10);
             saveSd.setOnClickListener(v -> {
                 if (gameId == null || !loaded) { message("No DS game loaded to save"); return; }
+                if(BuildConfig.E4L_GENERAL) {
+                    E4LFixtureCatalog.Entry entry=E4LFixtureCatalog.bySha(gameId);
+                    if(entry!=null) openE4Fixture(entry.label);
+                    return;
+                }
                 openE4Fixture(E4HProvisioning.INPUT_SHA.equals(gameId) ? "input" :
                         E3DiagnosticFatRecord.ROM_SHA256.equals(gameId) ? "alpha" : "beta");
             });
@@ -352,14 +359,15 @@ public final class DsActivity extends Activity {
         }
         try {
             if (BuildConfig.E4_SLICE) e4Bridge = new E4SdBridge(this);
-            File sys = new File(getFilesDir(), "nds-system");
-            File coreSaves = new File(getFilesDir(), "nds-core-data");
+            File privateFiles=BuildConfig.E4L_GENERAL?getFilesDir().getCanonicalFile():getFilesDir();
+            File sys = new File(privateFiles, "nds-system");
+            File coreSaves = new File(privateFiles, "nds-core-data");
             systemDirectory = sys;
             canonicalCoreDirectory = coreSaves;
             if ((!sys.isDirectory() && !sys.mkdirs()) ||
                 (!coreSaves.isDirectory() && !coreSaves.mkdirs()))
                 throw new IOException("Cannot create private core directories");
-            saveStore = new GameSaveStore(new File(getFilesDir(), "nds-native-saves"), directory -> {
+            saveStore = new GameSaveStore(new File(privateFiles, "nds-native-saves"), directory -> {
                 FileDescriptor fd = null;
                 try {
                     fd = Os.open(directory.getAbsolutePath(), android.system.OsConstants.O_RDONLY, 0);
@@ -371,7 +379,7 @@ public final class DsActivity extends Activity {
                     if (fd != null) try { Os.close(fd); } catch (android.system.ErrnoException ignored) { }
                 }
             });
-            checkpointStore = new CheckpointStore(new File(getFilesDir(), "checkpoints").toPath(), directory -> {
+            checkpointStore = new CheckpointStore(new File(privateFiles, "checkpoints").toPath(), directory -> {
                 FileDescriptor fd = null;
                 try {
                     fd = Os.open(directory.toAbsolutePath().toString(), OsConstants.O_RDONLY, 0);
@@ -382,11 +390,11 @@ public final class DsActivity extends Activity {
                     if (fd != null) try { Os.close(fd); } catch (android.system.ErrnoException ignored) { }
                 }
             }, path -> new android.os.StatFs(path.toString()).getAvailableBytes(), point -> { });
-            branchStore = new HistoricalBranchStore(new File(getFilesDir(), "historical-branches").toPath(),
+            branchStore = new HistoricalBranchStore(new File(privateFiles, "historical-branches").toPath(),
                     directory -> syncPath(directory),
                     path -> new android.os.StatFs(path.toString()).getAvailableBytes(),
                     directory -> syncSaveDirectory(directory), point -> { });
-            timelineStore = new ActiveTimelineStore(new File(getFilesDir(), "active-timelines").toPath(),
+            timelineStore = new ActiveTimelineStore(new File(privateFiles, "active-timelines").toPath(),
                     directory -> syncPath(directory));
             hostToken = sessionOwner.attach(EmulatorSessionOwner.Console.DS, new EmulatorSessionOwner.Host() {
                 @Override public boolean initializeCore() {
@@ -402,25 +410,32 @@ public final class DsActivity extends Activity {
                 @Override public boolean stopAndSave() { return DsActivity.this.stopAndSave(); }
                 @Override public EmulatorSessionOwner.StopResult finalizeStorageBeforeUnload() {
                     if (!BuildConfig.E4_SLICE) return EmulatorSessionOwner.StopResult.legacy(true);
+                    if (BuildConfig.E4L_GENERAL && e4Active==null) {
+                        E4LFixtureCatalog.Entry entry=E4LFixtureCatalog.bySha(gameId);
+                        if(entry!=null && !entry.sd() && nativeGameLoaded && coreReady)
+                            return EmulatorSessionOwner.StopResult.legacy(true);
+                    }
                     E4SdBridge.Prepared active = e4Active;
                     if (active != null)
                         e4Update(new E4JourneyStatus(E4JourneyStatus.State.SAVING,
                                 e4GameLabel(active.romSha, active.branchId), active.previous.sequence,
                                 active.oldCounter, null));
                     try {
-                        VirtualSdGenerationStore.Outcome result = commitE4BeforeUnload();
+                        VirtualSdGenerationStore.Outcome result = BuildConfig.E4L_GENERAL && active!=null ?
+                                active.ownership.run(VirtualSdGenerationStore.NO_CANCELLATION,
+                                        DsActivity.this::commitE4BeforeUnload) : commitE4BeforeUnload();
                         return new EmulatorSessionOwner.StopResult(
                                 result, true, true);
                     } catch (StorageOwnership.Busy busy) {
                         // The existing native receipt and branch owner survive.
                         // Retry only if no publication attempt has begun.
-                        boolean retry=active!=null && active.canRetryPublication();
+                        boolean retry=active!=null && (BuildConfig.E4L_GENERAL || active.canRetryPublication());
                         e4Update(new E4JourneyStatus(E4JourneyStatus.State.RECOVERY_REQUIRED,
                                 active==null?"DS":e4GameLabel(active.romSha,active.branchId),
                                 active==null?0:active.previous.sequence,active==null?0:active.oldCounter,
                                 retry?"Storage busy; retry Save & close. Latest changes are not yet saved.":
                                         "Storage ownership unresolved; save not confirmed."));
-                        E4JourneyEvidence.record(DsActivity.this,"E4K_PUBLICATION_DEFERRED retry="+retry);
+                        E4JourneyEvidence.record(DsActivity.this,(BuildConfig.E4L_GENERAL?"E4L_CLOSE_DEFERRED":"E4K_PUBLICATION_DEFERRED")+" retry="+retry);
                         return new EmulatorSessionOwner.StopResult(
                                 VirtualSdGenerationStore.Outcome.RECOVERY_REQUIRED,false,!retry);
                     } catch (IOException failure) {
@@ -520,7 +535,9 @@ public final class DsActivity extends Activity {
                 // This is never consulted by the production Plump package.
                 String requested = getIntent() == null ? null :
                         getIntent().getStringExtra("dev.plump.emulator.E4_FIXTURE");
-                String selected = "beta".equals(requested) ? "beta" :
+                String selected = BuildConfig.E4L_GENERAL ?
+                        (E4LFixtureCatalog.byLabel(requested)==null ? "input" : requested) :
+                        "beta".equals(requested) ? "beta" :
                         BuildConfig.E4H_PROVISIONING && !"alpha".equals(requested) ? "input" : "alpha";
                 root.post(() -> e4PromptColdRecovery(selected));
             }
@@ -648,7 +665,9 @@ public final class DsActivity extends Activity {
 
     private void openE4Fixture(String label, E4CAction action, String branch, String backupId) {
         if (!BuildConfig.E4_SLICE || e4Bridge == null || e4Switching || e4Destroyed) return;
-        if (!"alpha".equals(label) && !"beta".equals(label) &&
+        if (BuildConfig.E4L_GENERAL) {
+            if(E4LFixtureCatalog.byLabel(label)==null || action!=E4CAction.OPEN || !"canonical".equals(branch)) return;
+        } else if (!"alpha".equals(label) && !"beta".equals(label) &&
                 !(BuildConfig.E4H_PROVISIONING && "input".equals(label))) return;
         if ("input".equals(label) && (action != E4CAction.OPEN || !"canonical".equals(branch))) return;
         if (!BuildConfig.E4C_HISTORY && action != E4CAction.OPEN) return;
@@ -900,7 +919,7 @@ public final class DsActivity extends Activity {
             } else {
                 android.util.Log.e("PlumpE4B", "E4B_CLOSE_BLOCKED; native or storage owner unresolved");
                 E4JourneyEvidence.record(this, "SAVE_AND_CLOSE success=false");
-                if (e4Active==null || !e4Active.canRetryPublication())
+                if (e4Active==null || (!BuildConfig.E4L_GENERAL && !e4Active.canRetryPublication()))
                     e4Update(new E4JourneyStatus(E4JourneyStatus.State.RECOVERY_REQUIRED,
                             e4GameName(gameId), 0, 0, "Save or close did not complete. No game switch allowed"));
             }
@@ -909,6 +928,10 @@ public final class DsActivity extends Activity {
     }
 
     private static String e4GameName(String romSha) {
+        if(BuildConfig.E4L_GENERAL) {
+            E4LFixtureCatalog.Entry entry=E4LFixtureCatalog.bySha(romSha);
+            return entry==null?"DS":entry.label;
+        }
         if (BuildConfig.E4H_PROVISIONING && E4HProvisioning.INPUT_SHA.equals(romSha)) return "Input";
         if (E3DiagnosticFatRecord.ROM_SHA256.equals(romSha)) return "Alpha";
         if (E3DiagnosticFatRecord.BETA_ROM_SHA256.equals(romSha)) return "Beta";
@@ -924,7 +947,10 @@ public final class DsActivity extends Activity {
 
     private void e4PromptColdRecovery(String label) {
         if (e4Destroyed) return;
-        if (!BuildConfig.E4B_JOURNEY) { openE4Fixture(label); return; }
+        if (!BuildConfig.E4B_JOURNEY || (BuildConfig.E4L_GENERAL &&
+                E4LFixtureCatalog.byLabel(label)!=null && !E4LFixtureCatalog.byLabel(label).sd())) {
+            openE4Fixture(label); return;
+        }
         String romSha = e4FixtureSha(label);
         SessionReceiptStore.ReadResult previous = sessionOwner.readReceipt(
                 EmulatorSessionOwner.Console.DS, romSha);
@@ -951,7 +977,8 @@ public final class DsActivity extends Activity {
     }
 
     private byte[] readE4Asset(String label) throws IOException {
-        String asset = "input".equals(label) && BuildConfig.E4H_PROVISIONING ? "e4h-input.nds" :
+        String asset = BuildConfig.E4L_GENERAL ? E4LFixtureCatalog.byLabel(label).asset() :
+                "input".equals(label) && BuildConfig.E4H_PROVISIONING ? "e4h-input.nds" :
                 "alpha".equals(label) ? "e4-dldi-alpha.nds" : "e4-dldi-beta.nds";
         String expected = e4FixtureSha(label);
         try (InputStream input = getAssets().open(asset)) {
@@ -969,6 +996,10 @@ public final class DsActivity extends Activity {
     }
 
     private static String e4FixtureSha(String label) {
+        if(BuildConfig.E4L_GENERAL) {
+            E4LFixtureCatalog.Entry entry=E4LFixtureCatalog.byLabel(label);
+            return entry==null?null:entry.sha;
+        }
         if (BuildConfig.E4H_PROVISIONING && "input".equals(label)) return E4HProvisioning.INPUT_SHA;
         return "beta".equals(label) ? E3DiagnosticFatRecord.BETA_ROM_SHA256 :
                 E3DiagnosticFatRecord.ROM_SHA256;
@@ -976,7 +1007,13 @@ public final class DsActivity extends Activity {
 
     private void openRomBytes(byte[] bytes) {
         String identity = identity(bytes);
-        if (BuildConfig.E4_SLICE &&
+        final E4LFixtureCatalog.Entry general=BuildConfig.E4L_GENERAL?E4LFixtureCatalog.bySha(identity):null;
+        if(BuildConfig.E4L_GENERAL && (general==null || E4LNativeStorage.inspect(bytes)!=general.mode)) {
+            message("E4L rejected unknown licensed ROM or storage mode");
+            return;
+        }
+        final boolean sd=BuildConfig.E4_SLICE && (!BuildConfig.E4L_GENERAL || general.sd());
+        if (BuildConfig.E4_SLICE && !BuildConfig.E4L_GENERAL &&
                 !E3DiagnosticFatRecord.ROM_SHA256.equals(identity) &&
                 !E3DiagnosticFatRecord.BETA_ROM_SHA256.equals(identity) &&
                 !(BuildConfig.E4H_PROVISIONING && E4HProvisioning.INPUT_SHA.equals(identity))) {
@@ -989,16 +1026,31 @@ public final class DsActivity extends Activity {
         EmulatorSessionOwner.OpenResult opened = sessionOwner.open(hostToken, identity,
                 new EmulatorSessionOwner.GameLoader() {
                     @Override public String loadAndRestore() {
-                        if (BuildConfig.E4_SLICE) return loadE4Game(bytes, identity);
+                        if (sd) return loadE4Game(bytes, identity);
+                        if (BuildConfig.E4L_GENERAL) {
+                            try {
+                                return e4Bridge.ownership().run(VirtualSdGenerationStore.NO_CANCELLATION,()->{e4Bridge.ownership().require(8L*1024*1024);return loadPlain();});
+                            } catch(IOException e) { return "E4L no-SD load refused: "+e.getMessage(); }
+                        }
+                        return loadPlain();
+                    }
+                    private String loadPlain() {
                         try {
-                            pinnedIdentity[0] = PinnedCheckpointIdentity.ds(DsActivity.this, identity,
-                                    NativeDs.serializerApiVersion());
+                            pinnedIdentity[0] = BuildConfig.E4L_GENERAL ?
+                                    new CheckpointStore.Identity("ds",identity,"melonds-libretro-ds",
+                                        PinnedCheckpointIdentity.MELONDS_CORE_REVISION,PinnedCheckpointIdentity.MELONDS_FRONTEND_REVISION,
+                                        PinnedCheckpointIdentity.verifyInstalledBinary(new File(getApplicationInfo().nativeLibraryDir,
+                                            "libmelondsds_libretro.so"),BuildConfig.E4_CORE_SHA256,"melonds-libretro-ds"),
+                                        android.os.Build.SUPPORTED_ABIS[0],NativeDs.serializerApiVersion()) :
+                                    PinnedCheckpointIdentity.ds(DsActivity.this, identity,NativeDs.serializerApiVersion());
                         } catch (IOException failure) {
                             return "Pinned DS identity is unavailable; saved histories were preserved";
                         }
                         timeline[0] = timelineStore.resolveCold(true, pinnedIdentity[0], saveStore, branchStore);
                         if (!timeline[0].mayLoad())
                             return "Timeline recovery requires an explicit internal choice: " + timeline[0].detail;
+                        if(BuildConfig.E4L_GENERAL && timeline[0].branch!=null)
+                            return "E4L no-SD historical timelines are not supported";
                         activeIdentity = pinnedIdentity[0];
                         activeBranch = timeline[0].branch;
                         activeSaveStore = activeBranch == null ? saveStore : activeBranch.saves;
@@ -1007,6 +1059,8 @@ public final class DsActivity extends Activity {
                         String issue = NativeDs.load(bytes);
                         if (issue != null) return "DS ROM rejected: " + issue;
                         nativeGameLoaded = true;
+                        if(BuildConfig.E4L_GENERAL && NativeDs.saveSize()!=general.sramBytes)
+                            return "E4L native cartridge region differs from verified route";
                         recovery[0] = new GameSaveStore.Recovery(timeline[0].nativeSave,
                                 timeline[0].detail, timeline[0].nativeGeneration,
                                 timeline[0].nativeSave == null ? GameSaveStore.Status.UNKNOWN : GameSaveStore.Status.AVAILABLE);
@@ -1018,6 +1072,9 @@ public final class DsActivity extends Activity {
                             android.util.Log.i("PlumpDS", "DS cartridge save restored and byte-verified: generation=" +
                                     timeline[0].nativeGeneration);
                         }
+                        if(BuildConfig.E4L_GENERAL)
+                            E4JourneyEvidence.record(DsActivity.this,"E4L_PLAIN_ACTIVE rom="+identity+" sramBytes="+NativeDs.saveSize()+
+                                    " restored="+(timeline[0].nativeSave!=null)+" generation="+timeline[0].nativeGeneration);
                         loaded = true;
                         activeRom = bytes.clone();
                         gameId = identity;
@@ -1054,6 +1111,8 @@ public final class DsActivity extends Activity {
                     }
                 });
         if (!opened.opened) {
+            if(BuildConfig.E4L_GENERAL)
+                E4JourneyEvidence.record(this,"E4L_OPEN_REJECTED "+(opened.error==null?"unknown":opened.error));
             if (BuildConfig.E4_SLICE) {
                 // Do not erase a concrete terminal failure disposition reported
                 // by finalizeStorageBeforeUnload with a generic load error.
@@ -1077,7 +1136,7 @@ public final class DsActivity extends Activity {
             if (!e4Destroyed) pauseButton.setText("Pause");
         });
         else pauseButton.setText("Pause");
-        if (BuildConfig.E4_SLICE) {
+        if (sd) {
             E4SdBridge.Prepared active = e4Active;
             if (active != null) {
                 String game = e4GameName(active.romSha);
@@ -1128,11 +1187,7 @@ public final class DsActivity extends Activity {
 
     private String loadE4Game(byte[] bytes, String romSha) {
         if (!BuildConfig.E4_SLICE || e4Bridge == null || !e4Switching ||
-                !E4SdBridge.allowlistedPackage(getPackageName(),
-                        BuildConfig.E4_EXPECTED_PACKAGE, BuildConfig.E4B_JOURNEY,
-                        BuildConfig.E4C_HISTORY, BuildConfig.E4D_PORTABLE,
-                        BuildConfig.E4E_CLEAN_FINALIZE, BuildConfig.E4G_INJECTION_CANDIDATE,
-                        BuildConfig.E4H_PROVISIONING, BuildConfig.E4J_SPARSE, BuildConfig.E4K_COORDINATED))
+                !E4SdBridge.allowlistedRuntime(getPackageName()))
             return "E4 package gate failed";
         try {
             if (BuildConfig.E4B_JOURNEY && e4DenyBetaOnce &&
@@ -1264,6 +1319,17 @@ public final class DsActivity extends Activity {
             throw new E4CommitFailure(result.outcome, result.cleanupResolved,
                     "Native close and durable generation publication were not both confirmed",
                     result.failure);
+        if(active.generalProof!=null) {
+            e4LastOutcome=result.outcome.name()+" "+e4GameName(active.romSha)+" seq="+result.generation.sequence;
+            E4JourneyEvidence.record(this,"E4L_"+result.outcome.name()+" rom="+active.romSha+
+                    " seq="+result.generation.sequence+" writes="+fields[11]+" sectors="+fields[7]+
+                    " sha256="+result.generation.imageSha256);
+            e4Update(new E4JourneyStatus(result.outcome==VirtualSdGenerationStore.Outcome.COMMITTED?
+                    E4JourneyStatus.State.COMMITTED:E4JourneyStatus.State.UNCHANGED,
+                    e4GameLabel(active.romSha,active.branchId),result.generation.sequence,-1,null));
+            e4Active=null;
+            return result.outcome;
+        }
         if (result.outcome == VirtualSdGenerationStore.Outcome.UNCHANGED) {
             e4LastOutcome = "UNCHANGED " +
                     e4GameName(active.romSha) +
@@ -1347,7 +1413,7 @@ public final class DsActivity extends Activity {
             userPaused = true;
             pauseButton.setText("Resume");
             boolean saved = sessionOwner.pause(hostToken);
-            if (BuildConfig.E4_SLICE)
+            if (BuildConfig.E4_SLICE && (!BuildConfig.E4L_GENERAL || e4Active!=null))
                 e4Update(new E4JourneyStatus(saved ? E4JourneyStatus.State.PAUSED_UNSAVED :
                         E4JourneyStatus.State.RECOVERY_REQUIRED, e4GameName(gameId), 0, 0,
                         saved ? null : "Pause did not complete safely"));
@@ -1358,7 +1424,7 @@ public final class DsActivity extends Activity {
             userPaused = false;
             if (sessionOwner.resume(hostToken)) {
                 pauseButton.setText("Pause");
-                if (BuildConfig.E4_SLICE) e4Update(new E4JourneyStatus(
+                if (BuildConfig.E4_SLICE && (!BuildConfig.E4L_GENERAL || e4Active!=null)) e4Update(new E4JourneyStatus(
                         E4JourneyStatus.State.UNSAVED, e4GameName(gameId), 0, 0, null));
             }
             else {
@@ -1511,6 +1577,19 @@ public final class DsActivity extends Activity {
     }
 
     private boolean save(boolean report, long callbackRun) {
+        if(BuildConfig.E4L_GENERAL && e4Active==null) {
+            try {
+                return e4Bridge.ownership().run(VirtualSdGenerationStore.NO_CANCELLATION,()->{
+                    // Cartridge generations and timeline metadata consume capacity too.
+                    if(loaded && NativeDs.saveSize()>0) e4Bridge.ownership().require(8L*1024*1024);
+                    return saveCartridge(report,callbackRun);
+                });
+            } catch(IOException failure) {
+                if(callbackRun!=0)sessionOwner.noteSaveFailure(hostToken,callbackRun);
+                message("Cartridge save blocked: "+failure.getMessage());
+                return false;
+            }
+        }
         if (BuildConfig.E4_SLICE) {
             // This exact CC0 homebrew writes the FAT DLDI disk, not cartridge
             // SRAM. The normal cartridge timeline's promotion contract does
@@ -1518,6 +1597,10 @@ public final class DsActivity extends Activity {
             // ONLY commitE4BeforeUnload may publish that storage generation.
             return true;
         }
+        return saveCartridge(report,callbackRun);
+    }
+
+    private boolean saveCartridge(boolean report,long callbackRun) {
         GameSaveStore destination = activeSaveStore == null ? saveStore : activeSaveStore;
         if (!loaded || frames == 0 || gameId == null || destination == null) return true;
         boolean writeAttempted = false;
@@ -1540,6 +1623,9 @@ public final class DsActivity extends Activity {
             if (!pointer.committed || pointer.nativeGeneration <= 0 ||
                     !ActiveTimelineStore.sha256(data).equals(pointer.nativeSha256))
                 throw new IOException("Active timeline native generation failed post-write verification");
+            if(BuildConfig.E4L_GENERAL)
+                E4JourneyEvidence.record(this,"E4L_CARTRIDGE_COMMITTED rom="+gameId+
+                        " generation="+pointer.nativeGeneration+" sha256="+pointer.nativeSha256);
             return true;
         } catch (IOException failure) {
             if (writeAttempted && activeIdentity != null && timelineStore != null)

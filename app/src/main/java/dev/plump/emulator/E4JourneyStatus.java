@@ -33,9 +33,11 @@ final class E4JourneyStatus {
             case SAVING:
                 return game + " — closing DS disk and checking save. Do not switch yet.";
             case COMMITTED:
+                if (counter<0) return game + " — verified filesystem generation " + sequence + " saved.";
                 return game + " — SAVED to verified generation " + sequence +
                         " (in-game count " + counter + ").";
             case UNCHANGED:
+                if (counter<0) return game + " — unchanged filesystem; verified generation " + sequence + " retained.";
                 if (BuildConfig.E4H_PROVISIONING && counter == 0)
                     return game + " — Closed — verified initial storage retained. No game save was created.";
                 return game + " — Closed — last verified save preserved (generation " +
@@ -50,6 +52,7 @@ final class E4JourneyStatus {
                 return game + " — recovery required; save not confirmed and switching blocked. " +
                         safeDetail(detail);
             case COLD_RECOVERED:
+                if (counter<0) return game + " — reopened verified filesystem generation " + sequence + ". New changes are NOT SAVED.";
                 return game + " — restored last verified save: generation " + sequence +
                         ", in-game count " + counter + ". New changes are NOT SAVED.";
             default:

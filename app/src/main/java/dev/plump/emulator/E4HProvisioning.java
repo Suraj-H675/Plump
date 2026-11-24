@@ -14,7 +14,7 @@ import java.util.Arrays;
 import java.util.UUID;
 
 /**
- * E4H's frozen CC0-only bootstrap proof, NOT a general FAT injector.
+ * E4H bootstrap transaction and bounded exact FAT16 proof, NOT a FAT injector.
  * Native melonDS owns injection. This class never modifies an injected image:
  * it proves the exact allowed changes to the pinned empty FAT16 seed.
  */
@@ -34,6 +34,25 @@ final class E4HProvisioning {
             "42640073000000ffffffff0f00c9ffffffffffffffffffffffff0000ffffffff" +
             "0170006c0075006d0070000f00c92d006c006f00630061006c0000002e006e00");
 
+    /** Expected bytes from a trusted, core-pinned ROM proof, never from the candidate FAT. */
+    static final class RomProof {
+        final String romSha, injectedSha;
+        final int length;
+        RomProof(String romSha, String injectedSha, int length) {
+            if (romSha==null || !romSha.matches("[0-9a-f]{64}") ||
+                    injectedSha==null || !injectedSha.matches("[0-9a-f]{64}") ||
+                    length<4096 || length>64*1024*1024 || (length&(length-1))!=0)
+                throw new IllegalArgumentException("Invalid expected injected ROM identity");
+            this.romSha=romSha; this.injectedSha=injectedSha; this.length=length;
+        }
+        void requireRom(byte[] rom) throws IOException {
+            if (rom==null || rom.length<4096 || rom.length>length ||
+                    (length>4096 && rom.length<=length/2) ||
+                    !romSha.equals(hex(digest().digest(rom))))
+                throw new IOException("Expected injected ROM proof is for different input bytes");
+        }
+    }
+
     interface NativeProvision { long[] run(Path saveDirectory, byte[] rom) throws IOException; }
     interface Admission { void require(long bytes) throws IOException; }
     interface Evidence { void record(String event); }
@@ -44,8 +63,23 @@ final class E4HProvisioning {
             VirtualSdGenerationStore.DirectorySync sync,
             VirtualSdGenerationStore.TransactionControl control,
             Evidence evidence) throws IOException {
-        if (rom == null || expectedRom(romSha) == null || !romSha.equals(hex(digest().digest(rom))))
-            throw new IOException("E4H provisioning refuses an unpinned ROM");
+        String expected=expectedRom(romSha);
+        if (expected==null) throw new IOException("E4H provisioning refuses an unpinned ROM");
+        return initializeVerified(store,root,seed,
+                new RomProof(romSha,expected,INPUT_SHA.equals(romSha)?131072:262144),rom,
+                nativeProvision,admission,allocation,sync,control,evidence);
+    }
+
+    /** Shared detached transaction; the new proof provider is host/experiment only. */
+    static VirtualSdGenerationStore.Generation initializeVerified(VirtualSdGenerationStore store,
+            Path root, Path seed, RomProof proof, byte[] rom, NativeProvision nativeProvision,
+            Admission admission, VirtualSdGenerationStore.ImageAllocation allocation,
+            VirtualSdGenerationStore.DirectorySync sync,
+            VirtualSdGenerationStore.TransactionControl control,
+            Evidence evidence) throws IOException {
+        proof.requireRom(rom);
+        store.requireRomIdentity(proof.romSha);
+        String romSha=proof.romSha;
         if (store.currentForWrite() != null)
             throw new IOException("E4H refuses provisioning over existing HEAD");
         control.checkCancellation();
@@ -68,7 +102,7 @@ final class E4HProvisioning {
                 " fields=" + Arrays.toString(fields) + " guestFrames=0");
         requireReceipt(fields);
         control.checkCancellation();
-        String verified = verify(seed, image, romSha);
+        String verified = verifyExact(seed, image, proof);
         requireOnlyImage(stage, image);
         evidence.record("PROVISION_VERIFIED rom=" + romSha + " imageSha256=" + verified +
                 " seedSha256=" + SEED_SHA + " guestProgress=0");
@@ -109,11 +143,16 @@ final class E4HProvisioning {
 
     /** Verify every byte outside the new file, its exact FAT chain and root entries. */
     static String verify(Path seed, Path image, String romSha) throws IOException {
-        String expectedRom = expectedRom(romSha);
-        if (expectedRom == null || !SEED_SHA.equals(sha(seed)))
-            throw new IOException("E4H wrong seed or ROM identity");
+        String expected=expectedRom(romSha);
+        if (expected==null) throw new IOException("E4H wrong seed or ROM identity");
+        return verifyExact(seed,image,new RomProof(romSha,expected,
+                INPUT_SHA.equals(romSha)?131072:262144));
+    }
+
+    static String verifyExact(Path seed, Path image, RomProof proof) throws IOException {
+        if (!SEED_SHA.equals(sha(seed))) throw new IOException("E4H wrong seed identity");
         new VirtualSdFat16Validator().validate(image);
-        int length = INPUT_SHA.equals(romSha) ? 131072 : 262144;
+        int length=proof.length;
         try (FileChannel original = FileChannel.open(seed, StandardOpenOption.READ);
              FileChannel candidate = FileChannel.open(image, StandardOpenOption.READ)) {
             byte[] fat = read(original, FAT_START, FAT_LENGTH);
@@ -140,7 +179,7 @@ final class E4HProvisioning {
             alias[30] = (byte)(length >> 16); alias[31] = (byte)(length >> 24);
             System.arraycopy(alias, 0, root, 96, alias.length);
             requireEqual(root, actual);
-            if (!expectedRom.equals(hex(digest().digest(read(candidate, DATA, length)))))
+            if (!proof.injectedSha.equals(hashRange(candidate, DATA, length)))
                 throw new IOException("E4H injected ROM payload differs from the pinned DLDI-patched bytes");
             compareRange(original, candidate, 0, FAT_START);
             compareRange(original, candidate, FAT_START + 2L * FAT_LENGTH, ROOT);
@@ -148,6 +187,49 @@ final class E4HProvisioning {
         }
         if (!SEED_SHA.equals(sha(seed))) throw new IOException("E4H source seed changed");
         return sha(image);
+    }
+
+    /**
+     * Bounded resident ROM proof for this fixed seed geometry and canonical
+     * injected path. Guest files may occupy other clusters and directory slots;
+     * moving, deleting or modifying the injected ROM is not supported.
+     */
+    static void verifyResidentRom(Path image, RomProof proof) throws IOException {
+        new VirtualSdFat16Validator().validate(image);
+        try (FileChannel candidate=FileChannel.open(image,StandardOpenOption.READ)) {
+            byte[] boot=read(candidate,0,512);
+            if ((boot[13]&255)!=4 || u16(boot,14)!=4 || (boot[16]&255)!=2 ||
+                    u16(boot,17)!=512 || u16(boot,22)!=256)
+                throw new IOException("E4L resident ROM requires the pinned seed geometry");
+            byte[] root=read(candidate,ROOT,ROOT_LENGTH);
+            requireEqual(LFN,Arrays.copyOfRange(root,32,96));
+            byte[] alias=Arrays.copyOfRange(root,96,128);
+            byte[] want=new byte[32];
+            System.arraycopy("PLUMP-~1NDS".getBytes(java.nio.charset.StandardCharsets.US_ASCII),0,want,0,11);
+            want[11]=0x20;
+            System.arraycopy(alias,13,want,13,7);
+            System.arraycopy(alias,22,want,22,4);
+            want[26]=2;
+            for(int i=0;i<4;i++) want[28+i]=(byte)(proof.length>>(i*8));
+            requireEqual(want,alias);
+            byte[] fat=read(candidate,FAT_START,FAT_LENGTH);
+            int count=proof.length/CLUSTER;
+            for(int c=2;c<2+count;c++) {
+                int next=c==count+1?0xffff:c+1;
+                if(u16(fat,2*c)!=next) throw new IOException("E4L resident ROM chain changed");
+            }
+            if(!proof.injectedSha.equals(hashRange(candidate,DATA,proof.length)))
+                throw new IOException("E4L resident ROM payload changed");
+        }
+    }
+    private static int u16(byte[] b,int p) { return (b[p]&255)|((b[p+1]&255)<<8); }
+    private static String hashRange(FileChannel ch,long start,long length) throws IOException {
+        MessageDigest h=digest();
+        for(long off=0;off<length;) {
+            int n=(int)Math.min(65536,length-off);
+            h.update(read(ch,start+off,n));off+=n;
+        }
+        return hex(h.digest());
     }
 
     private static String expectedRom(String romSha) {

@@ -27,6 +27,21 @@ public final class VirtualSdGenerationStoreTest {
 
     @Rule public final TemporaryFolder temporary = new TemporaryFolder();
 
+    @Test public void independentClosedDigestMustMatchBeforePublication() throws Exception {
+        Path root=temporary.newFolder().toPath();
+        VirtualSdGenerationStore store=store(root.resolve("canonical"),"canonical",p->{});
+        VirtualSdGenerationStore.Generation first=store.initialize(createImage(root.resolve("baseline.img"),42));
+        VirtualSdGenerationStore.WorkingSession working=store.openSession();
+        writeAt(working.imageFile,8192,(byte)81);
+        String checked=sha(working.imageFile);
+        writeAt(working.imageFile,8193,(byte)82);
+        VirtualSdGenerationStore.TransactionResult result=store.commitTransaction(working,goodReceipt(),
+                "none",UUID.randomUUID().toString(),VirtualSdGenerationStore.NO_CANCELLATION,checked);
+        assertNotEquals(VirtualSdGenerationStore.Outcome.COMMITTED,result.outcome);
+        assertEquals(first.imageSha256,sha(first.imageFile));
+        assertEquals(1,countChildren(root.resolve("canonical/generations")));
+    }
+
     @Test public void unchangedWorkingSessionRetiresWithStrictHeadAndNoGeneration() throws Exception {
         Path root = temporary.newFolder().toPath();
         VirtualSdGenerationStore store = store(root.resolve("canonical"), "canonical", p -> { });

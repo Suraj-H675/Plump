@@ -623,9 +623,20 @@ final class VirtualSdGenerationStore {
         return requireCommitted(result);
     }
 
+    void requireRomIdentity(String romSha) throws IOException {
+        if (!identity.romSha256.equals(romSha)) throw new IOException("Wrong virtual-SD ROM identity");
+    }
+
     synchronized TransactionResult commitTransaction(WorkingSession session,
             CoreCloseReceipt receipt, String checkpointId, String candidateGenerationId,
             TransactionControl control) {
+        return commitTransaction(session,receipt,checkpointId,candidateGenerationId,control,null);
+    }
+
+    /** Optional independently verified closed-image digest, bound before publication. */
+    synchronized TransactionResult commitTransaction(WorkingSession session,
+            CoreCloseReceipt receipt, String checkpointId, String candidateGenerationId,
+            TransactionControl control, String expectedClosedSha) {
         TransactionResult denied=ownershipFailure();
         if(denied!=null)return denied;
         control = control == null ? NO_CANCELLATION : control;
@@ -671,6 +682,8 @@ final class VirtualSdGenerationStore {
             imageValidator.validate(session.imageFile);
             control.checkCancellation();
             String imageSha = sha256(session.imageFile, control);
+            if (expectedClosedSha!=null && !requireSha256(expectedClosedSha).equals(imageSha))
+                throw new IOException("Verified closed-image identity changed before publication");
 
             if (sparseEvidence != null) {
                 // Only a closed, exclusively owned WORKING image is replaced.

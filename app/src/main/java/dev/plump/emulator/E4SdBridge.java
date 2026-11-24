@@ -89,6 +89,18 @@ final class E4SdBridge {
                         e4c ? E4C_PACKAGE.equals(packageName) :
                         e4b ? E4B_PACKAGE.equals(packageName) : E4A_PACKAGE.equals(packageName));
     }
+    static boolean allowlistedRuntime(String packageName) {
+        if (BuildConfig.E4L_GENERAL)
+            return E4LFixtureCatalog.allowlisted(packageName,BuildConfig.E4_EXPECTED_PACKAGE,
+                    BuildConfig.E4L_GENERAL,BuildConfig.E4K_COORDINATED) &&
+                    BuildConfig.E4B_JOURNEY && BuildConfig.E4C_HISTORY && BuildConfig.E4D_PORTABLE &&
+                    BuildConfig.E4E_CLEAN_FINALIZE && BuildConfig.E4G_INJECTION_CANDIDATE &&
+                    BuildConfig.E4H_PROVISIONING && BuildConfig.E4J_SPARSE;
+        return allowlistedPackage(packageName,BuildConfig.E4_EXPECTED_PACKAGE,BuildConfig.E4B_JOURNEY,
+                BuildConfig.E4C_HISTORY,BuildConfig.E4D_PORTABLE,BuildConfig.E4E_CLEAN_FINALIZE,
+                BuildConfig.E4G_INJECTION_CANDIDATE,BuildConfig.E4H_PROVISIONING,
+                BuildConfig.E4J_SPARSE,BuildConfig.E4K_COORDINATED);
+    }
     static final long IMAGE_BYTES = VirtualSdFat16Validator.IMAGE_BYTES;
     static final long FREE_FLOOR = (2L * 1024 + 768) * 1024 * 1024;
     private static final int MAX_IMAGES = 10; // 1,280 MiB total, including quarantines and seed.
@@ -140,11 +152,12 @@ final class E4SdBridge {
         final String branchId;
         final Probe probe;
         final StorageOwnership ownership;
+        final E4HProvisioning.RomProof generalProof;
         final NativeClosePublication<long[]> closePublication=new NativeClosePublication<>();
 
         Prepared(VirtualSdGenerationStore store, VirtualSdGenerationStore.WorkingSession working,
                  VirtualSdGenerationStore.Generation previous, long oldCounter,
-                 int romId, String romSha, String branchId, Probe probe, StorageOwnership ownership) {
+                 int romId, String romSha, String branchId, Probe probe, StorageOwnership ownership, E4HProvisioning.RomProof generalProof) {
             this.store = store;
             this.working = working;
             this.previous = previous;
@@ -154,6 +167,7 @@ final class E4SdBridge {
             this.branchId = branchId;
             this.probe = probe;
             this.ownership = ownership;
+            this.generalProof = generalProof;
         }
 
         long[] captureNativeClose(StorageOwnership.Operation<long[]> close) throws IOException {
@@ -171,6 +185,15 @@ final class E4SdBridge {
             closeConsumed = true;
             if (fields == null || fields.length != 22)
                 throw new IOException("RECOVERY_REQUIRED: native close receipt unavailable");
+            if (generalProof != null) {
+                E4LNativeStorage.Closed closed = E4LNativeStorage.verifyClosed(previous.imageFile,
+                        working.imageFile,generalProof,fields);
+                VirtualSdGenerationStore.TransactionResult result =
+                        E4LNativeStorage.publish(store,working,previous,generalProof,closed);
+                return result==null ? new Finalized(VirtualSdGenerationStore.Outcome.UNCHANGED,
+                        previous,true,null,false) : new Finalized(result.outcome,result.generation,
+                        result.cleanupResolved,result.failure,false);
+            }
             VirtualSdGenerationStore.CoreCloseReceipt receipt;
             try { receipt = NativeDs.e3Receipt(fields); }
             catch (IllegalArgumentException badReceipt) {
@@ -279,11 +302,7 @@ final class E4SdBridge {
 
     E4SdBridge(Context context) throws IOException {
         app = context.getApplicationContext();
-        if (!BuildConfig.E4_SLICE || !allowlistedPackage(app.getPackageName(),
-                BuildConfig.E4_EXPECTED_PACKAGE, BuildConfig.E4B_JOURNEY,
-                BuildConfig.E4C_HISTORY, BuildConfig.E4D_PORTABLE,
-                BuildConfig.E4E_CLEAN_FINALIZE, BuildConfig.E4G_INJECTION_CANDIDATE,
-                BuildConfig.E4H_PROVISIONING, BuildConfig.E4J_SPARSE, BuildConfig.E4K_COORDINATED) ||
+        if (!BuildConfig.E4_SLICE || !allowlistedRuntime(app.getPackageName()) ||
                 !BuildConfig.E4_CORE_SHA256.matches("[0-9a-f]{64}") ||
                 !BuildConfig.E4_BASELINE_SHA256.matches("[0-9a-f]{64}"))
             throw new IOException("E4A storage is restricted to the disposable CC0 test package");
@@ -393,8 +412,18 @@ final class E4SdBridge {
     private Prepared prepareOwned(String romSha, String branchId, byte[] rom,
             E4HProvisioning.NativeProvision provisioner,
             VirtualSdGenerationStore.TransactionControl control) throws IOException {
+        E4HProvisioning.RomProof generalProof = null;
         int romId;
-        if (E3DiagnosticFatRecord.ROM_SHA256.equals(romSha)) romId = E3DiagnosticFatRecord.ROM_ID;
+        if (BuildConfig.E4L_GENERAL) {
+            E4LFixtureCatalog.Entry entry=E4LFixtureCatalog.bySha(romSha);
+            if (entry==null || !entry.sd() || !"canonical".equals(branchId))
+                throw new IOException("E4L requires a pinned SD candidate and canonical branch");
+            entry.proof.requireRom(rom);
+            if (E4LNativeStorage.inspect(rom)!=entry.mode)
+                throw new IOException("E4L candidate mode mismatch");
+            generalProof=entry.proof;
+            romId=-1;
+        } else if (E3DiagnosticFatRecord.ROM_SHA256.equals(romSha)) romId = E3DiagnosticFatRecord.ROM_ID;
         else if (E3DiagnosticFatRecord.BETA_ROM_SHA256.equals(romSha)) romId = E3DiagnosticFatRecord.BETA_ROM_ID;
         else if (BuildConfig.E4H_PROVISIONING && E4HProvisioning.INPUT_SHA.equals(romSha)) romId = 0;
         else throw new IOException("E4A refuses every ROM except the two pinned CC0 fixtures");
@@ -416,7 +445,10 @@ final class E4SdBridge {
             }
             if (BuildConfig.E4H_PROVISIONING) {
                 if (provisioner == null) throw new IOException("E4H requires detached native provisioning");
-                head = E4HProvisioning.initialize(store, root, seed, romSha, rom,
+                head = generalProof!=null ? E4HProvisioning.initializeVerified(store,root,seed,generalProof,rom,
+                        provisioner,this::requireBudget,imageAllocator(proved),E4SdBridge::syncDirectory,
+                        control,event -> E4JourneyEvidence.record(app,event)) :
+                        E4HProvisioning.initialize(store, root, seed, romSha, rom,
                         provisioner, this::requireBudget, imageAllocator(proved),
                         E4SdBridge::syncDirectory, control,
                         event -> E4JourneyEvidence.record(app, event));
@@ -432,11 +464,16 @@ final class E4SdBridge {
         }
         if (head.sequence > 3 && !BuildConfig.E4B_JOURNEY)
             throw new IOException("E4A per-game generation cap reached; preserve existing saves");
-        E3DiagnosticFatRecord.Record old = readFixtureRecord(head.imageFile,
-                head.sequence > 1, romId);
+        if (generalProof!=null) E4HProvisioning.verifyResidentRom(head.imageFile,generalProof);
+        E3DiagnosticFatRecord.Record old = generalProof==null ?
+                readFixtureRecord(head.imageFile,head.sequence > 1,romId) : null;
         requireBudget(IMAGE_BYTES);
         VirtualSdGenerationStore.WorkingSession working = BuildConfig.E4K_COORDINATED ?
                 store.openSession(control) : store.openSession();
+        if(generalProof!=null) {
+            E4JourneyEvidence.record(app,"E4L_COLD_HEAD rom="+romSha+" seq="+head.sequence+" sha256="+head.imageSha256);
+            return new Prepared(store,working,head,-1,romId,romSha,branchId,proved,ownership,generalProof);
+        }
         Log.i(TAG, "E4A_COLD_HEAD rom=" + (romId == E3DiagnosticFatRecord.ROM_ID ? "ALPHA" : "BETA") +
                 " seq=" + head.sequence + " counter=" + old.counter +
                 " workingSha=verified priorSha=" + head.imageSha256);
@@ -444,7 +481,7 @@ final class E4SdBridge {
                 (romId == 0 ? "INPUT" : romId == E3DiagnosticFatRecord.ROM_ID ? "ALPHA" : "BETA") +
                 " branch=" + branchId + " seq=" + head.sequence + " counter=" + old.counter +
                 " sha256=" + head.imageSha256);
-        return new Prepared(store, working, head, old.counter, romId, romSha, branchId, proved,ownership);
+        return new Prepared(store, working, head, old.counter, romId, romSha, branchId, proved,ownership,null);
     }
 
     private static E3DiagnosticFatRecord.Record readFixtureRecord(Path image, boolean required,
@@ -515,7 +552,10 @@ final class E4SdBridge {
     }
 
     private CheckpointStore.Identity identity(String romSha) throws IOException {
-        if (!E3DiagnosticFatRecord.ROM_SHA256.equals(romSha) &&
+        if (BuildConfig.E4L_GENERAL) {
+            E4LFixtureCatalog.Entry entry=E4LFixtureCatalog.bySha(romSha);
+            if(entry==null || !entry.sd()) throw new IOException("Unknown E4L SD ROM identity");
+        } else if (!E3DiagnosticFatRecord.ROM_SHA256.equals(romSha) &&
                 !E3DiagnosticFatRecord.BETA_ROM_SHA256.equals(romSha) &&
                 !(BuildConfig.E4H_PROVISIONING && E4HProvisioning.INPUT_SHA.equals(romSha)))
             throw new IOException("Unknown CC0 ROM identity");
