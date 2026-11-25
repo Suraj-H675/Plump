@@ -41,6 +41,22 @@ public final class E4MAdmissionTest {
         assertThrows(IOException.class,()->E4MAdmission.requireRoute(files,a,true));
         assertTrue(Files.exists(promotions));
     }
+    @Test public void recognizedCheckpointHistoryDoesNotBlockCartridgeColdReopen()throws Exception{
+        Path files=temp.newFolder().toPath();
+        String rom="a".repeat(64);
+        CheckpointStore.Identity identity=new CheckpointStore.Identity("ds",rom,"melonds-libretro-ds",
+                DsCheckpointPair.REVISION,DsCheckpointPair.FRONTEND,DsCheckpointPair.HOST_CORE,"x86_64",1);
+        CheckpointStore store=new CheckpointStore(files.resolve("checkpoints"));
+        // Legacy record is used only as route evidence, never as an E4P restorable pair.
+        store.create(identity,CheckpointStore.Capture.supported(1,new byte[]{1},new byte[]{2}),CheckpointStore.Kind.MANUAL);
+        E4MAdmission.requireRoute(files,rom,false);
+        assertThrows(IOException.class,()->E4MAdmission.requireRoute(files,rom,true));
+        E4MAdmission.requireRoute(files,"b".repeat(64),true);
+        Files.createDirectory(files.resolve("checkpoints/.pending-"+java.util.UUID.randomUUID()));
+        E4MAdmission.requireRoute(files,rom,false);
+        assertThrows(IOException.class,()->E4MAdmission.requireRoute(files,"b".repeat(64),true));
+    }
+
     @Test public void newSdAdmissionCountsSeedAndBothConcurrentImages()throws Exception{
         Path root=temp.newFolder().toPath();
         String sha="a".repeat(64);

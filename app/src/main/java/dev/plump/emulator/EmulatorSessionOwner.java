@@ -41,6 +41,16 @@ final class EmulatorSessionOwner {
             return RestoreDisposition.FAILED;
         }
         default void checkpointFailed(String message) { }
+        // Experimental DS only. The existing owner and storage lease remain
+        // the exclusive execution and allocation boundaries.
+        default boolean coherentCheckpointHost() { return false; }
+        default boolean coherentCheckpointAvailable() { return false; }
+        default StorageOwnership checkpointOwnership() { return null; }
+        default long checkpointFrame() { return 0; }
+        default boolean reopenCoherentTimeline(HistoricalBranchStore.Branch branch,
+                byte[] nativeSave, byte[] machineState) { return false; }
+        default void discardCoherentCore() { }
+
     }
 
     static final class StopResult {
@@ -164,6 +174,7 @@ final class EmulatorSessionOwner {
 
     private static final class Session {
         final long id;
+        final String captureSessionId=java.util.UUID.randomUUID().toString();
         final Console console;
         final String gameId;
         Phase phase;
@@ -217,7 +228,7 @@ final class EmulatorSessionOwner {
             synchronized (this) {
                 HostEntry old = hosts.get(console);
                 if (old != null) throw new IllegalStateException("Prior " + console + " host is unresolved");
-                if (receipts == null) receipts = receiptStore;
+                if (receipts == null || (hosts.isEmpty() && sessions.isEmpty())) receipts = receiptStore;
                 HostToken token = new HostToken(console, IDS.incrementAndGet());
                 hosts.put(console, new HostEntry(token, host));
                 return token;
@@ -645,6 +656,11 @@ final class EmulatorSessionOwner {
     }
 
     CheckpointStore.Record createManualCheckpoint(HostToken token) throws IOException {
+        return createManualCheckpoint(token,VirtualSdGenerationStore.NO_CANCELLATION);
+    }
+
+    CheckpointStore.Record createManualCheckpoint(HostToken token,
+            VirtualSdGenerationStore.TransactionControl control) throws IOException {
         transitions.lock();
         try {
             HostEntry entry = currentHost(token);
@@ -658,7 +674,11 @@ final class EmulatorSessionOwner {
                     throw new IOException("Historical branches cannot publish canonical-tagged checkpoints");
                 exclusiveConsole = token.console;
             }
-            try { return createCheckpoint(entry, session, CheckpointStore.Kind.MANUAL); }
+            try {
+                if(entry.host.coherentCheckpointHost())
+                    return createCoherentCheckpoint(entry,session,control);
+                return createCheckpoint(entry, session, CheckpointStore.Kind.MANUAL);
+            }
             finally {
                 synchronized (this) { if (exclusiveConsole == token.console) exclusiveConsole = null; }
             }
@@ -667,12 +687,192 @@ final class EmulatorSessionOwner {
         }
     }
 
+    private CheckpointStore.Record createCoherentCheckpoint(HostEntry entry,Session session,
+            VirtualSdGenerationStore.TransactionControl control) throws IOException {
+        Host host=entry.host;
+        StorageOwnership storage=host.checkpointOwnership();
+        if(!host.coherentCheckpointAvailable() || storage==null)
+            throw new IOException("Coherent checkpoints require supported DS cartridge mode");
+        return storage.run(control,()->{
+            CheckpointStore.Identity identity=coherentIdentity(host,session);
+            CheckpointStore store=host.checkpointStore();
+            ActiveTimelineStore timelines=host.activeTimelineStore();
+            GameSaveStore canonical=host.canonicalGameSaveStore();
+            GameSaveStore.Recovery durable=timelines.verifiedCanonical(identity,canonical);
+            long frame=host.checkpointFrame();
+            if(frame<=0 || session.runToken<=0 || durable.generation<=0)
+                throw new IOException("No durable guest execution boundary");
+            storage.require(CheckpointStore.MAX_MACHINE_BYTES+CheckpointStore.MAX_NATIVE_BYTES+4L*1024*1024);
+            CheckpointStore.Capture captured=host.captureCheckpoint();
+            control.checkCancellation();
+            if(frame!=host.checkpointFrame())
+                throw new IOException("Guest execution advanced during checkpoint capture");
+            // The actual paused capture must equal the verified PLSV generation.
+            durable=timelines.verifiedCanonical(identity,canonical);
+            return store.createCoherent(identity,captured,session.runToken,session.captureSessionId,
+                    frame,durable,control);
+        });
+    }
+
+    enum CoherentAction { EXACT_CANONICAL, HISTORICAL, OPEN_EXISTING_BRANCH, RETURN_CANONICAL }
+
+    /** Manual only, exclusively paused, with the same coordinated namespace lease
+     * as cartridge saves. No native write is allowed until a target is verified
+     * and the selector transaction has committed. */
+    RestoreResult restoreCoherentCheckpoint(HostToken token,String checkpointId,
+            CoherentAction action,VirtualSdGenerationStore.TransactionControl control) {
+        transitions.lock();
+        try {
+            HostEntry entry=currentHost(token);
+            Session session=sessionFor(token);
+            if(entry==null || session==null || !entry.initialized || !entry.host.coherentCheckpointAvailable())
+                return coherentFailed("Coherent cartridge session unavailable");
+            synchronized(this) {
+                if(session.phase!=Phase.PAUSED || exclusiveConsole!=null ||
+                        session.finalizationResult!=null ||
+                        (action==CoherentAction.RETURN_CANONICAL)!=(session.branchId!=null))
+                    return coherentFailed("Restore requires an exclusive paused matching timeline");
+                exclusiveConsole=token.console;
+            }
+            try {
+                Host host=entry.host;
+                return host.checkpointOwnership().run(control,()->restoreCoherentOwned(host,session,
+                        checkpointId,action,control));
+            } catch(IOException | RuntimeException | OutOfMemoryError failure) {
+                return coherentFailed(failure.getMessage()==null?"Checkpoint transition failed":failure.getMessage());
+            } finally {
+                synchronized(this) {
+                    if(session.phase==Phase.PAUSED && exclusiveConsole==token.console)exclusiveConsole=null;
+                }
+            }
+        } finally { transitions.unlock(); }
+    }
+
+    private RestoreResult restoreCoherentOwned(Host host,Session session,String id,
+            CoherentAction action,VirtualSdGenerationStore.TransactionControl control) throws IOException {
+        CheckpointStore.Identity identity=coherentIdentity(host,session);
+        GameSaveStore canonical=host.canonicalGameSaveStore();
+        ActiveTimelineStore timelines=host.activeTimelineStore();
+        HistoricalBranchStore branches=host.historicalBranchStore();
+        CheckpointStore.Pair pair=null;
+        HistoricalBranchStore.Branch target=null;
+        ActiveTimelineStore.PendingSelection pending=null;
+        byte[] nativeSave;
+        byte[] machine=null;
+        if(action==CoherentAction.RETURN_CANONICAL) {
+            // The branch was durably flushed by pause. Keep its selector and
+            // journal intact until the canonical ROM is successfully reopened.
+            ActiveTimelineStore.Resolution selected=timelines.resolveCold(true,identity,canonical,branches);
+            if(!selected.mayLoad() || selected.branch==null || !session.branchId.equals(selected.branch.id))
+                throw new IOException("Current historical authority is unresolved");
+            GameSaveStore.Recovery current=canonical.load(identity.romSha256);
+            if(current.status!=GameSaveStore.Status.AVAILABLE || current.warning!=null)
+                throw new IOException("Latest canonical save is unavailable");
+            nativeSave=current.bytes;
+        } else if(action==CoherentAction.OPEN_EXISTING_BRANCH) {
+            timelines.verifiedCanonical(identity,canonical);
+            target=branches.openCoherent(id,identity,host.checkpointStore());
+            GameSaveStore.Recovery current=target.saves.load(identity.romSha256);
+            if(current.status!=GameSaveStore.Status.AVAILABLE || current.warning!=null)
+                throw new IOException("Historical native progress unavailable");
+            nativeSave=current.bytes;
+        } else {
+            pair=host.checkpointStore().readPair(id,identity);
+            if(!pair.record.coherent())throw new IOException("Legacy checkpoint has no coherent native generation");
+            if(action==CoherentAction.EXACT_CANONICAL) {
+                if(!timelines.exactCanonicalEligible(identity,canonical,pair))
+                    return coherentFailed("Stale checkpoint: canonical generation or digest advanced; restore as historical branch");
+            } else {
+                timelines.verifiedCanonical(identity,canonical);
+                host.checkpointOwnership().require(pair.record.machineLength+2*pair.record.nativeLength+4L*1024*1024);
+                target=branches.createPair(pair,identity,control);
+            }
+            nativeSave=pair.nativeSave;
+            machine=pair.machineState;
+        }
+        control.checkCancellation();
+        // Persist PREPARED before disturbing the live core, never commit
+        // selection before real restoration and native readback.
+        boolean selectorAttempted=false;
+        try {
+            if(action==CoherentAction.HISTORICAL || action==CoherentAction.OPEN_EXISTING_BRANCH) {
+                selectorAttempted=true;
+                pending=timelines.prepareBranch(identity,branches,target);
+            } else if(action==CoherentAction.RETURN_CANONICAL) {
+                selectorAttempted=true;
+                pending=timelines.prepareCanonical(identity,canonical);
+            }
+            control.checkCancellation();
+            if(!host.reopenCoherentTimeline(target,nativeSave,machine))
+                throw new IOException("Native checkpoint restore or timeline reopen failed");
+            control.checkCancellation();
+            if(pending!=null && !timelines.commit(pending).committed)
+                throw new IOException("Timeline publication did not commit");
+            // Keep the last verified receipt, but issue a new paused receipt
+            // before exposing a newly restored live session.
+            publish(session,SessionReceiptStore.State.PAUSED);
+            synchronized(this) {
+                session.branchId=target==null?null:target.id;
+                session.phase=Phase.PAUSED;
+                session.stopResult=null;
+            }
+            return new RestoreResult(RestoreDisposition.RESTORED_PAUSED,session.branchId,null);
+        } catch(IOException | RuntimeException | OutOfMemoryError failure) {
+            // A failed unserialize may already have mutated core memory.
+            // Retire without flushing, then cold-reopen latest canonical bytes.
+            // Explicit recovery preserves any ambiguous selector evidence.
+            try { host.discardCoherentCore(); } catch(RuntimeException | OutOfMemoryError ignored) {
+                markRecovery(session,true);
+                return coherentFailed("Failed core retirement; fresh process required");
+            }
+            try {
+                GameSaveStore.Recovery latest=canonical.load(identity.romSha256);
+                if(latest.status!=GameSaveStore.Status.AVAILABLE || latest.warning!=null ||
+                        canonical.hasUnsafePaths(identity.romSha256) ||
+                        !host.reopenCoherentTimeline(null,latest.bytes,null))
+                    throw new IOException("Verified canonical fallback unavailable");
+                if(selectorAttempted) {
+                    if(!timelines.recoverCanonical(identity,canonical).committed)
+                        throw new IOException("Canonical recovery selection unresolved");
+                } else timelines.verifiedCanonical(identity,canonical);
+                publish(session,SessionReceiptStore.State.PAUSED);
+                synchronized(this) {
+                    session.branchId=null;
+                    session.phase=Phase.PAUSED;
+                    session.stopResult=null;
+                }
+                return new RestoreResult(RestoreDisposition.CANONICAL_FALLBACK_PAUSED,null,
+                        "Restore refused; latest verified canonical native progress reopened");
+            } catch(IOException | RuntimeException | OutOfMemoryError fallback) {
+                try { host.discardCoherentCore(); } catch(RuntimeException | OutOfMemoryError ignored) { }
+                markRecovery(session,true);
+                return coherentFailed("Restore unresolved; all histories preserved, explicit recovery required");
+            }
+        }
+    }
+
+    private static CheckpointStore.Identity coherentIdentity(Host host,Session session) throws IOException {
+        CheckpointStore.Identity identity=host.checkpointIdentity();
+        if(identity==null || session.console!=Console.DS || !"ds".equals(identity.console) ||
+                !session.gameId.equals(identity.romSha256) || host.checkpointStore()==null ||
+                host.activeTimelineStore()==null || host.historicalBranchStore()==null ||
+                host.canonicalGameSaveStore()==null)
+            throw new IOException("Coherent checkpoint host identity unavailable");
+        return identity;
+    }
+
+    private static RestoreResult coherentFailed(String detail) {
+        return new RestoreResult(RestoreDisposition.FAILED,null,detail);
+    }
+
     /** Internal restore entry point. It deliberately has no Activity or public UI binding. */
     RestoreResult restoreHistoricalCheckpoint(HostToken token, String checkpointId) {
         transitions.lock();
         try {
             HostEntry entry = currentHost(token);
             Session session = sessionFor(token);
+            if(entry!=null && entry.host.coherentCheckpointHost())
+                return coherentFailed("Use the generation-bound coherent restore path");
             if (entry == null || session == null || !entry.initialized)
                 return new RestoreResult(RestoreDisposition.FAILED, null, "No current loaded session");
             synchronized (this) {
@@ -828,6 +1028,8 @@ final class EmulatorSessionOwner {
     }
 
     private void maybeCreateAutoCheckpoint(HostEntry entry, Session session) {
+        // E4P is manual-only; do not activate legacy auto pruning/scheduling.
+        if(entry.host.coherentCheckpointHost())return;
         synchronized (this) { if (session.branchId != null) return; }
         try { createCheckpoint(entry, session, CheckpointStore.Kind.AUTO); }
         catch (IOException | RuntimeException failure) {

@@ -42,7 +42,7 @@ def owned(raw, build=BUILD):
         raise ValueError("Only owned nonsymlink E4L build paths allowed")
     return p
 
-def main(argv=None, *, build=BUILD, fixtures=FIXTURES, schedule=None, sram_in=None, sram_out=False, rewind=False, failure_probe=None, init_probe=None, retired_probe=None):
+def main(argv=None, *, build=BUILD, fixtures=FIXTURES, schedule=None, sram_in=None, sram_out=False, rewind=False, failure_probe=None, init_probe=None, retired_probe=None, boundary_probe=None, loaded_probe=None, session_probe=None):
     argv=sys.argv if argv is None else argv
     if len(argv)!=8: raise SystemExit("FIXTURE SAVE SYSTEM RESULT plain|sd|provision|cut-provision FRAMES none|write|rewrite")
     fixture, save, system, result, mode, frames, action=argv[1:]
@@ -64,7 +64,7 @@ def main(argv=None, *, build=BUILD, fixtures=FIXTURES, schedule=None, sram_in=No
             raise ValueError("Exact owned image required before enabling SD")
         before=digest(image)
     else:
-        if any(save.iterdir()):raise ValueError("Fresh no-SD save directory required")
+        if session_probe is None and any(save.iterdir()):raise ValueError("Fresh no-SD save directory required")
         before=None
     soft,hard=resource.getrlimit(resource.RLIMIT_FSIZE)
     resource.setrlimit(resource.RLIMIT_FSIZE,(min(soft,160*1024*1024) if soft>0 else 160*1024*1024,hard))
@@ -180,8 +180,22 @@ def main(argv=None, *, build=BUILD, fixtures=FIXTURES, schedule=None, sram_in=No
             print("PROVISION_CUT_AFTER_NATIVE_LOAD",flush=True)
             sys.stdin.read(1)
             raise RuntimeError("Expected process interruption")
+        if loaded_probe is not None: loaded_probe(core)
         saved_state=None; before_rewind=None
-        for frame in range(frames):
+        if session_probe is not None:
+            total=0
+            def run_frames(count,requested_action):
+                nonlocal frame,frames,action,total
+                if not 1<=count<=360:raise ValueError("Interactive frame segment out of bounds")
+                frames=count;action=requested_action
+                before_count=video_count
+                for frame in range(count):core.retro_run()
+                if video_count-before_count!=count:raise RuntimeError("Interactive guest frames missing")
+                total+=count
+                return (video_count,polls,audio_count,crc)
+            session_probe(core,run_frames)
+            frames=total
+        for frame in range(frames if session_probe is None else 0):
             if rewind and frame==90:
                 state_size=core.retro_serialize_size()
                 if not 0<state_size<=64*1024*1024:raise RuntimeError("Unbounded serializer")
@@ -189,6 +203,7 @@ def main(argv=None, *, build=BUILD, fixtures=FIXTURES, schedule=None, sram_in=No
                 if not core.retro_serialize(saved_state,state_size):raise RuntimeError("State capture refused")
                 before_rewind=ct.string_at(core.retro_get_memory_data(0),sram)
             core.retro_run()
+            if boundary_probe is not None: boundary_probe(core,frame+1)
         if rewind:
             assert saved_state is not None
             newer=ct.string_at(core.retro_get_memory_data(0),sram)

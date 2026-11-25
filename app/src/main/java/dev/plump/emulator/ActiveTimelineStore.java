@@ -302,9 +302,9 @@ final class ActiveTimelineStore {
                     entry.coherentNativeGeneration > 0 &&
                     entry.nativeGeneration == entry.coherentNativeGeneration &&
                     entry.nativeSha256.equals(entry.coherentNativeSha256) &&
-                    nativeSave.bytes.length == branch.nativeSave().length &&
-                    MessageDigest.isEqual(nativeSave.bytes, branch.nativeSave()) &&
-                    branch.machineState().length > 0;
+                    nativeSave.bytes.length == branch.nativeLength() &&
+                    branch.matchesSourceNative(nativeSave.bytes) &&
+                    branch.machineLength() > 0;
             if (exact)
                 return new Resolution(Classification.POTENTIAL_EXACT_STATE, Timeline.BRANCH, branch,
                         nativeSave.bytes, nativeSave.generation, entry.nativeSha256, null);
@@ -338,8 +338,8 @@ final class ActiveTimelineStore {
                                                 HistoricalBranchStore branches,
                                                 HistoricalBranchStore.Branch branch) throws IOException {
         promotions.assertUnblocked(identity);
-        Entry target = branchTarget(identity, branches, branch);
-        HistoricalBranchStore.Branch verified = branches.open(branch.id, identity);
+        HistoricalBranchStore.Branch verified = verifiedBranch(identity, branches, branch);
+        Entry target = branchTarget(identity, verified);
         return recoverSelection(target, verified.saves);
     }
 
@@ -366,8 +366,8 @@ final class ActiveTimelineStore {
                                                   HistoricalBranchStore branches,
                                                   HistoricalBranchStore.Branch branch) throws IOException {
         promotions.assertUnblocked(identity);
-        Entry target = branchTarget(identity, branches, branch);
-        HistoricalBranchStore.Branch verified = branches.open(branch.id, identity);
+        HistoricalBranchStore.Branch verified = verifiedBranch(identity, branches, branch);
+        Entry target = branchTarget(identity, verified);
         return prepare(target, verified.saves);
     }
 
@@ -377,6 +377,26 @@ final class ActiveTimelineStore {
         promotions.assertUnblocked(pending.identity);
         Entry prepared = pending.entry();
         return commitPrepared(prepared, pending.targetStore);
+    }
+
+    /** Exact resume is a read-only eligibility check; never select an older save as canonical. */
+    synchronized GameSaveStore.Recovery verifiedCanonical(CheckpointStore.Identity identity,
+            GameSaveStore canonical) throws IOException {
+        promotions.assertUnblocked(identity);
+        Entry entry=requireCommitted(identity);
+        requireTimeline(entry,null);
+        requireCanonicalFields(entry);
+        return requireNative(canonical,identity,entry.nativeGeneration,entry.nativeSha256);
+    }
+
+    synchronized boolean exactCanonicalEligible(CheckpointStore.Identity identity,
+            GameSaveStore canonical,CheckpointStore.Pair pair) throws IOException {
+        if(pair==null || !pair.record.coherent() || !identity.sameAs(pair.record.identity))
+            throw new IOException("Checkpoint lacks a verified coherent capture boundary");
+        GameSaveStore.Recovery durable=verifiedCanonical(identity,canonical);
+        return durable.generation==pair.record.nativeGeneration && durable.bytes!=null &&
+                pair.record.nativeSha256.equals(sha256(durable.bytes)) &&
+                MessageDigest.isEqual(durable.bytes,pair.nativeSave);
     }
 
     /** Called before any core save write. It proves the committed selector still owns the target journal. */
@@ -485,16 +505,19 @@ final class ActiveTimelineStore {
                 nativeSave.generation == 0 ? NONE : sha256(nativeSave.bytes), NONE, 0, NONE);
     }
 
-    private Entry branchTarget(CheckpointStore.Identity identity, HistoricalBranchStore branches,
+    private HistoricalBranchStore.Branch verifiedBranch(CheckpointStore.Identity identity, HistoricalBranchStore branches,
                                HistoricalBranchStore.Branch branch) throws IOException {
         if (identity == null || branches == null || branch == null || !identity.sameAs(branch.identity))
             throw new IOException("Branch selection identity does not match the pinned game/core");
-        HistoricalBranchStore.Branch verified = branches.open(branch.id, identity);
+        return branches.open(branch.id, identity);
+    }
+
+    private Entry branchTarget(CheckpointStore.Identity identity, HistoricalBranchStore.Branch verified) throws IOException {
         GameSaveStore.Recovery nativeSave = verifiedTarget(verified.saves, identity);
-        if (nativeSave.bytes == null || nativeSave.bytes.length != verified.nativeSave().length)
+        if (nativeSave.bytes == null || nativeSave.bytes.length != verified.nativeLength())
             throw new IOException("Branch native save geometry is invalid");
         boolean coherentSource = nativeSave.generation == 1 &&
-                MessageDigest.isEqual(verified.nativeSave(), nativeSave.bytes);
+                verified.matchesSourceNative(nativeSave.bytes);
         return new Entry(1, State.PREPARED, UUID.randomUUID().toString(), identity,
                 Timeline.BRANCH, verified.id, verified.checkpointId, nativeSave.generation,
                 sha256(nativeSave.bytes), coherentSource ? verified.checkpointId : NONE,

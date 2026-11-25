@@ -104,7 +104,7 @@ public final class DsActivity extends Activity {
         }
         public void retryRetirement(){maybeRetireRuntimeHost();}
     };
-    private RuntimeResume runtimeRestore, retiringSnapshot;
+    private RuntimeResume runtimeRestore, retiringSnapshot, runtimeRecoveryOffer;
     private boolean runtimeRetiring, runtimeKeepProgress;
     private Uri pendingRuntimeUri;
     // Debug-only trigger for real Activity.recreate() journeys, never used by production.
@@ -291,7 +291,7 @@ public final class DsActivity extends Activity {
         toolbar.addView(pauseButton, new LinearLayout.LayoutParams(dp(79), dp(56)));
         if (BuildConfig.E4_SLICE) {
             Button saveSd = new Button(this);
-            saveSd.setText(BuildConfig.E4B_JOURNEY ? "Save" : "Save SD & restart");
+            saveSd.setText(BuildConfig.E4M_RUNTIME ? "Reopen" : BuildConfig.E4B_JOURNEY ? "Save" : "Save SD & restart");
             saveSd.setTextSize(10);
             saveSd.setOnClickListener(v -> {
                 if (gameId == null || !loaded) { message("No DS game loaded to save"); return; }
@@ -335,6 +335,13 @@ public final class DsActivity extends Activity {
                 });
                 toolbar.addView(reject, new LinearLayout.LayoutParams(dp(100), dp(56)));
             }
+        }
+        if(BuildConfig.E4M_RUNTIME) {
+            Button states=new Button(this);
+            states.setText("States");
+            states.setTextSize(10);
+            states.setOnClickListener(v->checkpointMenu());
+            toolbar.addView(states,new LinearLayout.LayoutParams(0,dp(56),1));
         }
         root.addView(toolbar);
         if (BuildConfig.E4B_JOURNEY) {
@@ -528,10 +535,18 @@ public final class DsActivity extends Activity {
                     }
                 }
                 @Override public boolean startLoops(long token) { return startOwnedLoops(token); }
-                @Override public CheckpointStore checkpointStore() { return BuildConfig.E4K_COORDINATED ? null : checkpointStore; }
-                @Override public HistoricalBranchStore historicalBranchStore() { return BuildConfig.E4K_COORDINATED ? null : branchStore; }
-                @Override public ActiveTimelineStore activeTimelineStore() { return BuildConfig.E4K_COORDINATED ? null : timelineStore; }
-                @Override public GameSaveStore canonicalGameSaveStore() { return BuildConfig.E4K_COORDINATED ? null : saveStore; }
+                @Override public CheckpointStore checkpointStore() { return BuildConfig.E4K_COORDINATED && !supportsCoherentCheckpoint() ? null : checkpointStore; }
+                @Override public HistoricalBranchStore historicalBranchStore() { return BuildConfig.E4K_COORDINATED && !supportsCoherentCheckpoint() ? null : branchStore; }
+                @Override public ActiveTimelineStore activeTimelineStore() { return BuildConfig.E4K_COORDINATED && !supportsCoherentCheckpoint() ? null : timelineStore; }
+                @Override public GameSaveStore canonicalGameSaveStore() { return BuildConfig.E4K_COORDINATED && !supportsCoherentCheckpoint() ? null : saveStore; }
+                @Override public boolean coherentCheckpointHost() { return BuildConfig.E4M_RUNTIME; }
+                @Override public boolean coherentCheckpointAvailable() { return supportsCoherentCheckpoint(); }
+                @Override public StorageOwnership checkpointOwnership() { return e4Bridge==null?null:e4Bridge.ownership(); }
+                @Override public long checkpointFrame() { return frames; }
+                @Override public boolean reopenCoherentTimeline(HistoricalBranchStore.Branch branch,byte[] nativeSave,byte[] machineState) {
+                    return DsActivity.this.reopenCoherentTimeline(branch,nativeSave,machineState);
+                }
+                @Override public void discardCoherentCore() { retireCoreWithoutSave(); }
                 @Override public EmulatorSessionOwner.RestoreDisposition restoreHistoricalBranch(
                         HistoricalBranchStore.Branch branch) { return restoreBranch(branch); }
                 @Override public CheckpointStore.Identity checkpointIdentity() {
@@ -543,7 +558,7 @@ public final class DsActivity extends Activity {
                     } catch (IOException failure) { throw new IllegalStateException(failure); }
                 }
                 @Override public CheckpointStore.Capture captureCheckpoint() {
-                    if (BuildConfig.E4_SLICE)
+                    if (BuildConfig.E4_SLICE && !supportsCoherentCheckpoint())
                         return CheckpointStore.Capture.unsupported(1,
                                 "E4A DLDI cannot safely load a serialized state over native FAT progress");
                     int capabilities = NativeDs.serializerCapabilities();
@@ -552,6 +567,7 @@ public final class DsActivity extends Activity {
                         return CheckpointStore.Capture.unsupported(apiVersion,
                                 "Pinned melonDS serializer capability is unsupported");
                     byte[][] captured;
+                    long begin=SystemClock.elapsedRealtimeNanos();
                     try { captured = NativeDs.captureCheckpoint(); }
                     catch (OutOfMemoryError exhausted) {
                         return CheckpointStore.Capture.unsupported(apiVersion,
@@ -560,6 +576,10 @@ public final class DsActivity extends Activity {
                     if (captured == null || captured.length != 2 || captured[0] == null || captured[1] == null)
                         return CheckpointStore.Capture.unsupported(apiVersion,
                                 "Pinned melonDS state or cartridge EEPROM capture failed validation");
+                    if(BuildConfig.E4M_RUNTIME)
+                        E4JourneyEvidence.record(DsActivity.this,"E4P_CAPTURE machineBytes="+captured[0].length+
+                                " nativeBytes="+captured[1].length+" frame="+frames+
+                                " serializeMs="+((SystemClock.elapsedRealtimeNanos()-begin)/1000000));
                     return CheckpointStore.Capture.supported(apiVersion, captured[0], captured[1]);
                 }
                 @Override public void checkpointFailed(String detail) {
@@ -592,7 +612,7 @@ public final class DsActivity extends Activity {
             if (bottom.getHolder().getSurface().isValid()) NativeDs.bottomSurface(bottom.getHolder().getSurface());
             message("Select a DS ROM. After Activity or process recreation, native cartridge save is the fallback; exact-frame resume is unavailable.");
             if(BuildConfig.E4M_RUNTIME) {
-                message("Open a local DS ROM. SD storage requires explicit selection. No save-state restore.");
+                message("Open a local DS ROM. Paused cartridge sessions support explicit States; SD machine states unsupported.");
                 return;
             }
             if (BuildConfig.E4_SLICE) {
@@ -892,10 +912,15 @@ public final class DsActivity extends Activity {
     }
 
     private void startRuntimeOpen(byte[] bytes,E4MAdmission admission,boolean sd) {
+        startRuntimeOpen(bytes,admission,sd,false);
+    }
+
+    private void startRuntimeOpen(byte[] bytes,E4MAdmission admission,boolean sd,boolean recoverCanonical) {
         if(e4Switching || e4Destroyed || runtimePrompt || (runtimePicker && runtimeRestore==null) ||
                 runtimeRead!=null || !RUNTIME_HANDOFF.owns(runtimeClient) || !coreReady)return;
         if(loaded && !sessionOwner.pause(hostToken)) {message("Current game could not pause safely");return;}
         e4Switching=true;
+        runtimeRecoveryOffer=null;
         e4CAction=E4CAction.OPEN;
         e4CRequestedBranch="canonical";
         new Thread(()->{
@@ -915,7 +940,7 @@ public final class DsActivity extends Activity {
                         (android.os.SystemClock.elapsedRealtime()-t)+(sd?" padded="+selected.padded+
                                 " injected="+selected.proof.injectedSha:""));
                 if(runtimeMemory!=null)runtimeMemory.stage("core-load");
-                if(!e4Destroyed)openRomBytes(bytes,selected);
+                if(!e4Destroyed)openRomBytes(bytes,selected,recoverCanonical);
             }catch(IOException | RuntimeException | LinkageError | OutOfMemoryError failure){
                 E4JourneyEvidence.record(this,"E4M_REJECTED route");
                 message("ROM storage refused: "+failure.getMessage());
@@ -932,6 +957,7 @@ public final class DsActivity extends Activity {
                     } else if(restore!=null && !e4Destroyed)
                         message("Could not reopen verified progress. Select the original ROM again; saves retained.");
                     if(e4Destroyed)maybeRetireRuntimeHost();
+                    else if(runtimeRecoveryOffer!=null && !loaded)offerCanonicalRecovery();
                     else if(pendingRuntimeUri!=null)drainRuntimeSelection();
                     else if(loaded && foreground && !userPaused && !runtimePicker && !runtimePrompt) {
                         boolean resumed=sessionOwner.resume(hostToken);
@@ -1298,7 +1324,8 @@ public final class DsActivity extends Activity {
     }
 
     private void openRomBytes(byte[] bytes) { openRomBytes(bytes,null); }
-    private void openRomBytes(byte[] bytes,E4MAdmission runtime) {
+    private void openRomBytes(byte[] bytes,E4MAdmission runtime) { openRomBytes(bytes,runtime,false); }
+    private void openRomBytes(byte[] bytes,E4MAdmission runtime,boolean recoverCanonical) {
         String identity = identity(bytes);
         if(BuildConfig.E4M_RUNTIME && (runtime==null || !identity.equals(runtime.sha))) {
             message("Runtime ROM admission missing or mismatched");return;
@@ -1346,30 +1373,41 @@ public final class DsActivity extends Activity {
                         } catch (IOException failure) {
                             return "Pinned DS identity is unavailable; saved histories were preserved";
                         }
-                        if(BuildConfig.E4M_RUNTIME) {
-                            String initError=initializeForTimeline(null);
-                            if(initError!=null)return "DS core initialization refused: "+initError;
-                            String issue=NativeDs.load(bytes);
-                            if(issue!=null)return "DS ROM rejected: "+issue;
-                            nativeGameLoaded=true;
-                            if(NativeDs.saveSize()!=runtime.sram)return "Native save region differs from admission";
-                        }
                         timeline[0] = timelineStore.resolveCold(true, pinnedIdentity[0], saveStore, branchStore);
-                        if (!timeline[0].mayLoad())
-                            return "Timeline recovery requires an explicit internal choice: " + timeline[0].detail;
-                        if(BuildConfig.E4L_GENERAL && timeline[0].branch!=null)
-                            return "E4L no-SD historical timelines are not supported";
+                        if (!timeline[0].mayLoad()) {
+                            if(BuildConfig.E4M_RUNTIME && runtime.mode==E4MAdmission.CARTRIDGE && !recoverCanonical)
+                                runtimeRecoveryOffer=new RuntimeResume(bytes,runtime,true);
+                            if(!BuildConfig.E4M_RUNTIME || runtime.mode!=E4MAdmission.CARTRIDGE || !recoverCanonical)
+                                return "Timeline recovery requires an explicit choice: " + timeline[0].detail;
+                        }
+                        boolean explicitRecovery=BuildConfig.E4M_RUNTIME && recoverCanonical && !timeline[0].mayLoad();
+                        if(BuildConfig.E4L_GENERAL && timeline[0].branch!=null &&
+                                (!BuildConfig.E4M_RUNTIME || runtime.mode!=E4MAdmission.CARTRIDGE))
+                            return "Non-cartridge historical timelines unsupported";
                         activeIdentity = pinnedIdentity[0];
-                        activeBranch = timeline[0].branch;
+                        activeBranch = explicitRecovery?null:timeline[0].branch;
                         activeSaveStore = activeBranch == null ? saveStore : activeBranch.saves;
-                        if(!BuildConfig.E4M_RUNTIME) {
                         String initError = initializeForTimeline(activeBranch);
                         if (initError != null) return "DS core could not open selected timeline storage: " + initError;
                         String issue = NativeDs.load(bytes);
                         if (issue != null) return "DS ROM rejected: " + issue;
                         nativeGameLoaded = true;
-                        if(BuildConfig.E4L_GENERAL && NativeDs.saveSize()!=general.sramBytes)
-                            return "E4L native cartridge region differs from verified route";
+                        if(BuildConfig.E4L_GENERAL && NativeDs.saveSize()!=(BuildConfig.E4M_RUNTIME?runtime.sram:general.sramBytes))
+                            return "Native cartridge region differs from verified route";
+                        if(explicitRecovery) {
+                            GameSaveStore.Recovery latest=saveStore.load(identity);
+                            if(latest.status!=GameSaveStore.Status.AVAILABLE || latest.warning!=null ||
+                                    saveStore.hasUnsafePaths(identity) || latest.bytes==null ||
+                                    NativeDs.restore(latest.bytes)!=null || !Arrays.equals(latest.bytes,NativeDs.snapshot()))
+                                return "Verified canonical native recovery unavailable";
+                            try {
+                                if(!timelineStore.recoverCanonical(pinnedIdentity[0],saveStore).committed)
+                                    return "Canonical recovery publication unresolved";
+                            } catch(IOException failure) {return "Canonical recovery publication refused";}
+                            timeline[0]=timelineStore.resolveCold(true,pinnedIdentity[0],saveStore,branchStore);
+                            if(!timeline[0].mayLoad() || timeline[0].branch!=null)
+                                return "Canonical recovery readback unresolved";
+                            E4JourneyEvidence.record(DsActivity.this,"E4P_EXPLICIT_COLD_CANONICAL_RECOVERY generation="+timeline[0].nativeGeneration);
                         }
                         recovery[0] = new GameSaveStore.Recovery(timeline[0].nativeSave,
                                 timeline[0].detail, timeline[0].nativeGeneration,
@@ -1384,13 +1422,14 @@ public final class DsActivity extends Activity {
                         }
                         if(BuildConfig.E4L_GENERAL)
                             E4JourneyEvidence.record(DsActivity.this,"E4L_PLAIN_ACTIVE rom="+identity+" sramBytes="+NativeDs.saveSize()+
-                                    " restored="+(timeline[0].nativeSave!=null)+" generation="+timeline[0].nativeGeneration);
+                                    " restored="+(timeline[0].nativeSave!=null)+" generation="+timeline[0].nativeGeneration+
+                                    (BuildConfig.E4M_RUNTIME?" branch="+(activeBranch==null?"canonical":activeBranch.id):""));
                         loaded = true;
                         activeRom = BuildConfig.E4M_RUNTIME ? bytes : bytes.clone();
                         activeRuntime=runtime;
                         gameId = identity;
                         frames = 0;
-                        userPaused = false;
+                        userPaused = explicitRecovery;
                         return null;
                     }
 
@@ -1445,7 +1484,7 @@ public final class DsActivity extends Activity {
             return;
         }
         if (BuildConfig.E4_SLICE) runOnUiThread(() -> {
-            if (!e4Destroyed) pauseButton.setText("Pause");
+            if (!e4Destroyed) pauseButton.setText(userPaused?"Resume":"Pause");
         });
         else pauseButton.setText("Pause");
         if (sd) {
@@ -1727,7 +1766,9 @@ public final class DsActivity extends Activity {
         if (!userPaused) {
             userPaused = true;
             pauseButton.setText("Resume");
+            long pauseStart=SystemClock.elapsedRealtimeNanos();
             boolean saved = sessionOwner.pause(hostToken);
+            if(BuildConfig.E4M_RUNTIME) E4JourneyEvidence.record(this,"E4P_PAUSE success="+saved+" frames="+frames+" ms="+((SystemClock.elapsedRealtimeNanos()-pauseStart)/1000000));
             if (BuildConfig.E4_SLICE && (!BuildConfig.E4L_GENERAL || e4Active!=null))
                 e4Update(new E4JourneyStatus(saved ? E4JourneyStatus.State.PAUSED_UNSAVED :
                         E4JourneyStatus.State.RECOVERY_REQUIRED, e4GameName(gameId), 0, 0,
@@ -1756,16 +1797,22 @@ public final class DsActivity extends Activity {
         if (!running.compareAndSet(false, true)) return false;
         runToken = token;
         lastStats = SystemClock.elapsedRealtime();
+        final long resumeStart=SystemClock.elapsedRealtimeNanos();
         audioUnderruns.set(0);
         try {
         emulatorThread = new Thread(() -> {
             long period = (long) (1_000_000_000.0 / NativeDs.rate());
             long deadline = System.nanoTime();
             long previousSave = SystemClock.elapsedRealtime();
+            boolean firstFrame=true;
             DsFrameTiming timings = new DsFrameTiming();
             while (running.get() && sessionOwner.isCurrentRun(hostToken, token)) {
                 long start = System.nanoTime();
                 NativeDs.frame();
+                if(firstFrame) {
+                    firstFrame=false;
+                    if(BuildConfig.E4M_RUNTIME) E4JourneyEvidence.record(this,"E4P_FIRST_FRAME ms="+((SystemClock.elapsedRealtimeNanos()-resumeStart)/1000000));
+                }
                 long frameNs = System.nanoTime() - start;
                 timings.record(frameNs);
                 ++frames;
@@ -1934,7 +1981,7 @@ public final class DsActivity extends Activity {
             long saveStart=BuildConfig.E4M_RUNTIME?android.os.SystemClock.elapsedRealtime():0;
             if(BuildConfig.E4M_RUNTIME && timelineStore.matchesVerifiedNative(activeIdentity,branchId,destination,data)) {
                 E4JourneyEvidence.record(this,"E4M_CARTRIDGE_UNCHANGED rom="+gameId+" sha256="+ActiveTimelineStore.sha256(data)+
-                        " ms="+(android.os.SystemClock.elapsedRealtime()-saveStart));
+                        " branch="+(branchId==null?"canonical":branchId)+" ms="+(android.os.SystemClock.elapsedRealtime()-saveStart));
                 return true;
             }
             writeAttempted = true;
@@ -1947,6 +1994,7 @@ public final class DsActivity extends Activity {
             if(BuildConfig.E4L_GENERAL)
                 E4JourneyEvidence.record(this,(BuildConfig.E4M_RUNTIME?"E4M_CARTRIDGE_COMMITTED":"E4L_CARTRIDGE_COMMITTED")+" rom="+gameId+
                         " generation="+pointer.nativeGeneration+" sha256="+pointer.nativeSha256+
+                        (BuildConfig.E4M_RUNTIME?" branch="+(branchId==null?"canonical":branchId):"")+
                         (BuildConfig.E4M_RUNTIME?" ms="+(android.os.SystemClock.elapsedRealtime()-saveStart):""));
             return true;
         } catch (IOException failure) {
@@ -1964,6 +2012,189 @@ public final class DsActivity extends Activity {
             }
             return false;
         }
+    }
+
+    private boolean supportsCoherentCheckpoint() {
+        return BuildConfig.E4M_RUNTIME && activeRuntime!=null &&
+                activeRuntime.mode==E4MAdmission.CARTRIDGE && !activeRuntime.sd() &&
+                activeRuntime.sram>0 && e4Active==null && activeIdentity!=null &&
+                DsCheckpointPair.CORE.equals(activeIdentity.coreBinarySha256);
+    }
+
+    private VirtualSdGenerationStore.TransactionControl checkpointControl() {
+        return new VirtualSdGenerationStore.TransactionControl() {
+            public void checkCancellation() throws IOException {
+                if(e4Destroyed || Thread.currentThread().isInterrupted())
+                    throw new IOException("Checkpoint operation canceled");
+            }
+            public boolean authorizePublication(String id) {return !e4Destroyed && !Thread.currentThread().isInterrupted();}
+            public void publicationResolved(String id,VirtualSdGenerationStore.Outcome result) {}
+        };
+    }
+
+    private boolean checkpointMenuReady() {
+        return supportsCoherentCheckpoint() && loaded && coreReady && userPaused &&
+                !e4Destroyed && !e4Switching && !runtimePrompt && !runtimePicker && runtimeRead==null &&
+                RUNTIME_HANDOFF.owns(runtimeClient);
+    }
+
+    private void checkpointMenu() {
+        if(!supportsCoherentCheckpoint() || !loaded) {
+            message("Machine checkpoints are available only for supported DS cartridge saves; SD states disabled.");
+            return;
+        }
+        if(!checkpointMenuReady()) {message("Pause the game before using States.");return;}
+        if(activeBranch!=null) {
+            new android.app.AlertDialog.Builder(this).setTitle("Historical branch")
+                    .setMessage("Progress is branch-local. Return to the latest canonical native save? The branch is preserved.")
+                    .setNegativeButton("Cancel",null)
+                    .setPositiveButton("Return canonical",(d,w)->checkpointOperation(
+                            EmulatorSessionOwner.CoherentAction.RETURN_CANONICAL,null)).show();
+            return;
+        }
+        new android.app.AlertDialog.Builder(this).setTitle("Cartridge checkpoints")
+                .setItems(new String[]{"Create checkpoint","Exact canonical resume","Restore as new historical branch","Reopen existing historical branch"},
+                        (d,w)-> {
+                            if(w==0) checkpointOperation(null,null);
+                            else if(w==3) chooseExistingBranch();
+                            else chooseCheckpoint(w==1?EmulatorSessionOwner.CoherentAction.EXACT_CANONICAL:
+                                    EmulatorSessionOwner.CoherentAction.HISTORICAL);
+                        }).setNegativeButton("Cancel",null).show();
+    }
+
+    private void chooseExistingBranch() {
+        if(!checkpointMenuReady())return;
+        e4Switching=true;
+        final CheckpointStore.Identity identity=activeIdentity;
+        new Thread(()->{
+            java.util.List<HistoricalBranchStore.BranchChoice> choices=new java.util.ArrayList<>();
+            try {
+                choices=e4Bridge.ownership().run(checkpointControl(),()->branchStore.listCoherent(identity,checkpointStore));
+            } catch(IOException | RuntimeException | OutOfMemoryError failure) {
+                message("Historical branch list unavailable: "+failure.getMessage());
+            }
+            final java.util.List<HistoricalBranchStore.BranchChoice> list=choices;
+            runOnUiThread(()->{
+                e4Switching=false;
+                if(e4Destroyed){maybeRetireRuntimeHost();return;}
+                if(!checkpointMenuReady() || !identity.sameAs(activeIdentity))return;
+                if(list.isEmpty()){message("No verified historical branches available.");return;}
+                String[] labels=new String[list.size()];
+                for(int j=0;j<labels.length;j++)labels[j]="Branch "+list.get(j).id.substring(0,8)+
+                        " — native generation "+list.get(j).generation;
+                new android.app.AlertDialog.Builder(this).setTitle("Reopen historical native progress")
+                        .setItems(labels,(d,w)->checkpointOperation(EmulatorSessionOwner.CoherentAction.OPEN_EXISTING_BRANCH,list.get(w).id))
+                        .setNegativeButton("Cancel",null).show();
+            });
+        },"Plump-branch-list").start();
+    }
+
+    private void chooseCheckpoint(EmulatorSessionOwner.CoherentAction action) {
+        if(!checkpointMenuReady())return;
+        e4Switching=true;
+        final CheckpointStore.Identity identity=activeIdentity;
+        new Thread(()->{
+            java.util.List<CheckpointStore.Record> records=new java.util.ArrayList<>();
+            try {
+                records=e4Bridge.ownership().run(checkpointControl(),()->checkpointStore.listValid(identity));
+                records.removeIf(r->!r.coherent());
+                java.util.Collections.reverse(records);
+            } catch(IOException | RuntimeException failure) {message("Checkpoint list unavailable: "+failure.getMessage());}
+            final java.util.List<CheckpointStore.Record> list=records;
+            runOnUiThread(()->{
+                e4Switching=false;
+                if(e4Destroyed){maybeRetireRuntimeHost();return;}
+                if(!checkpointMenuReady() || !identity.sameAs(activeIdentity))return;
+                if(list.isEmpty()){message("No verified coherent checkpoints available.");return;}
+                String[] labels=new String[list.size()];
+                for(int i=0;i<labels.length;i++) {
+                    CheckpointStore.Record r=list.get(i);
+                    labels[i]="Native generation "+r.nativeGeneration+" · frame "+r.captureFrame+" · "+r.id.substring(0,8);
+                }
+                new android.app.AlertDialog.Builder(this).setTitle(action==EmulatorSessionOwner.CoherentAction.EXACT_CANONICAL?
+                        "Exact resume — must match canonical":"Restore isolated history")
+                        .setItems(labels,(d,w)->checkpointOperation(action,list.get(w).id))
+                        .setNegativeButton("Cancel",null).show();
+            });
+        },"Plump-checkpoint-list").start();
+    }
+
+    private void checkpointOperation(EmulatorSessionOwner.CoherentAction action,String id) {
+        if(!checkpointMenuReady())return;
+        e4Switching=true;
+        message("Verifying checkpoint transaction…");
+        new Thread(()->{
+            RuntimeImportMemory sampler=new RuntimeImportMemory(this);
+            sampler.stage(action==null?"checkpoint-capture":"checkpoint-"+action.name());
+            long start=SystemClock.elapsedRealtimeNanos();
+            try {
+                if(action==null) {
+                    CheckpointStore.Record record=sessionOwner.createManualCheckpoint(hostToken,checkpointControl());
+                    long elapsed=(SystemClock.elapsedRealtimeNanos()-start)/1000000;
+                    File slot=new File(new File(getFilesDir(),"checkpoints"),"slot-"+record.id);
+                    long allocated=0;
+                    try {
+                        for(String f:new String[]{"machine.bin","native.bin","manifest.pcm"})
+                            allocated+=Os.stat(new File(slot,f).getAbsolutePath()).st_blocks*512L;
+                    } catch(android.system.ErrnoException ignored) {allocated=-1;}
+                    E4JourneyEvidence.record(this,"E4P_CHECKPOINT_COMMITTED id="+record.id+" nativeGeneration="+
+                            record.nativeGeneration+" nativeSha="+record.nativeSha256+" machineSha="+record.machineSha256+
+                            " frame="+record.captureFrame+" bytes="+record.machineLength+" allocated="+allocated+" ms="+elapsed);
+                    message("Checkpoint verified and saved. Game remains paused.");
+                } else {
+                    EmulatorSessionOwner.RestoreResult r=sessionOwner.restoreCoherentCheckpoint(hostToken,id,action,checkpointControl());
+                    E4JourneyEvidence.record(this,"E4P_"+action.name()+" result="+r.disposition+" checkpoint="+id+
+                            " branch="+r.branchId+" ms="+((SystemClock.elapsedRealtimeNanos()-start)/1000000)+
+                            (r.error==null?"":" detail="+r.error));
+                    message(r.disposition==EmulatorSessionOwner.RestoreDisposition.RESTORED_PAUSED?
+                            (activeBranch==null?"Canonical timeline restored — paused":"Historical branch restored — isolated saves, paused"):
+                            r.error);
+                }
+            } catch(IOException | RuntimeException | OutOfMemoryError failure) {
+                E4JourneyEvidence.record(this,"E4P_CHECKPOINT_REFUSED "+failure.getClass().getSimpleName());
+                message("Checkpoint not confirmed: "+failure.getMessage());
+            } finally {
+                sampler.finish();
+                runOnUiThread(()->{
+                    e4Switching=false;
+                    if(e4Destroyed)maybeRetireRuntimeHost();
+                    else if(loaded) {userPaused=true;pauseButton.setText("Resume");}
+                });
+            }
+        },"Plump-coherent-checkpoint").start();
+    }
+
+    private void offerCanonicalRecovery() {
+        RuntimeResume offer=runtimeRecoveryOffer;
+        runtimeRecoveryOffer=null;
+        if(offer==null || e4Destroyed || loaded || e4Switching)return;
+        new android.app.AlertDialog.Builder(this).setTitle("Timeline recovery required")
+                .setMessage("An interrupted or invalid timeline prevents automatic reopening. Open the latest verified canonical cartridge save? No machine state will be loaded; all histories remain preserved.")
+                .setNegativeButton("Cancel",null)
+                .setPositiveButton("Open canonical",(d,w)->startRuntimeOpen(offer.rom,offer.admission,false,true)).show();
+    }
+
+    private boolean reopenCoherentTimeline(HistoricalBranchStore.Branch branch,byte[] nativeSave,byte[] machine) {
+        byte[] rom=activeRom;
+        if(!supportsCoherentCheckpoint() || rom==null || nativeSave==null || nativeSave.length!=activeRuntime.sram)
+            return false;
+        activeBranch=branch;
+        activeSaveStore=branch==null?saveStore:branch.saves;
+        userPaused=true;
+        try {
+            if(initializeForTimeline(branch)!=null || NativeDs.load(rom)!=null)return false;
+            nativeGameLoaded=true;
+            if(NativeDs.saveSize()!=nativeSave.length)return false;
+            String issue=machine==null?NativeDs.restore(nativeSave):
+                    NativeDs.restoreCoherentCheckpoint(machine,nativeSave);
+            if(issue!=null || !Arrays.equals(nativeSave,NativeDs.snapshot()))return false;
+            loaded=true;
+            frames=0;
+            E4JourneyEvidence.record(this,"E4P_NATIVE_REOPEN machine="+(machine!=null)+
+                    " branch="+(branch==null?"canonical":branch.id)+" nativeSha="+ActiveTimelineStore.sha256(nativeSave)+
+                    (machine==null?"":" mainRamVerified=4194304 machineSha="+ActiveTimelineStore.sha256(machine)));
+            return true;
+        } catch(RuntimeException | OutOfMemoryError failure) {return false;}
     }
 
     private EmulatorSessionOwner.RestoreDisposition restoreBranch(HistoricalBranchStore.Branch branch) {

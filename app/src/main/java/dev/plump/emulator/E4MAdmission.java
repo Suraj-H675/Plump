@@ -10,7 +10,7 @@ import java.security.NoSuchAlgorithmException;
 /** No ROM catalog, no persistent admission authority. Exact import bytes are
  * kept by the caller and independently rebound to the result before load. */
 final class E4MAdmission {
-    static final String PACKAGE="dev.plump.emulator.e4alloc";
+    static final String PACKAGE="dev.plump.emulator.e4checkpoint";
     static final int CARTRIDGE=1, PLAIN=2, DLDI=3;
     static final int MAX=64*1024*1024;
     private static native int[] nativeInspect(byte[] bytes) throws IOException;
@@ -56,15 +56,29 @@ final class E4MAdmission {
      * A failed/abandoned SD attempt also blocks changing its route. */
     static void requireRoute(Path files,String sha,boolean sd)throws IOException {
         if(sha==null || !sha.matches("[0-9a-f]{64}"))throw new IOException("Invalid ROM identity");
-        // Historical checkpoints/branches are intentionally disabled in this
-        // disposable flavor. Any present evidence is retained, not interpreted.
+        // Recognize owned checkpoint/branch directories without treating their
+        // existence as permission to load a state. Cold cartridge authority is
+        // still resolved by the timeline and verified PLSV. Incomplete evidence
+        // remains preserved and cannot be reinterpreted as writable SD.
+        String uuid="[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
         for(String folder:new String[]{"checkpoints","historical-branches"}) {
             Path path=files.resolve(folder);
             if(present(path)) {
                 if(!Files.isDirectory(path,LinkOption.NOFOLLOW_LINKS))
                     throw new IOException("Unexpected historical storage object");
+                boolean checkpoint=folder.equals("checkpoints");
+                String prefix=checkpoint?"(slot-|[.]pending-)":"(branch-|[.]pending-|quarantine-)";
                 try(var children=Files.newDirectoryStream(path)) {
-                    if(children.iterator().hasNext())throw new IOException("Historical storage dependency unsupported");
+                    for(Path entry:children) {
+                        if(!entry.getFileName().toString().matches(prefix+uuid) ||
+                                !Files.isDirectory(entry,LinkOption.NOFOLLOW_LINKS))
+                            throw new IOException("Unrecognized historical storage evidence");
+                        if(sd) {
+                            String evidence=checkpoint?CheckpointStore.evidenceRom(entry):
+                                    HistoricalBranchStore.evidenceRom(entry);
+                            if(sha.equals(evidence))throw new IOException("Existing cartridge checkpoint or branch; SD route refused");
+                        }
+                    }
                 }
             }
         }

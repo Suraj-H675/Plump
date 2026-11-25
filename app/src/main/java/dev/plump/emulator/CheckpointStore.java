@@ -22,7 +22,8 @@ import java.util.UUID;
 
 /** Durable host-only checkpoint blobs. This class intentionally has no state-load operation. */
 final class CheckpointStore {
-    static final int FORMAT_VERSION = 1;
+    static final int FORMAT_VERSION = 1; // Legacy, never eligible for E4P exact restoration.
+    static final int COHERENT_FORMAT_VERSION = 2;
     static final int MAX_MACHINE_BYTES = 64 * 1024 * 1024;
     static final int MAX_NATIVE_BYTES = 1024 * 1024;
     private static final int MAX_MANIFEST_BYTES = 4096;
@@ -115,10 +116,15 @@ final class CheckpointStore {
         final String nativeSha256;
         final String branchId;
         final long sessionRunToken;
+        final long nativeGeneration;
+        final String sessionId;
+        final long captureFrame;
+        boolean coherent() { return nativeGeneration > 0; }
 
         private Record(String id, long generation, Kind kind, Identity identity,
                        long machineLength, String machineSha256, long nativeLength,
-                       String nativeSha256, String branchId, long sessionRunToken) {
+                       String nativeSha256, String branchId, long sessionRunToken,
+                       long nativeGeneration, String sessionId, long captureFrame) {
             this.id = id;
             this.generation = generation;
             this.kind = kind;
@@ -129,6 +135,9 @@ final class CheckpointStore {
             this.nativeSha256 = nativeSha256;
             this.branchId = branchId;
             this.sessionRunToken = sessionRunToken;
+            this.nativeGeneration = nativeGeneration;
+            this.sessionId = sessionId;
+            this.captureFrame = captureFrame;
         }
     }
 
@@ -138,6 +147,8 @@ final class CheckpointStore {
             "machine_length", "machine_sha256", "native_length", "native_sha256",
             "branch_id", "session_run_token"
     };
+
+    private static final String[] COHERENT_KEYS = {"native_generation", "session_id", "capture_frame", "state_format"};
 
     private final Path root;
     private final DirectorySync directorySync;
@@ -163,6 +174,26 @@ final class CheckpointStore {
     }
 
     synchronized Record create(Identity identity, Capture capture, Kind kind, long sessionRunToken) throws IOException {
+        return createInternal(identity,capture,kind,sessionRunToken,0,"none",0,VirtualSdGenerationStore.NO_CANCELLATION);
+    }
+
+    /** Version 2 is an owned, manual cartridge pair, not a new save authority. */
+    synchronized Record createCoherent(Identity identity, Capture capture, long runToken,
+            String sessionId, long frame, GameSaveStore.Recovery durable,
+            VirtualSdGenerationStore.TransactionControl control) throws IOException {
+        if (identity == null || capture == null || !capture.supported || durable == null ||
+                durable.status != GameSaveStore.Status.AVAILABLE || durable.warning != null ||
+                durable.generation <= 0 || durable.bytes == null ||
+                !MessageDigest.isEqual(durable.bytes,capture.nativeSave) ||
+                sessionId == null || !sessionId.matches("[0-9a-f-]{36}") || frame <= 0 || runToken <= 0)
+            throw new IOException("Checkpoint capture does not match verified native progress or boundary");
+        DsCheckpointPair.verify(identity,capture.machineState,capture.nativeSave);
+        return createInternal(identity,capture,Kind.MANUAL,runToken,durable.generation,sessionId,frame,control);
+    }
+
+    private Record createInternal(Identity identity, Capture capture, Kind kind, long sessionRunToken,
+            long nativeGeneration, String sessionId, long captureFrame,
+            VirtualSdGenerationStore.TransactionControl control) throws IOException {
         if (identity == null || capture == null || kind == null) throw new IOException("Checkpoint request is incomplete");
         if (sessionRunToken < 0) throw new IOException("Checkpoint session token is invalid");
         if (!capture.supported) throw new IOException(capture.error);
@@ -175,6 +206,7 @@ final class CheckpointStore {
         if (nativeSave == null || nativeSave.length == 0 || nativeSave.length > MAX_NATIVE_BYTES)
             throw new IOException("Native cartridge save length is unsupported");
 
+        control.checkCancellation();
         ensureRoot();
         long required = (long) state.length + nativeSave.length + MAX_MANIFEST_BYTES;
         if (usableSpace.bytes(root) < required) throw new IOException("Insufficient checkpoint storage space");
@@ -195,7 +227,7 @@ final class CheckpointStore {
             hit(FaultPoint.AFTER_TEMP_WRITE);
 
             Record record = new Record(id, generation, kind, identity, state.length,
-                    stateHash, nativeSave.length, nativeHash, "canonical", sessionRunToken);
+                    stateHash, nativeSave.length, nativeHash, "canonical", sessionRunToken, nativeGeneration, sessionId, captureFrame);
             hit(FaultPoint.BEFORE_MANIFEST_WRITE);
             writeFile(pending.resolve("manifest.pcm"), encode(record));
             hit(FaultPoint.AFTER_MANIFEST_WRITE);
@@ -204,6 +236,9 @@ final class CheckpointStore {
             directorySync.sync(pending);
             hit(FaultPoint.AFTER_DIRECTORY_FSYNC);
 
+            control.checkCancellation();
+            if (!control.authorizePublication(id))
+                throw new IOException("Checkpoint publication canceled");
             hit(FaultPoint.BEFORE_MANIFEST_PUBLICATION);
             hit(FaultPoint.BEFORE_RENAME);
             try { Files.move(pending, published, StandardCopyOption.ATOMIC_MOVE); }
@@ -218,10 +253,10 @@ final class CheckpointStore {
             hit(FaultPoint.AFTER_DIRECTORY_FSYNC);
 
             Record verified = readAndVerify(published, identity);
-            pruneAutos(identity);
+            if (!record.coherent()) pruneAutos(identity);
             return verified;
         } catch (IOException | RuntimeException failure) {
-            if (!renamed) {
+            if (!renamed && nativeGeneration == 0) {
                 try { deleteTree(pending); }
                 catch (IOException cleanupFailure) { failure.addSuppressed(cleanupFailure); }
             }
@@ -246,12 +281,13 @@ final class CheckpointStore {
                 !Files.isRegularFile(machinePath, LinkOption.NOFOLLOW_LINKS) ||
                 !Files.isRegularFile(nativePath, LinkOption.NOFOLLOW_LINKS))
             throw new IOException("Checkpoint pair is no longer a regular published record");
-        byte[] machine = readBounded(machinePath, (int) record.machineLength);
-        byte[] nativeSave = readBounded(nativePath, (int) record.nativeLength);
+        byte[] machine = readExact(machinePath, (int) record.machineLength);
+        byte[] nativeSave = readExact(nativePath, (int) record.nativeLength);
         if (machine.length != record.machineLength || nativeSave.length != record.nativeLength ||
                 !record.machineSha256.equals(sha256(machine)) ||
                 !record.nativeSha256.equals(sha256(nativeSave)))
             throw new IOException("Checkpoint changed while its verified pair was read");
+        if (record.coherent()) DsCheckpointPair.verify(expected,machine,nativeSave);
         return new Pair(record, machine, nativeSave);
     }
 
@@ -343,7 +379,7 @@ final class CheckpointStore {
 
     private byte[] encode(Record record) {
         String[] values = {
-                Integer.toString(FORMAT_VERSION), "committed", record.id, Long.toString(record.generation),
+                Integer.toString(record.coherent() ? COHERENT_FORMAT_VERSION : FORMAT_VERSION), "committed", record.id, Long.toString(record.generation),
                 record.kind.name().toLowerCase(Locale.ROOT),
                 record.identity.console, record.identity.romSha256, record.identity.coreId,
                 record.identity.coreRevision, record.identity.coreFrontendRevision,
@@ -355,32 +391,55 @@ final class CheckpointStore {
         StringBuilder text = new StringBuilder();
         for (int i = 0; i < MANIFEST_KEYS.length; i++)
             text.append(MANIFEST_KEYS[i]).append('=').append(values[i]).append('\n');
+        if (record.coherent()) {
+            String[] extra = {Long.toString(record.nativeGeneration),record.sessionId,
+                    Long.toString(record.captureFrame),DsCheckpointPair.STATE_FORMAT};
+            for (int i=0;i<COHERENT_KEYS.length;i++)
+                text.append(COHERENT_KEYS[i]).append('=').append(extra[i]).append('\n');
+        }
         String checksum = sha256(text.toString().getBytes(StandardCharsets.UTF_8));
         text.append("manifest_sha256=").append(checksum).append('\n');
         return text.toString().getBytes(StandardCharsets.UTF_8);
     }
 
-    private Record decode(byte[] bytes) throws IOException {
+    /** Metadata-only route guard. This is evidence, not a load authority. */
+    static String evidenceRom(Path slot) throws IOException {
+        Path manifest=slot.resolve("manifest.pcm");
+        if(!Files.isRegularFile(manifest,LinkOption.NOFOLLOW_LINKS))
+            throw new IOException("Checkpoint route evidence is incomplete");
+        Record record=decode(readBounded(manifest,MAX_MANIFEST_BYTES));
+        if(!slot.getFileName().toString().endsWith(record.id))
+            throw new IOException("Checkpoint route identity mismatch");
+        return record.identity.romSha256;
+    }
+
+    private static Record decode(byte[] bytes) throws IOException {
         String text = new String(bytes, StandardCharsets.UTF_8);
         String[] lines = text.split("\\n", -1);
-        if (lines.length != MANIFEST_KEYS.length + 2 || !lines[lines.length - 1].isEmpty())
+        boolean coherent = lines[0].equals("format="+COHERENT_FORMAT_VERSION);
+        String[] keys = MANIFEST_KEYS;
+        if (coherent) {
+            keys = java.util.Arrays.copyOf(MANIFEST_KEYS,MANIFEST_KEYS.length+COHERENT_KEYS.length);
+            System.arraycopy(COHERENT_KEYS,0,keys,MANIFEST_KEYS.length,COHERENT_KEYS.length);
+        }
+        if (lines.length != keys.length + 2 || !lines[lines.length - 1].isEmpty())
             throw new IOException("Checkpoint manifest structure is invalid");
-        String[] values = new String[MANIFEST_KEYS.length];
+        String[] values = new String[keys.length];
         StringBuilder authenticatedBody = new StringBuilder();
-        for (int i = 0; i < MANIFEST_KEYS.length; i++) {
-            String prefix = MANIFEST_KEYS[i] + '=';
+        for (int i = 0; i < keys.length; i++) {
+            String prefix = keys[i] + '=';
             if (!lines[i].startsWith(prefix) || lines[i].indexOf('=', prefix.length()) >= 0)
-                throw new IOException("Checkpoint manifest field is invalid: " + MANIFEST_KEYS[i]);
+                throw new IOException("Checkpoint manifest field is invalid: " + keys[i]);
             values[i] = lines[i].substring(prefix.length());
             authenticatedBody.append(lines[i]).append('\n');
         }
-        String checksumLine = lines[MANIFEST_KEYS.length];
+        String checksumLine = lines[keys.length];
         if (!checksumLine.startsWith("manifest_sha256="))
             throw new IOException("Checkpoint manifest checksum is missing");
         String checksum = requireHash(checksumLine.substring("manifest_sha256=".length()), "manifest checksum");
         if (!checksum.equals(sha256(authenticatedBody.toString().getBytes(StandardCharsets.UTF_8))))
             throw new IOException("Checkpoint manifest checksum mismatch");
-        if (!values[0].equals(Integer.toString(FORMAT_VERSION)) || !values[1].equals("committed"))
+        if (!values[0].equals(Integer.toString(coherent ? COHERENT_FORMAT_VERSION : FORMAT_VERSION)) || !values[1].equals("committed"))
             throw new IOException("Checkpoint format or commit status is unsupported");
         String id = values[2];
         if (!id.matches("[0-9a-f-]{36}")) throw new IOException("Checkpoint ID is invalid");
@@ -404,8 +463,18 @@ final class CheckpointStore {
             throw new IOException("Checkpoint branch identity is unsupported");
         long sessionRunToken = parseLong(values[18], "session run token");
         if (sessionRunToken < 0) throw new IOException("Checkpoint session run token is invalid");
+        long nativeGeneration=0, captureFrame=0;
+        String sessionId="none";
+        if (coherent) {
+            nativeGeneration=parseLong(values[19],"native generation");
+            sessionId=values[20];
+            captureFrame=parseLong(values[21],"capture frame");
+            if (nativeGeneration<=0 || captureFrame<=0 || sessionRunToken<=0 || kind!=Kind.MANUAL ||
+                    !sessionId.matches("[0-9a-f-]{36}") || !DsCheckpointPair.STATE_FORMAT.equals(values[22]))
+                throw new IOException("Coherent checkpoint boundary is invalid");
+        }
         return new Record(id, generation, kind, identity, machineLength, machineHash,
-                nativeLength, nativeHash, "canonical", sessionRunToken);
+                nativeLength, nativeHash, "canonical", sessionRunToken,nativeGeneration,sessionId,captureFrame);
     }
 
     private void pruneAutos(Identity identity) throws IOException {
@@ -473,6 +542,20 @@ final class CheckpointStore {
             if (total != limit) throw new IOException("Checkpoint blob was truncated");
             return hex(digest.digest());
         } catch (NoSuchAlgorithmException impossible) { throw new AssertionError(impossible); }
+    }
+
+    private static byte[] readExact(Path file,int size) throws IOException {
+        byte[] bytes=new byte[size];
+        try (InputStream in=Files.newInputStream(file)) {
+            int off=0;
+            while(off<size) {
+                int n=in.read(bytes,off,size-off);
+                if(n<=0) throw new IOException("Checkpoint blob truncated");
+                off+=n;
+            }
+            if(in.read()!=-1) throw new IOException("Checkpoint blob grew during read");
+        }
+        return bytes;
     }
 
     private static byte[] readBounded(Path file, int limit) throws IOException {

@@ -61,13 +61,16 @@ final class HistoricalBranchStore {
             this.coreDataDirectory = directory.resolve("core-data");
             this.systemDirectory = directory.resolve("system");
             this.journalDirectory = directory.resolve("journal");
-            this.machineState = machineState.clone();
-            this.nativeSave = nativeSave.clone();
+            this.machineState = machineState; // freshly read, privately owned
+            this.nativeSave = nativeSave;
             this.saves = saves;
         }
 
         byte[] machineState() { return machineState.clone(); }
         byte[] nativeSave() { return nativeSave.clone(); }
+        boolean matchesSourceNative(byte[] bytes) { return MessageDigest.isEqual(nativeSave,bytes); }
+        int machineLength() { return machineState.length; }
+        int nativeLength() { return nativeSave.length; }
     }
 
     private final Path root;
@@ -91,7 +94,21 @@ final class HistoricalBranchStore {
                                CheckpointStore.Identity expected) throws IOException {
         if (checkpoints == null || expected == null || checkpointId == null)
             throw new IOException("Historical restore identity is incomplete");
-        CheckpointStore.Pair pair = checkpoints.readPair(checkpointId, expected);
+        return createPair(checkpoints.readPair(checkpointId,expected),expected,
+                VirtualSdGenerationStore.NO_CANCELLATION);
+    }
+
+    synchronized Branch createPair(CheckpointStore.Pair pair,CheckpointStore.Identity expected,
+            VirtualSdGenerationStore.TransactionControl control) throws IOException {
+        if(pair==null || expected==null || !expected.sameAs(pair.record.identity))
+            throw new IOException("Historical checkpoint pair identity mismatch");
+        if(pair.machineState.length!=pair.record.machineLength || pair.nativeSave.length!=pair.record.nativeLength ||
+                !pair.record.machineSha256.equals(sha256(pair.machineState)) ||
+                !pair.record.nativeSha256.equals(sha256(pair.nativeSave)))
+            throw new IOException("Historical checkpoint pair changed after verification");
+        if(pair.record.coherent()) DsCheckpointPair.verify(expected,pair.machineState,pair.nativeSave);
+        String checkpointId=pair.record.id;
+        control.checkCancellation();
         ensureRoot();
         long required = (long) pair.machineState.length + pair.nativeSave.length + MANIFEST_LIMIT + 8192L;
         if (usableSpace.bytes(root) < required) throw new IOException("Insufficient historical branch storage space");
@@ -126,6 +143,8 @@ final class HistoricalBranchStore {
             directorySync.sync(system);
             directorySync.sync(stage);
             hit(FaultPoint.AFTER_STAGE_FSYNC);
+            control.checkCancellation();
+            if(!control.authorizePublication(id))throw new IOException("Historical branch publication canceled");
             hit(FaultPoint.BEFORE_PUBLISH);
             try { Files.move(stage, published, StandardCopyOption.ATOMIC_MOVE); }
             catch (AtomicMoveNotSupportedException unsupported) {
@@ -153,6 +172,41 @@ final class HistoricalBranchStore {
             throw new IOException("Invalid historical branch identity");
         ensureRoot();
         return openPublished(root.resolve("branch-" + id), id, expected);
+    }
+
+    synchronized Branch openCoherent(String id, CheckpointStore.Identity identity,
+                                     CheckpointStore checkpoints) throws IOException {
+        Branch branch=open(id,identity);
+        CheckpointStore.Record source=checkpoints.verify(branch.checkpointId,identity);
+        if(!source.coherent() || !source.machineSha256.equals(sha256(branch.machineState)) ||
+                !source.nativeSha256.equals(sha256(branch.nativeSave)))
+            throw new IOException("Historical branch source checkpoint mismatch");
+        DsCheckpointPair.verify(identity,branch.machineState,branch.nativeSave);
+        return branch;
+    }
+
+    static final class BranchChoice {
+        final String id;
+        final long generation;
+        BranchChoice(String id,long generation) {this.id=id;this.generation=generation;}
+    }
+
+    synchronized List<BranchChoice> listCoherent(CheckpointStore.Identity identity,
+                                                CheckpointStore checkpoints) throws IOException {
+        ensureRoot();
+        List<BranchChoice> choices=new ArrayList<>();
+        try(DirectoryStream<Path> entries=Files.newDirectoryStream(root,"branch-*")) {
+            for(Path entry:entries) {
+                try {
+                    Branch branch=openCoherent(entry.getFileName().toString().substring(7),identity,checkpoints);
+                    GameSaveStore.Recovery nativeSave=branch.saves.load(identity.romSha256);
+                    if(nativeSave.status==GameSaveStore.Status.AVAILABLE && nativeSave.warning==null)
+                        choices.add(new BranchChoice(branch.id,nativeSave.generation));
+                } catch(IOException invalid) { /* Preserve invalid evidence without offering it. */ }
+            }
+        }
+        choices.sort((a,b)->a.id.compareTo(b.id));
+        return choices;
     }
 
     synchronized void quarantine(String id) throws IOException {
@@ -223,8 +277,8 @@ final class HistoricalBranchStore {
         Path nativePath = directory.resolve("native.bin");
         requireRegular(machinePath);
         requireRegular(nativePath);
-        byte[] machine = readBounded(machinePath, (int) machineLength);
-        byte[] nativeSave = readBounded(nativePath, (int) nativeLength);
+        byte[] machine = readExact(machinePath, (int) machineLength);
+        byte[] nativeSave = readExact(nativePath, (int) nativeLength);
         if (machine.length != machineLength || nativeSave.length != nativeLength ||
                 !values[13].equals(sha256(machine)) || !values[15].equals(sha256(nativeSave)))
             throw new IOException("Historical branch immutable pair checksum mismatch");
@@ -263,7 +317,18 @@ final class HistoricalBranchStore {
         return body.toString().getBytes(StandardCharsets.UTF_8);
     }
 
-    private String[] decode(byte[] bytes) throws IOException {
+    /** Metadata-only evidence used to exclude a conflicting SD route. */
+    static String evidenceRom(Path branch) throws IOException {
+        Path manifest=branch.resolve("manifest.hbr");
+        if(!Files.isRegularFile(manifest,LinkOption.NOFOLLOW_LINKS))
+            throw new IOException("Historical route evidence is incomplete");
+        String[] fields=decode(readBounded(manifest,MANIFEST_LIMIT));
+        if(!branch.getFileName().toString().endsWith(fields[2]) || !fields[5].matches("[0-9a-f]{64}"))
+            throw new IOException("Historical route identity mismatch");
+        return fields[5];
+    }
+
+    private static String[] decode(byte[] bytes) throws IOException {
         String text = new String(bytes, StandardCharsets.UTF_8);
         String[] lines = text.split("\\n", -1);
         if (lines.length != KEYS.length + 2 || !lines[lines.length - 1].isEmpty())
@@ -323,6 +388,20 @@ final class HistoricalBranchStore {
             if (Files.isSymbolicLink(cursor)) throw new IOException("Historical branch path contains a symbolic link");
         }
     }
+    private static byte[] readExact(Path path,int length) throws IOException {
+        byte[] bytes=new byte[length];
+        try(java.io.InputStream in=Files.newInputStream(path)) {
+            int p=0;
+            while(p<length) {
+                int n=in.read(bytes,p,length-p);
+                if(n<=0)throw new IOException("Historical branch blob truncated");
+                p+=n;
+            }
+            if(in.read()!=-1)throw new IOException("Historical branch blob grew");
+        }
+        return bytes;
+    }
+
     private static byte[] readBounded(Path path, int limit) throws IOException {
         if (Files.size(path) > limit) throw new IOException("Historical branch file exceeds its bound");
         byte[] value = Files.readAllBytes(path);

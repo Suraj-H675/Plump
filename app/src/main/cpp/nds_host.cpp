@@ -642,6 +642,70 @@ Java_dev_plump_emulator_NativeDs_restoreCheckpoint(JNIEnv* env, jclass, jbyteArr
     }
 }
 
+#ifdef PLUMP_E4M_RUNTIME
+// Frozen MELN 14.0 DS retail cartridge layout; no arbitrary state import.
+// Validate embedded SRAM before invoking the core and check both exposed
+// save memory and independently exposed main RAM after actual unserialization.
+extern "C" JNIEXPORT jstring JNICALL
+Java_dev_plump_emulator_NativeDs_restoreCoherentCheckpoint(JNIEnv* env,jclass,
+        jbyteArray stateArray,jbyteArray nativeArray) {
+    std::lock_guard<std::mutex> lock(coreMutex);
+    if (!loaded || experimentalDldi || !stateArray || !nativeArray || !api.unserialize ||
+            !api.serializeSize || !api.apiVersion || api.apiVersion()!=1)
+        return problem(env,"Coherent cartridge state restore unavailable");
+    const size_t n=env->GetArrayLength(stateArray), sn=env->GetArrayLength(nativeArray);
+    if(n<16 || n>64u*1024*1024 || n!=api.serializeSize() || sn==0 || sn>1024u*1024 ||
+            sn!=api.memorySize(0) || !api.memoryData(0))
+        return problem(env,"Coherent checkpoint geometry mismatch");
+    try {
+        std::vector<uint8_t> state(n), nativeSave(sn);
+        env->GetByteArrayRegion(stateArray,0,n,reinterpret_cast<jbyte*>(state.data()));
+        if(env->ExceptionCheck()) return nullptr;
+        env->GetByteArrayRegion(nativeArray,0,sn,reinterpret_cast<jbyte*>(nativeSave.data()));
+        if(env->ExceptionCheck()) return nullptr;
+        auto word=[&](size_t p)->uint32_t {
+            return uint32_t(state[p]) | uint32_t(state[p+1])<<8 |
+                   uint32_t(state[p+2])<<16 | uint32_t(state[p+3])<<24;
+        };
+        if(word(0)!=0x4e4c454d || word(4)!=14 || word(8)!=n)
+            return problem(env,"Incompatible MELN state");
+        const uint8_t* ram=nullptr;
+        bool cart=false;
+        for(size_t p=16;p<n;) {
+            if(n-p<16) return problem(env,"Truncated MELN section");
+            size_t len=word(p+4);
+            if(len<16 || len>n-p) return problem(env,"Invalid MELN section length");
+            if(word(p)==0x5343444e) {
+                if(cart || len!=61+sn || word(p+39)!=sn ||
+                        std::memcmp(state.data()+p+43,nativeSave.data(),sn))
+                    return problem(env,"Embedded cartridge bytes do not match checkpoint pair");
+                cart=true;
+            }
+            if(word(p)==0x4753444e) {
+                if(ram || len<20+4u*1024*1024) return problem(env,"Invalid DS main RAM section");
+                ram=state.data()+p+20;
+            }
+            p+=len;
+        }
+        if(!cart || !ram) return problem(env,"Required coherent state sections absent");
+        if(!api.unserialize(state.data(),state.size()))
+            return problem(env,"melonDS rejected coherent machine state");
+        // Never overlay a native payload over machine state. The frozen core's
+        // CartRetail::DoSavestate writes restored EEPROM to the Libretro save buffer.
+        if(api.memorySize(0)!=sn || !api.memoryData(0) ||
+                std::memcmp(api.memoryData(0),nativeSave.data(),sn))
+            return problem(env,"Restored native cartridge memory differs from coherent pair");
+        if(api.memorySize(2)!=4u*1024*1024 || !api.memoryData(2) ||
+                std::memcmp(api.memoryData(2),ram,4u*1024*1024))
+            return problem(env,"Restored DS main RAM differs from captured machine state");
+        __android_log_print(ANDROID_LOG_INFO,"PlumpDS","E4P_RESTORE_VERIFIED nativeBytes=%zu mainRamBytes=%u",sn,4u*1024*1024);
+        return nullptr;
+    } catch (...) {
+        return problem(env,"Coherent machine state restore failed");
+    }
+}
+#endif
+
 extern "C" JNIEXPORT jint JNICALL
 Java_dev_plump_emulator_NativeDs_saveSize(JNIEnv*, jclass) {
     std::lock_guard<std::mutex> lock(coreMutex);

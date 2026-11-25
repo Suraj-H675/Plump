@@ -37,6 +37,8 @@ final class NativeDs {
     static native int serializerApiVersion();
     static native byte[][] captureCheckpoint();
     static native String restoreCheckpoint(byte[] machineState, byte[] nativeSave);
+    /** E4P only: no SRAM overlay; verify embedded state and restored RAM. */
+    static native String restoreCoherentCheckpoint(byte[] machineState,byte[] nativeSave);
     static native int saveSize();
     static native byte[] snapshot();
     static native String restore(byte[] save);
