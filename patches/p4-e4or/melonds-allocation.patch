@@ -1,0 +1,423 @@
+--- a/src/FATStorage.cpp
++++ b/src/FATStorage.cpp
+@@ -25,6 +25,7 @@
+ 
+ #include "FATIO.h"
+ #include "FATStorage.h"
++#include <exception>
+ #include "Platform.h"
+ 
+ namespace melonDS
+@@ -40,13 +41,13 @@
+ {
+ }
+ 
+-FATStorage::FATStorage(const FATStorageArgs& args) noexcept :
++FATStorage::FATStorage(const FATStorageArgs& args) :
+     FATStorage(args.Filename, args.Size, args.ReadOnly, args.SourceDir,
+                args.RequireExisting, args.FormatIfInvalid)
+ {
+ }
+ 
+-FATStorage::FATStorage(FATStorageArgs&& args) noexcept :
++FATStorage::FATStorage(FATStorageArgs&& args) :
+     FilePath(std::move(args.Filename)),
+     FileSize(args.Size),
+     ReadOnly(args.ReadOnly),
+@@ -54,7 +55,21 @@
+     FormatIfInvalid(args.FormatIfInvalid),
+     SourceDir(std::move(args.SourceDir))
+ {
+-    Load(FilePath, FileSize, SourceDir);
++    try
++    {
++        Load(FilePath, FileSize, SourceDir);
++    }
++    catch (...)
++    {
++        // The constructor did not complete, so its destructor will not run.
++        // Never sync a partial volume back to the host on this path.
++        if (File)
++        {
++            CloseFile(File);
++            File = nullptr;
++        }
++        throw;
++    }
+ }
+ 
+ FATStorage::FATStorage(FATStorage&& other) noexcept
+@@ -155,14 +170,29 @@
+     return okay && Status.FirstError == static_cast<u32>(FATStorageError::None);
+ }
+ 
++namespace {
++struct ExceptionalFatUnmount
++{
++    int exceptions = std::uncaught_exceptions();
++    ~ExceptionalFatUnmount()
++    {
++        if (std::uncaught_exceptions() > exceptions)
++        {
++            f_unmount("0:");
++            ff_disk_close();
++        }
++    }
++};
++}
++
+ bool FATStorage::InjectFile(const std::string& path, u8* data, u32 len)
+ {
+     if (!IsReady()) return false;
+-
+-    ff_disk_open(FF_ReadStorage(), FF_WriteStorage(), (LBA_t)(FileSize>>9));
+ 
+     FRESULT res;
+     FATFS fs;
++    ExceptionalFatUnmount unwind;
++    ff_disk_open(FF_ReadStorage(), FF_WriteStorage(), (LBA_t)(FileSize>>9));
+ 
+     res = f_mount(&fs, "0:", 1);
+     if (res != FR_OK)
+@@ -274,10 +304,10 @@
+ {
+     if (!File) return false;
+ 
+-    ff_disk_open(FF_ReadStorage(), FF_WriteStorage(), (LBA_t)(FileSize>>9));
+-
+     FRESULT res;
+     FATFS fs;
++    ExceptionalFatUnmount unwind;
++    ff_disk_open(FF_ReadStorage(), FF_WriteStorage(), (LBA_t)(FileSize>>9));
+ 
+     res = f_mount(&fs, "0:", 1);
+     if (res != FR_OK)
+@@ -361,14 +391,14 @@
+     return FileSize / 0x200;
+ }
+ 
+-ff_disk_read_cb FATStorage::FF_ReadStorage() noexcept
++ff_disk_read_cb FATStorage::FF_ReadStorage()
+ {
+     return [this](BYTE* buf, LBA_t sector, UINT num) {
+         return ReadSectorsInternal(File, FileSize, sector, num, buf);
+     };
+ }
+ 
+-ff_disk_write_cb FATStorage::FF_WriteStorage() noexcept
++ff_disk_write_cb FATStorage::FF_WriteStorage()
+ {
+     return [this](const BYTE* buf, LBA_t sector, UINT num) {
+         return WriteSectorsInternal(File, FileSize, sector, num, buf);
+@@ -1267,6 +1297,7 @@
+     bool needformat = isnew || FileSize == 0;
+     bool diskOpen = false;
+     FATFS fs;
++    ExceptionalFatUnmount unwind;
+     FRESULT res = FR_OK;
+ 
+     bool sizeMismatch = false;
+@@ -1423,10 +1454,10 @@
+         return true; // Not an error.
+     }
+ 
+-    ff_disk_open(FF_ReadStorage(), FF_WriteStorage(), (LBA_t)(FileSize>>9));
+-
+     FRESULT res;
+     FATFS fs;
++    ExceptionalFatUnmount unwind;
++    ff_disk_open(FF_ReadStorage(), FF_WriteStorage(), (LBA_t)(FileSize>>9));
+ 
+     res = f_mount(&fs, "0:", 1);
+     if (res != FR_OK)
+--- a/src/FATStorage.h
++++ b/src/FATStorage.h
+@@ -115,8 +115,8 @@
+     FATStorage(const std::string& filename, u64 size, bool readonly,
+                const std::optional<std::string>& sourcedir = std::nullopt,
+                bool requireExisting = false, bool formatIfInvalid = true);
+-    explicit FATStorage(const FATStorageArgs& args) noexcept;
+-    explicit FATStorage(FATStorageArgs&& args) noexcept;
++    explicit FATStorage(const FATStorageArgs& args);
++    explicit FATStorage(FATStorageArgs&& args);
+     FATStorage(FATStorage&& other) noexcept;
+     FATStorage(const FATStorage& other) = delete;
+     FATStorage& operator=(const FATStorage& other) = delete;
+@@ -152,8 +152,8 @@
+ 
+     void MarkError(FATStorageError error, FRESULT fatResult = FR_OK) noexcept;
+ 
+-    [[nodiscard]] ff_disk_read_cb FF_ReadStorage() noexcept;
+-    [[nodiscard]] ff_disk_write_cb FF_WriteStorage() noexcept;
++    [[nodiscard]] ff_disk_read_cb FF_ReadStorage();
++    [[nodiscard]] ff_disk_write_cb FF_WriteStorage();
+ 
+     u32 ReadSectorsInternal(Platform::FileHandle* file, u64 filelen, u32 start, u32 num, u8* data);
+     u32 WriteSectorsInternal(Platform::FileHandle* file, u64 filelen, u32 start, u32 num, const u8* data);
+--- a/src/GPU.cpp
++++ b/src/GPU.cpp
+@@ -71,7 +71,7 @@
+                 VRAMDirty need to be reset for the respective VRAM bank.
+ */
+ 
+-GPU::GPU(melonDS::NDS& nds, std::unique_ptr<Renderer>&& renderer) noexcept :
++GPU::GPU(melonDS::NDS& nds, std::unique_ptr<Renderer>&& renderer) :
+     NDS(nds),
+     GPU2D_A(0, *this),
+     GPU2D_B(1, *this),
+@@ -312,7 +312,7 @@
+ }
+ 
+ 
+-void GPU::SetRenderer(std::unique_ptr<Renderer>&& renderer) noexcept
++void GPU::SetRenderer(std::unique_ptr<Renderer>&& renderer)
+ {
+     SyncAllVRAMCaptures();
+ 
+--- a/src/GPU.h
++++ b/src/GPU.h
+@@ -57,14 +57,14 @@
+ class GPU
+ {
+ public:
+-    explicit GPU(melonDS::NDS& nds, std::unique_ptr<Renderer>&& renderer = nullptr) noexcept;
++    explicit GPU(melonDS::NDS& nds, std::unique_ptr<Renderer>&& renderer = nullptr);
+     ~GPU() noexcept;
+     void Reset() noexcept;
+     void Stop() noexcept;
+ 
+     void DoSavestate(Savestate* file) noexcept;
+ 
+-    void SetRenderer(std::unique_ptr<Renderer>&& renderer) noexcept;
++    void SetRenderer(std::unique_ptr<Renderer>&& renderer);
+     const Renderer& GetRenderer() const noexcept { return *Rend; }
+     Renderer& GetRenderer() noexcept { return *Rend; }
+ 
+--- a/src/GPU3D_Soft.cpp
++++ b/src/GPU3D_Soft.cpp
+@@ -95,12 +95,17 @@
+     }
+ }
+ 
+-SoftRenderer3D::SoftRenderer3D(melonDS::GPU3D& gpu3D, SoftRenderer& parent) noexcept
++SoftRenderer3D::SoftRenderer3D(melonDS::GPU3D& gpu3D, SoftRenderer& parent)
+     : Renderer3D(gpu3D), Parent(parent)
+ {
+-    Sema_RenderStart = Platform::Semaphore_Create();
+-    Sema_RenderDone = Platform::Semaphore_Create();
+-    Sema_ScanlineCount = Platform::Semaphore_Create();
++    using Sema = std::unique_ptr<Platform::Semaphore, decltype(&Platform::Semaphore_Free)>;
++    Sema start(Platform::Semaphore_Create(), Platform::Semaphore_Free);
++    Sema done(Platform::Semaphore_Create(), Platform::Semaphore_Free);
++    Sema scanline(Platform::Semaphore_Create(), Platform::Semaphore_Free);
++    if (!start || !done || !scanline) throw std::bad_alloc();
++    Sema_RenderStart = start.release();
++    Sema_RenderDone = done.release();
++    Sema_ScanlineCount = scanline.release();
+ 
+     RenderThreadRunning = false;
+     RenderThreadRendering = false;
+--- a/src/GPU3D_Soft.h
++++ b/src/GPU3D_Soft.h
+@@ -31,7 +31,7 @@
+ class SoftRenderer3D : public Renderer3D
+ {
+ public:
+-    SoftRenderer3D(melonDS::GPU3D& gpu3D, SoftRenderer& parent) noexcept;
++    SoftRenderer3D(melonDS::GPU3D& gpu3D, SoftRenderer& parent);
+     ~SoftRenderer3D() override;
+     void Reset() override;
+ 
+--- a/src/GPU_Soft.cpp
++++ b/src/GPU_Soft.cpp
+@@ -27,15 +27,21 @@
+     : Renderer(nds.GPU)
+ {
+     const size_t len = 256 * 192;
+-    Framebuffer[0][0] = new u32[len];
+-    Framebuffer[0][1] = new u32[len];
+-    Framebuffer[1][0] = new u32[len];
+-    Framebuffer[1][1] = new u32[len];
++    std::unique_ptr<u32[]> buffers[2][2];
++    for (auto& row : buffers)
++        for (auto& buffer : row)
++            buffer.reset(new u32[len]);
++    for (unsigned i = 0; i < 2; ++i)
++        for (unsigned j = 0; j < 2; ++j)
++            Framebuffer[i][j] = buffers[i][j].get();
+     BackBuffer = 0;
+ 
+     Rend2D_A = std::make_unique<SoftRenderer2D>(GPU.GPU2D_A, *this);
+     Rend2D_B = std::make_unique<SoftRenderer2D>(GPU.GPU2D_B, *this);
+     Rend3D = std::make_unique<SoftRenderer3D>(GPU.GPU3D, *this);
++    for (auto& row : buffers)
++        for (auto& buffer : row)
++            buffer.release();
+ }
+ 
+ SoftRenderer::~SoftRenderer()
+--- a/src/NDS.cpp
++++ b/src/NDS.cpp
+@@ -76,7 +76,7 @@
+ 
+ thread_local NDS* NDS::Current = nullptr;
+ 
+-NDS::NDS() noexcept :
++NDS::NDS() :
+     NDS(
+         NDSArgs {
+             std::make_unique<ARM9BIOSImage>(FreeBIOSGetNtrArm9()),
+@@ -87,7 +87,7 @@
+ {
+ }
+ 
+-NDS::NDS(NDSArgs&& args, int type, void* userdata) noexcept :
++NDS::NDS(NDSArgs&& args, int type, void* userdata) :
+     ConsoleType(type),
+     UserData(userdata),
+     ARM7BIOS(*args.ARM7BIOS),
+--- a/src/NDS.h
++++ b/src/NDS.h
+@@ -380,7 +380,7 @@
+ 
+     const Renderer& GetRenderer() const noexcept { return GPU.GetRenderer(); }
+     Renderer& GetRenderer() noexcept { return GPU.GetRenderer(); }
+-    void SetRenderer(std::unique_ptr<Renderer>&& renderer) noexcept
++    void SetRenderer(std::unique_ptr<Renderer>&& renderer)
+     {
+         if (renderer != nullptr)
+             GPU.SetRenderer(std::move(renderer));
+@@ -558,8 +558,8 @@
+     u32 RunFrame();
+ 
+ public:
+-    NDS(NDSArgs&& args, void* userdata = nullptr) noexcept : NDS(std::move(args), 0, userdata) {}
+-    NDS() noexcept;
++    NDS(NDSArgs&& args, void* userdata = nullptr) : NDS(std::move(args), 0, userdata) {}
++    NDS();
+     virtual ~NDS() noexcept;
+     NDS(const NDS&) = delete;
+     NDS& operator=(const NDS&) = delete;
+@@ -568,7 +568,7 @@
+ 
+     static thread_local NDS* Current;
+ protected:
+-    explicit NDS(NDSArgs&& args, int type, void* userdata) noexcept;
++    explicit NDS(NDSArgs&& args, int type, void* userdata);
+     virtual u32 GetSavestateConfig();
+     virtual void DoSavestateExtra(Savestate* file) {}
+ };
+--- a/src/NDSCart.cpp
++++ b/src/NDSCart.cpp
+@@ -562,7 +562,7 @@
+         Cart->SetSaveMemory(savedata, savelen);
+ }
+ 
+-void NDSCartSlot::SetupDirectBoot(const std::string& romname) noexcept
++void NDSCartSlot::SetupDirectBoot(const std::string& romname)
+ {
+     PowerState = 2;
+ 
+--- a/src/NDSCart.h
++++ b/src/NDSCart.h
+@@ -92,7 +92,7 @@
+     [[nodiscard]] const CartCommon* GetCart() const noexcept { return Cart.get(); }
+     bool CartInserted() const { return Cart != nullptr; }
+ 
+-    void SetupDirectBoot(const std::string& romname) noexcept;
++    void SetupDirectBoot(const std::string& romname);
+ 
+     /// This function is intended to allow frontends to save and load SRAM
+     /// without using melonDS APIs.
+--- a/src/SPI.cpp
++++ b/src/SPI.cpp
+@@ -453,13 +453,16 @@
+ {
+     NDS.RegisterEventFuncs(Event_SPITransfer, this, {MakeEventThunk(SPIHost, TransferDone)});
+ 
+-    Devices[SPIDevice_FirmwareMem] = new FirmwareMem(NDS, std::move(firmware));
+-    Devices[SPIDevice_PowerMan] = new PowerMan(NDS);
+-
++    auto firmwareMem = std::make_unique<FirmwareMem>(NDS, std::move(firmware));
++    auto powerMan = std::make_unique<PowerMan>(NDS);
++    std::unique_ptr<SPIDevice> tsc;
+     if (NDS.ConsoleType == 1)
+-        Devices[SPIDevice_TSC] = new DSi_TSC(static_cast<DSi&>(NDS));
++        tsc = std::make_unique<DSi_TSC>(static_cast<DSi&>(NDS));
+     else
+-        Devices[SPIDevice_TSC] = new TSC(NDS);
++        tsc = std::make_unique<TSC>(NDS);
++    Devices[SPIDevice_FirmwareMem] = firmwareMem.release();
++    Devices[SPIDevice_PowerMan] = powerMan.release();
++    Devices[SPIDevice_TSC] = tsc.release();
+ }
+ 
+ SPIHost::~SPIHost()
+--- a/src/SPU.cpp
++++ b/src/SPU.cpp
+@@ -217,6 +217,14 @@
+ 
+     BlipLeft = blip_new(512);
+     BlipRight = blip_new(512);
++    if (!AudioLock || !BlipLeft || !BlipRight)
++    {
++        blip_delete(BlipLeft);
++        blip_delete(BlipRight);
++        if (AudioLock) Platform::Mutex_Free(AudioLock);
++        NDS.UnregisterEventFuncs(Event_SPU);
++        throw std::bad_alloc();
++    }
+ 
+     OutputBufferReadPos = 0;
+     OutputBufferWritePos = 0;
+@@ -1086,9 +1094,14 @@
+ 
+     if (newBufferSize != OutputBufferSize)
+     {
+-        if (OutputBuffer != nullptr)
+-            free(OutputBuffer);
+-        OutputBuffer = (s16*) malloc(2 * newBufferSize * 2);
++        auto* replacement = (s16*) malloc(2 * newBufferSize * 2);
++        if (!replacement)
++        {
++            Platform::Mutex_Unlock(AudioLock);
++            throw std::bad_alloc();
++        }
++        free(OutputBuffer);
++        OutputBuffer = replacement;
+         OutputBufferSize = newBufferSize;
+     }
+ 
+--- a/src/net/Net.h
++++ b/src/net/Net.h
+@@ -31,13 +31,13 @@
+ class Net
+ {
+ public:
+-    Net() noexcept = default;
++    Net() = default;
+     Net(const Net&) = delete;
+     Net& operator=(const Net&) = delete;
+     // Not movable because of callbacks that point to this object
+     Net(Net&& other) = delete;
+     Net& operator=(Net&& other) = delete;
+-    ~Net() noexcept = default;
++    ~Net() noexcept = default;
+ 
+     void RegisterInstance(int inst);
+     void UnregisterInstance(int inst);
+--- a/src/net/PacketDispatcher.cpp
++++ b/src/net/PacketDispatcher.cpp
+@@ -44,10 +44,11 @@
+ 
+ void PacketDispatcher::registerInstance(int inst)
+ {
++    auto queue = std::make_unique<PacketQueue>();
+     Mutex_Lock(mutex);
+ 
++    packetQueues[inst] = std::move(queue);
+     instanceMask |= (1 << inst);
+-    packetQueues[inst] = std::make_unique<PacketQueue>();
+ 
+     Mutex_Unlock(mutex);
+ }

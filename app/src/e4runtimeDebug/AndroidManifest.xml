@@ -3,7 +3,7 @@
         <!-- Disposable test provider only. The system picker receives URI grants;
              no production provider, no access to any save directory. -->
         <provider android:name="dev.plump.emulator.E4NTestDocuments"
-            android:authorities="dev.plump.emulator.e4safety.testdocuments"
+            android:authorities="dev.plump.emulator.e4alloc.testdocuments"
             android:exported="true" android:grantUriPermissions="true"
             android:permission="android.permission.MANAGE_DOCUMENTS">
             <intent-filter><action android:name="android.content.action.DOCUMENTS_PROVIDER"/></intent-filter>

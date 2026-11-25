@@ -12,7 +12,7 @@ def verifiedE3BaselineSha = '14788027f3601eafd227b15fd1ce50563f134d82ba47d3746b5
 // E4A reuses the *exact* accepted E3F close-corrected binary; no new core revision.
 def verifiedE4CoreSha = verifiedE3CloseCoreSha
 // E4G: a distinct native core, never substituted into accepted E4E/production.
-def verifiedE4OCoreSha = 'e493445bf389605c7ff92bddf6debee163ac3241425f467bc86a265c5e92c4ab'
+def verifiedE4ORCoreSha = '49b428ed25528a1c67f8ade80097ba4cae217233a3da8beef98c6b77e08e4bbd'
 def verifiedE4GCoreSha = '9846373535250be9aed51256c90d8312bde597d872194d7340f7de148e0983cd'
 def verifiedE4BetaSha = 'e01a1934e49732c6266bef6b51e64ae74ae5d0d5a426d802cf311f29854823e5'
 // The old disposable installation has already completed its three-write limit.
@@ -285,8 +285,8 @@ android {
         }
         e4runtime {
             dimension 'mode'
-            applicationId 'dev.plump.emulator.e4safety'
-            versionNameSuffix '-e4o-safety'
+            applicationId 'dev.plump.emulator.e4alloc'
+            versionNameSuffix '-e4or-allocation'
             buildConfigField 'boolean', 'E4_SLICE', 'true'
             buildConfigField 'boolean', 'E4B_JOURNEY', 'true'
             buildConfigField 'boolean', 'E4C_HISTORY', 'true'
@@ -298,8 +298,8 @@ android {
             buildConfigField 'boolean', 'E4K_COORDINATED', 'true'
             buildConfigField 'boolean', 'E4L_GENERAL', 'true'
             buildConfigField 'boolean', 'E4M_RUNTIME', 'true'
-            buildConfigField 'String', 'E4_EXPECTED_PACKAGE', '"dev.plump.emulator.e4safety"'
-            buildConfigField 'String', 'E4_CORE_SHA256', '"' + verifiedE4OCoreSha + '"'
+            buildConfigField 'String', 'E4_EXPECTED_PACKAGE', '"dev.plump.emulator.e4alloc"'
+            buildConfigField 'String', 'E4_CORE_SHA256', '"' + verifiedE4ORCoreSha + '"'
             buildConfigField 'String', 'E4_BASELINE_SHA256', '"' + verifiedE3BaselineSha + '"'
             externalNativeBuild { cmake { cppFlags '-DPLUMP_E3_DLDI_TEST=1 -DPLUMP_E4H_PROVISION=1 -DPLUMP_E4M_RUNTIME=1'; arguments '-DPLUMP_E4M_RUNTIME=ON' } }
         }
@@ -369,7 +369,7 @@ android {
             assets.srcDirs = ['build/e4l-only/assets']
         }
         e4runtime {
-            jniLibs.srcDirs = ['build/e4o-core/jniLibs']
+            jniLibs.srcDirs = ['build/e4or-core/jniLibs']
             assets.srcDirs = ['build/e4m-only/assets']
         }
     }
@@ -663,10 +663,10 @@ tasks.configureEach {
 tasks.register('verifyAndStageE4MInputs') {
     dependsOn tasks.named('verifyAndStageE4GInputs')
     doLast {
-        def candidate=file('build/p4-e4o/core/libmelondsds_libretro_e4o.so')
-        def staged=file('build/e4o-core/jniLibs/arm64-v8a')
-        if (!candidate.isFile() || java.security.MessageDigest.getInstance('SHA-256').digest(candidate.bytes).encodeHex().toString()!=verifiedE4OCoreSha)
-            throw new GradleException("E4O candidate identity mismatch")
+        def candidate=file('build/p4-e4or/core/libmelondsds_libretro_e4or.so')
+        def staged=file('build/e4or-core/jniLibs/arm64-v8a')
+        if (!candidate.isFile() || java.security.MessageDigest.getInstance('SHA-256').digest(candidate.bytes).encodeHex().toString()!=verifiedE4ORCoreSha)
+            throw new GradleException("E4OR candidate identity mismatch")
         copy { from candidate; into staged; rename { 'libmelondsds_libretro.so' } }
         copy { from file('build/e4g-core/jniLibs/arm64-v8a/libmgba_libretro.so'); into staged }
         copy { from file('build/e4g-core/assets/e4-fat16-baseline.e4seed'); into file('build/e4m-only/assets') }

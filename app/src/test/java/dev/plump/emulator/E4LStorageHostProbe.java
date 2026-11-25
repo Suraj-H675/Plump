@@ -17,20 +17,25 @@ import java.util.concurrent.TimeUnit;
 public final class E4LStorageHostProbe {
     private static final long MIB=1024*1024,SIZE=128*MIB,FLOOR=2816*MIB,BUDGET=640*MIB;
     private static String CORE="55035f7f0e471e6816264eac2481c493682da2812fa724623a3b0c8a77b3373d";
-    private static boolean E4O;
+    private static boolean E4O,E4OR;
     private static Path SCOPE=Path.of("app/build/p4-e4l").toAbsolutePath().normalize();
     private static final Path SEED=Path.of("app/build/p4-e3a/baseline/dldi_sd_card.bin").toAbsolutePath();
     private static final VirtualSdGenerationStore.TransactionControl NORMAL=VirtualSdGenerationStore.NO_CANCELLATION;
 
     public static void main(String[] args)throws Exception {
         E4O=args.length==4 && args[0].equals("e4o-nested");
+        E4OR=args.length==4 && args[0].equals("e4or-nested");
+        if(E4OR) {
+            args[0]="nested";
+            CORE="80bd1ae5891c39915bfc79b5fea23ff8ff737215819e6a8e82745a47ffa1512c";
+        }
         if(E4O) {
             args[0]="nested";
             CORE="497e0a0f898f96b6458699c20f4f77eda9a42235e6e450a6fef037f59997ee40";
         }
         boolean e4n=args.length==4 && (args[0].equals("directory")||args[0].equals("nested"));
         boolean runtime=args.length==4 && (args[0].equals("paint")||e4n);
-        if(runtime) SCOPE=Path.of(E4O?"app/build/p4-e4o":e4n?"app/build/p4-e4n":"app/build/p4-e4m").toAbsolutePath().normalize();
+        if(runtime) SCOPE=Path.of(E4OR?"app/build/p4-e4or":E4O?"app/build/p4-e4o":e4n?"app/build/p4-e4n":"app/build/p4-e4m").toAbsolutePath().normalize();
         if(args.length!=4 || !(args[0].equals("example")||args[0].equals("multi")||runtime))
             throw new IllegalArgumentException("example|multi FRESH_ROOT LICENSED_ROM ORACLE_PATCHED_ROM");
         String fixture=args[0];Path root=owned(args[1]);
@@ -40,7 +45,7 @@ public final class E4LStorageHostProbe {
             if(!raw.equals(SCOPE.resolve(e4n?"roms/"+(fixture.equals("directory")?"directory.nds":"nested-64m.nds"):"roms/paint/plump_e4m_paint.nds")))
                 throw new IOException("Host workload must be locally built CC0 painter");
             long start=System.nanoTime();
-            String result=command(SCOPE.resolve(E4O?"runtime-probe":e4n?"runtime-probe-final":"runtime-probe").toString(),raw.toString(),patched.toString());
+            String result=command(SCOPE.resolve(E4OR||E4O?"runtime-probe":e4n?"runtime-probe-final":"runtime-probe").toString(),raw.toString(),patched.toString());
             if(!result.contains("ADMITTED mode=3 sram=0"))throw new IOException("Runtime admission rejected");
             System.out.println("RUNTIME_ORACLE "+ms(start)+"ms "+result);
         }
@@ -71,14 +76,14 @@ public final class E4LStorageHostProbe {
             owner.run(NORMAL,()->{
                 owner.require(2*SIZE+4*MIB);
                 return E4HProvisioning.initializeVerified(store,stageRoot,SEED,proof,rom,
-                        (dir,bytes)->run(root,fixture,dir,"cut-provision",0,"none","interrupted-provision"),
+                        (dir,bytes)->run(root,fixture,dir,E4OR?"fault-provision":"cut-provision",0,"none","interrupted-provision"),
                         n->owner.require(n+4*MIB),E4LStorageHostProbe::allocate,
                         E4LStorageHostProbe::sync,NORMAL,System.out::println);
             });
             throw new AssertionError("Interrupted provision published");
         }catch(IOException expected){
-            if(!expected.getMessage().contains("SIGKILL"))throw expected;
-            System.out.println("INTERRUPTED_PROVISION_NO_CLOSE");
+            if(!expected.getMessage().contains(E4OR?"CONTROLLED_ALLOCATION":"SIGKILL"))throw expected;
+            System.out.println(E4OR?"ALLOCATION_PROVISION_NO_HEAD":"INTERRUPTED_PROVISION_NO_CLOSE");
         }
         if(owner.run(NORMAL,store::currentForWrite)!=null)throw new IOException("Interrupted bootstrap became HEAD");
         Path abandoned;
@@ -110,6 +115,22 @@ public final class E4LStorageHostProbe {
                 E4HProvisioning.verifyResidentRom(previous.imageFile,proof);
                 return cold.openSession();
             });
+            if(E4OR && i==0) {
+                try {
+                    run(root,fixture,w.saveDirectory,"fault-session",240,"none","allocation-existing");
+                    throw new IOException("Fault session unexpectedly returned receipt");
+                } catch(IOException rejected) {
+                    if(!rejected.getMessage().contains("CONTROLLED_ALLOCATION"))throw rejected;
+                }
+                var failed=w;
+                owner.run(NORMAL,()->{cold.abort(failed);return null;});
+                if(!w.isTerminal()||!previous.imageSha256.equals(hash(previous.imageFile))||
+                        !owner.run(NORMAL,cold::currentForWrite).id.equals(previous.id))
+                    throw new IOException("Allocation failure changed existing authority");
+                System.out.println("ALLOCATION_EXISTING_HEAD_UNCHANGED");
+                w=owner.run(NORMAL,cold::openSession);
+            }
+            var opened=w;
             long open=ms(t);t=System.nanoTime();
             long[] receipt=run(root,fixture,w.saveDirectory,"sd",240,action,"session-"+i);
             long nativeMs=ms(t);t=System.nanoTime();
@@ -118,7 +139,7 @@ public final class E4LStorageHostProbe {
             // or a separately copied image, never the active or immutable image.
             if(i==0) {
                 long[] bad=receipt.clone();bad[7]++;
-                expectDenied(()->E4LNativeStorage.verifyClosed(previous.imageFile,w.imageFile,proof,bad),"internal-write");
+                expectDenied(()->E4LNativeStorage.verifyClosed(previous.imageFile,opened.imageFile,proof,bad),"internal-write");
                 Path corrupt=Files.copy(w.imageFile,root.resolve("unexplained-change.img"));
                 flip(corrupt,100000000);
                 expectDenied(()->E4LNativeStorage.verifyClosed(previous.imageFile,corrupt,proof,receipt),"unexplained-sector");
@@ -136,7 +157,8 @@ public final class E4LStorageHostProbe {
                         !=E4LNativeStorage.Disposition.UNCHANGED_AFTER_WRITES)
                     throw new IOException("Identical write classification failed");
             }
-            var result=owner.run(NORMAL,()->E4LNativeStorage.publish(cold,w,previous,proof,closed));
+            var ready=w;
+            var result=owner.run(NORMAL,()->E4LNativeStorage.publish(cold,ready,previous,proof,closed));
             if(result!=null) {
                 if(result.outcome!=VirtualSdGenerationStore.Outcome.COMMITTED||!result.cleanupResolved||
                         result.generation==null||!result.generation.imageSha256.equals(closed.imageSha)||
@@ -175,10 +197,19 @@ public final class E4LStorageHostProbe {
     private static long[] run(Path root,String fixture,Path save,String mode,int frames,String action,String label)
             throws IOException {
         Path result=Files.createDirectory(root.resolve(label)),system=Files.createDirectory(result.resolve("system"));
-        Process process=new ProcessBuilder("python3",(E4O?"tests/roms/verify-p4-e4o-native.py":fixture.equals("directory")||fixture.equals("nested")?"tests/roms/verify-p4-e4n-native.py":fixture.equals("paint")?"tests/roms/verify-p4-e4m-native.py":"tests/roms/verify-p4-e4l-native.py"),fixture,
+        ProcessBuilder pb=new ProcessBuilder("python3",(E4OR?"tests/roms/verify-p4-e4or-native.py":E4O?"tests/roms/verify-p4-e4o-native.py":fixture.equals("directory")||fixture.equals("nested")?"tests/roms/verify-p4-e4n-native.py":fixture.equals("paint")?"tests/roms/verify-p4-e4m-native.py":"tests/roms/verify-p4-e4l-native.py"),fixture,
                 save.toString(),system.toString(),result.toString(),mode,Integer.toString(frames),action)
-                .redirectErrorStream(true).redirectOutput(result.resolve("native.log").toFile()).start();
+                .redirectErrorStream(true).redirectOutput(result.resolve("native.log").toFile());
+        if(mode.startsWith("fault-"))pb.environment().put("LD_PRELOAD",SCOPE.resolve("alloc-fault.so").toString());
+        Process process=pb.start();
         try {
+            if(mode.startsWith("fault-")) {
+                if(!process.waitFor(90,TimeUnit.SECONDS)||process.exitValue()!=42||
+                        !new String(Files.readAllBytes(result.resolve("native.log")), java.nio.charset.StandardCharsets.UTF_8).contains("CONTROLLED_TRANSACTION_ALLOCATION_REJECTION")||
+                        Files.exists(result.resolve("receipt.txt")))
+                    throw new IOException("Actual allocation failure probe failed: "+result.resolve("native.log"));
+                throw new IOException("CONTROLLED_ALLOCATION native rejection without receipt");
+            }
             if(mode.equals("cut-provision")){
                 long deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(30);
                 while(process.isAlive() && System.nanoTime()<deadline &&

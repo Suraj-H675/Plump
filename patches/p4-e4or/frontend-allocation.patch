@@ -1,0 +1,754 @@
+--- a/src/libretro/buffer.cpp
++++ b/src/libretro/buffer.cpp
+@@ -22,11 +22,11 @@
+ 
+ using glm::uvec2;
+ 
+-MelonDsDs::PixelBuffer::PixelBuffer(unsigned width, unsigned height) noexcept :
++MelonDsDs::PixelBuffer::PixelBuffer(unsigned width, unsigned height) :
+     PixelBuffer(uvec2(width, height)) {
+ }
+ 
+-MelonDsDs::PixelBuffer::PixelBuffer(uvec2 size) noexcept :
++MelonDsDs::PixelBuffer::PixelBuffer(uvec2 size) :
+     size(size),
+     stride(size.x * sizeof(uint32_t)),
+     buffer(size.x * size.y, 0) {
+--- a/src/libretro/buffer.hpp
++++ b/src/libretro/buffer.hpp
+@@ -29,8 +29,8 @@
+ namespace MelonDsDs {
+     class PixelBuffer {
+     public:
+-        PixelBuffer(unsigned width, unsigned height) noexcept;
+-        explicit PixelBuffer(glm::uvec2 size) noexcept;
++        PixelBuffer(unsigned width, unsigned height);
++        explicit PixelBuffer(glm::uvec2 size);
+         PixelBuffer(const PixelBuffer&) noexcept = default;
+         PixelBuffer(PixelBuffer&&) noexcept = default;
+         PixelBuffer& operator=(const PixelBuffer&) noexcept = default;
+--- a/src/libretro/config/config.cpp
++++ b/src/libretro/config/config.cpp
+@@ -110,15 +110,15 @@
+ };
+ 
+ namespace MelonDsDs::config {
+-    static void ParseSystemOptions(CoreConfig& config) noexcept;
++    static void ParseSystemOptions(CoreConfig& config);
+     static void ParseTimeOptions(CoreConfig& config) noexcept;
+     static void ParseOsdOptions(CoreConfig& config) noexcept;
+     static void ParseJitOptions(CoreConfig& config) noexcept;
+-    static void ParseHomebrewSaveOptions(CoreConfig& config) noexcept;
+-    static void ParseDsiStorageOptions(CoreConfig& config) noexcept;
++    static void ParseHomebrewSaveOptions(CoreConfig& config);
++    static void ParseDsiStorageOptions(CoreConfig& config);
+     static void ParseFirmwareOptions(CoreConfig& config) noexcept;
+     static void ParseAudioOptions(CoreConfig& config) noexcept;
+-    static void ParseNetworkOptions(CoreConfig& config) noexcept;
++    static void ParseNetworkOptions(CoreConfig& config);
+     static void ParseScreenOptions(CoreConfig& config) noexcept;
+     static void ParseVideoOptions(CoreConfig& config) noexcept;
+ 
+@@ -149,7 +149,7 @@
+ #endif
+ }
+ 
+-void MelonDsDs::ParseConfig(CoreConfig& config) noexcept {
++void MelonDsDs::ParseConfig(CoreConfig& config) {
+     ZoneScopedN(TracyFunction);
+     config::ParseSystemOptions(config);
+     config::ParseTimeOptions(config);
+@@ -164,7 +164,7 @@
+     config::ParseVideoOptions(config);
+ }
+ 
+-static void MelonDsDs::config::ParseSystemOptions(CoreConfig& config) noexcept {
++static void MelonDsDs::config::ParseSystemOptions(CoreConfig& config) {
+     ZoneScopedN(TracyFunction);
+     using namespace MelonDsDs::config::system;
+     using retro::get_variable;
+@@ -446,7 +446,7 @@
+ #endif
+ }
+ 
+-static void MelonDsDs::config::ParseHomebrewSaveOptions(CoreConfig& config) noexcept {
++static void MelonDsDs::config::ParseHomebrewSaveOptions(CoreConfig& config) {
+     ZoneScopedN(TracyFunction);
+     using retro::get_variable;
+ 
+@@ -479,9 +479,11 @@
+ 
+     {
+         optional<string> imagePath = retro::get_save_subdir_path(DEFAULT_HOMEBREW_SDCARD_IMAGE_NAME);
++        if (!imagePath) throw std::runtime_error("Missing private storage path");
+         config.SetDldiImagePath(std::move(*imagePath));
+ 
+         optional<string> syncDir = retro::get_save_subdir_path(DEFAULT_HOMEBREW_SDCARD_DIR_NAME);
++        if (!syncDir) throw std::runtime_error("Missing private storage path");
+         config.SetDldiFolderPath(std::move(*syncDir));
+ 
+         if (path_is_valid(config.DldiImagePath().data())) {
+@@ -495,7 +497,7 @@
+     }
+ }
+ 
+-static void MelonDsDs::config::ParseDsiStorageOptions(CoreConfig& config) noexcept {
++static void MelonDsDs::config::ParseDsiStorageOptions(CoreConfig& config) {
+     ZoneScopedN(TracyFunction);
+     using retro::get_variable;
+ 
+@@ -522,9 +524,11 @@
+ 
+     {
+         optional<string> imagePath = retro::get_save_subdir_path(DEFAULT_DSI_SDCARD_IMAGE_NAME);
++        if (!imagePath) throw std::runtime_error("Missing private storage path");
+         config.SetDsiSdImagePath(std::move(*imagePath));
+ 
+         optional<string> syncDir = retro::get_save_subdir_path(DEFAULT_DSI_SDCARD_DIR_NAME);
++        if (!syncDir) throw std::runtime_error("Missing private storage path");
+         config.SetDsiSdFolderPath(std::move(*syncDir));
+ 
+ 
+@@ -676,7 +680,7 @@
+     }
+ }
+ 
+-static void MelonDsDs::config::ParseNetworkOptions(CoreConfig& config) noexcept {
++static void MelonDsDs::config::ParseNetworkOptions(CoreConfig& config) {
+     ZoneScopedN(TracyFunction);
+     using retro::get_variable;
+ 
+@@ -983,7 +987,7 @@
+ 
+ // If I make an option depend on the game (e.g. different defaults for different games),
+ // then I can have set_core_option accept a NDSHeader
+-bool MelonDsDs::RegisterCoreOptions(CoreConfig& config) noexcept {
++bool MelonDsDs::RegisterCoreOptions(CoreConfig& config) {
+     ZoneScopedN(TracyFunction);
+     using namespace MelonDsDs::config;
+ 
+@@ -1108,7 +1112,7 @@
+     // TODO: Pass in the LibPCap instance created by NetState
+     // TODO: Create a DynamicOption class, pass in instances of that
+ 
+-#ifdef HAVE_NETWORKING_DIRECT_MODE
++#if defined(HAVE_NETWORKING_DIRECT_MODE) && !defined(PLUMP_E4OR_OFFLINE_ONLY)
+     // holds on to strings used in dynamic options until we finish submitting the options to the frontend
+     // DO NOT move this into a deeper scope, or else the strings that the options point to will be destroyed
+     // ReSharper disable once CppTooWideScope
+--- a/src/libretro/config/config.hpp
++++ b/src/libretro/config/config.hpp
+@@ -59,9 +59,9 @@
+     class InputState;
+     class CoreConfig;
+ 
+-    void ParseConfig(CoreConfig& config) noexcept;
+-
+-    bool RegisterCoreOptions(CoreConfig& config) noexcept;
++    void ParseConfig(CoreConfig& config);
++
++    bool RegisterCoreOptions(CoreConfig& config);
+ 
+     using std::string;
+     using std::string_view;
+@@ -122,7 +122,7 @@
+         void SetUsernameMode(MelonDsDs::UsernameMode mode) noexcept { _usernameMode = mode; }
+ 
+         [[nodiscard]] string_view Message() const noexcept { return _message; }
+-        void SetMessage(string_view message) noexcept { _message = message; }
++        void SetMessage(string_view message) { _message = message; }
+         void SetMessage(string&& message) noexcept { _message = std::move(message); }
+ 
+         [[nodiscard]] optional<melonDS::MacAddress> MacAddress() const noexcept { return _macAddress; }
+@@ -156,7 +156,7 @@
+ 
+ #   ifdef HAVE_NETWORKING_DIRECT_MODE
+         [[nodiscard]] string_view NetworkInterface() const noexcept { return _networkInterface; }
+-        void SetNetworkInterface(string_view networkInterface) noexcept { _networkInterface = networkInterface; }
++        void SetNetworkInterface(string_view networkInterface) { _networkInterface = networkInterface; }
+         void SetNetworkInterface(string&& networkInterface) noexcept { _networkInterface = std::move(networkInterface); }
+ #   endif
+ #endif
+@@ -200,21 +200,21 @@
+         void SetDldiFolderSync(bool sync) noexcept { _dldiFolderSync = sync; }
+ 
+         [[nodiscard]] string_view DldiFolderPath() const noexcept { return _dldiFolderPath; }
+-        void SetDldiFolderPath(string_view path) noexcept { _dldiFolderPath = path; }
++        void SetDldiFolderPath(string_view path) { _dldiFolderPath = path; }
+         void SetDldiFolderPath(string&& path) noexcept { _dldiFolderPath = std::move(path); }
+ 
+         [[nodiscard]] bool DldiReadOnly() const noexcept { return _dldiReadOnly; }
+         void SetDldiReadOnly(bool readOnly) noexcept { _dldiReadOnly = readOnly; }
+ 
+         [[nodiscard]] string_view DldiImagePath() const noexcept { return _dldiImagePath; }
+-        void SetDldiImagePath(string_view path) noexcept { _dldiImagePath = path; }
++        void SetDldiImagePath(string_view path) { _dldiImagePath = path; }
+         void SetDldiImagePath(string&& path) noexcept { _dldiImagePath = std::move(path); }
+-        void SetDldiImagePath(const char* path) noexcept { _dldiImagePath = path ? path : "";}
++        void SetDldiImagePath(const char* path) { _dldiImagePath = path ? path : "";}
+ 
+         [[nodiscard]] uint64_t DldiImageSize() const noexcept { return _dldiImageSize; }
+         void SetDldiImageSize(uint64_t size) noexcept { _dldiImageSize = size; }
+ 
+-        [[nodiscard]] optional<melonDS::FATStorageArgs> DldiSdCardArgs() const noexcept {
++        [[nodiscard]] optional<melonDS::FATStorageArgs> DldiSdCardArgs() const {
+             return _dldiEnable ? std::make_optional(melonDS::FATStorageArgs {
+                 .Filename = _dldiImagePath,
+                 .Size = _dldiImageSize,
+@@ -230,14 +230,14 @@
+         void SetDsiSdFolderSync(bool sync) noexcept { _dsiSdFolderSync = sync; }
+ 
+         [[nodiscard]] string_view DsiSdFolderPath() const noexcept { return _dsiSdFolderPath; }
+-        void SetDsiSdFolderPath(string_view path) noexcept { _dsiSdFolderPath = path; }
++        void SetDsiSdFolderPath(string_view path) { _dsiSdFolderPath = path; }
+         void SetDsiSdFolderPath(string&& path) noexcept { _dsiSdFolderPath = std::move(path); }
+ 
+         [[nodiscard]] bool DsiSdReadOnly() const noexcept { return _dsiSdReadOnly; }
+         void SetDsiSdReadOnly(bool readOnly) noexcept { _dsiSdReadOnly = readOnly; }
+ 
+         [[nodiscard]] string_view DsiSdImagePath() const noexcept { return _dsiSdImagePath; }
+-        void SetDsiSdImagePath(string_view path) noexcept { _dsiSdImagePath = path; }
++        void SetDsiSdImagePath(string_view path) { _dsiSdImagePath = path; }
+         void SetDsiSdImagePath(string&& path) noexcept { _dsiSdImagePath = std::move(path); }
+ 
+         [[nodiscard]] uint64_t DsiSdImageSize() const noexcept { return _dsiSdImageSize; }
+@@ -335,15 +335,15 @@
+         }
+ 
+         [[nodiscard]] string_view FirmwarePath() const noexcept { return _firmwarePath; }
+-        void SetFirmwarePath(string_view firmwarePath) noexcept { _firmwarePath = firmwarePath; }
++        void SetFirmwarePath(string_view firmwarePath) { _firmwarePath = firmwarePath; }
+         void SetFirmwarePath(string&& firmwarePath) noexcept { _firmwarePath = std::move(firmwarePath); }
+ 
+         [[nodiscard]] string_view DsiFirmwarePath() const noexcept { return _dsiFirmwarePath; }
+-        void SetDsiFirmwarePath(string_view dsiFirmwarePath) noexcept { _dsiFirmwarePath = dsiFirmwarePath; }
++        void SetDsiFirmwarePath(string_view dsiFirmwarePath) { _dsiFirmwarePath = dsiFirmwarePath; }
+         void SetDsiFirmwarePath(string&& dsiFirmwarePath) noexcept { _dsiFirmwarePath = std::move(dsiFirmwarePath); }
+ 
+         [[nodiscard]] string_view DsiNandPath() const noexcept { return _dsiNandPath; }
+-        void SetDsiNandPath(string_view dsiNandPath) noexcept { _dsiNandPath = dsiNandPath; }
++        void SetDsiNandPath(string_view dsiNandPath) { _dsiNandPath = dsiNandPath; }
+         void SetDsiNandPath(string&& dsiNandPath) noexcept { _dsiNandPath = std::move(dsiNandPath); }
+ 
+         [[nodiscard]] const std::vector<std::string>& DiscoveredDsiNandPaths() const noexcept { return _discoveredDsiNandPaths; }
+--- a/src/libretro/config/console.cpp
++++ b/src/libretro/config/console.cpp
+@@ -101,11 +101,11 @@
+     static optional<Firmware> LoadFirmware(const string& firmwarePath) noexcept;
+     static bool LoadBios(const string_view& name, BiosType type, std::span<uint8_t> buffer) noexcept;
+     static void CustomizeFirmware(const CoreConfig& config, Firmware& firmware);
+-    static std::optional<std::string> GetUsername(UsernameMode mode) noexcept;
++    static std::optional<std::string> GetUsername(UsernameMode mode);
+     static NANDImage LoadNANDImage(const string& nandPath, const uint8_t* es_keyY);
+     static void CustomizeNAND(const CoreConfig& config, NANDMount& mount, const NDSHeader* header, string_view nandName);
+     static optional<melonDS::FATStorage> LoadDSiSDCardImage(const CoreConfig& config) noexcept;
+-    static std::optional<std::u16string> ConvertUsername(string_view str) noexcept;
++    static std::optional<std::u16string> ConvertUsername(string_view str);
+ 
+     static constexpr Firmware::Language GetFirmwareLanguage(retro_language language) noexcept {
+         switch (language) {
+@@ -1342,7 +1342,7 @@
+     firmware.UpdateChecksums();
+ }
+ 
+-static std::optional<std::string> MelonDsDs::GetUsername(UsernameMode mode) noexcept {
++static std::optional<std::string> MelonDsDs::GetUsername(UsernameMode mode) {
+     ZoneScopedN(TracyFunction);
+     using namespace config;
+ 
+@@ -1373,7 +1373,7 @@
+     return nullopt;
+ }
+ 
+-static std::optional<std::u16string> MelonDsDs::ConvertUsername(string_view str) noexcept {
++static std::optional<std::u16string> MelonDsDs::ConvertUsername(string_view str) {
+     ZoneScopedN(TracyFunction);
+     std::wstring_convert<std::codecvt_utf8<char16_t>, char16_t> converter {};
+     try {
+--- a/src/libretro/core/core.cpp
++++ b/src/libretro/core/core.cpp
+@@ -127,6 +127,7 @@
+ }
+ 
+ void MelonDsDs::CoreState::UnloadGame() noexcept {
++    _loadCompleted = false;
+     // Just in case the frontend forgets to stop the rumbling
+     _inputState.StopRumble();
+ 
+@@ -417,7 +418,7 @@
+     return true;
+ }
+ 
+-bool MelonDsDs::CoreState::InitErrorScreen(const config_exception& e) noexcept {
++bool MelonDsDs::CoreState::InitErrorScreen(const config_exception& e) {
+     ZoneScopedN(TracyFunction);
+     retro_assert(_messageScreen == nullptr);
+     if (getenv("MELONDSDS_SKIP_ERROR_SCREEN")) {
+@@ -596,7 +597,7 @@
+     retro::info("Started emulated console");
+ }
+ 
+-void MelonDsDs::CoreState::InitFlushFirmwareTask() noexcept
++void MelonDsDs::CoreState::InitFlushFirmwareTask()
+ {
+     retro_assert(Console != nullptr);
+     string_view firmwareName = Config.FirmwarePath(static_cast<ConsoleType>(Console->ConsoleType));
+@@ -616,7 +617,7 @@
+     _renderState.ContextDestroyed(Console.get());
+ }
+ 
+-bool MelonDsDs::CoreState::LoadGame(unsigned type, std::span<const retro_game_info> game) noexcept try {
++bool MelonDsDs::CoreState::LoadGame(unsigned type, std::span<const retro_game_info> game) try {
+     ZoneScopedN(TracyFunction);
+ 
+     InitContent(type, game);
+@@ -696,6 +697,7 @@
+         StartConsole();
+     }
+ 
++    _loadCompleted = true;
+     return true;
+ }
+ catch (const std::bad_alloc&) {
+@@ -786,7 +788,7 @@
+     }
+ }
+ 
+-void MelonDsDs::CoreState::ApplyConfig(const CoreConfig& config) noexcept {
++void MelonDsDs::CoreState::ApplyConfig(const CoreConfig& config) {
+     ZoneScopedN(TracyFunction);
+     MicInputMode oldMicInputMode = config.MicInputMode();
+ 
+--- a/src/libretro/core/core.hpp
++++ b/src/libretro/core/core.hpp
+@@ -64,7 +64,7 @@
+ 
+     class CoreState {
+     public:
+-        CoreState() noexcept = default;
++        CoreState() = default;
+         ~CoreState() noexcept;
+         CoreState(const CoreState&) = delete;
+         CoreState& operator=(const CoreState&) = delete;
+@@ -81,7 +81,7 @@
+         bool Unserialize(std::span<const std::byte> data) noexcept;
+         void CheatReset() noexcept;
+         void CheatSet(unsigned index, bool enabled, std::string_view code) noexcept;
+-        bool LoadGame(unsigned type, std::span<const retro_game_info> game) noexcept;
++        bool LoadGame(unsigned type, std::span<const retro_game_info> game);
+         void UnloadGame() noexcept;
+         std::byte* GetMemoryData(unsigned id) noexcept;
+         size_t GetMemorySize(unsigned id) const noexcept;
+@@ -111,7 +111,7 @@
+         const ScreenLayoutData& GetScreenLayoutData() const noexcept { return _screenLayout; }
+     private:
+         static constexpr auto REGEX_OPTIONS = std::regex_constants::ECMAScript | std::regex_constants::optimize;
+-        [[gnu::cold]] void ApplyConfig(const CoreConfig& config) noexcept;
++        [[gnu::cold]] void ApplyConfig(const CoreConfig& config);
+ 
+         /// Tells the frontend about a change to our video output that \c SET_GEOMETRY can't express:
+         /// a new maximum size (i.e. a new internal resolution),
+@@ -147,19 +147,19 @@
+             int type
+         ) noexcept;
+         [[gnu::hot]] static void RenderAudio(melonDS::NDS& nds) noexcept;
+-        [[gnu::cold]] bool InitErrorScreen(const config_exception& e) noexcept;
++        [[gnu::cold]] bool InitErrorScreen(const config_exception& e);
+         [[gnu::cold]] void RenderErrorScreen() noexcept;
+         [[gnu::cold]] void InitContent(unsigned type, std::span<const retro_game_info> game);
+ 
+         const melonDS::AdapterData* SelectNetworkInterface(std::span<const melonDS::AdapterData> adapters) const noexcept;
+ 
+         [[gnu::cold]] retro::task::TaskSpec ShaderCompileTask() noexcept;
+-        retro::task::TaskSpec PowerStatusUpdateTask() noexcept;
+-        retro::task::TaskSpec OnScreenDisplayTask() noexcept;
++        retro::task::TaskSpec PowerStatusUpdateTask();
++        retro::task::TaskSpec OnScreenDisplayTask();
+         retro::task::TaskSpec FlushGbaSramTask() noexcept;
+         void FlushGbaSram(const retro::GameInfo& gbaSaveInfo) noexcept;
+-        retro::task::TaskSpec FlushFirmwareTask(string_view firmwareName) noexcept;
+-        void InitFlushFirmwareTask() noexcept;
++        retro::task::TaskSpec FlushFirmwareTask(string_view firmwareName);
++        void InitFlushFirmwareTask();
+         void FlushFirmware(string_view firmwarePath, string_view wfcSettingsPath) noexcept;
+         [[gnu::cold]] void InitNdsSave(const NdsCart &nds_cart);
+ 
+@@ -188,6 +188,7 @@
+         // This object is meant to be stored in a placement-new'd byte array,
+         // so having this flag lets us detect if the core has been initialized
+         // regardless of the state of the underlying resources
++        bool _loadCompleted = false;
+         const bool _initialized = true;
+         bool _ndsSramInstalled = false;
+         bool _deferredInitializationPending = false;
+--- a/src/libretro/core/tasks.cpp
++++ b/src/libretro/core/tasks.cpp
+@@ -143,7 +143,7 @@
+     retro::set_message(message);
+ }
+ 
+-retro::task::TaskSpec MelonDsDs::CoreState::PowerStatusUpdateTask() noexcept {
++retro::task::TaskSpec MelonDsDs::CoreState::PowerStatusUpdateTask() {
+     ZoneScopedN(TracyFunction);
+     retro::task::TaskSpec updatePowerStatus(
+         [this, timeToPowerStatusUpdate=0](retro::task::TaskHandle& task) mutable noexcept {
+@@ -337,7 +337,7 @@
+ }
+ 
+ 
+-retro::task::TaskSpec MelonDsDs::CoreState::FlushFirmwareTask(string_view firmwareName) noexcept {
++retro::task::TaskSpec MelonDsDs::CoreState::FlushFirmwareTask(string_view firmwareName) {
+     ZoneScopedN(TracyFunction);
+     optional<string> firmwarePath = retro::get_system_path(firmwareName);
+     if (!firmwarePath) {
+@@ -365,7 +365,7 @@
+         },
+         nullptr,
+         [this, path=*firmwarePath, wfcSettingsPath=*wfcSettingsPath](retro::task::TaskHandle&) noexcept {
+-            FlushFirmware(path, wfcSettingsPath);
++            if (_loadCompleted) FlushFirmware(path, wfcSettingsPath);
+             _timeToFirmwareFlush = nullopt;
+         },
+         retro::task::ASAP,
+@@ -375,7 +375,7 @@
+ 
+ #pragma clang diagnostic push
+ #pragma ide diagnostic ignored "readability-function-cognitive-complexity"
+-retro::task::TaskSpec MelonDsDs::CoreState::OnScreenDisplayTask() noexcept {
++retro::task::TaskSpec MelonDsDs::CoreState::OnScreenDisplayTask() {
+     ZoneScopedN(TracyFunction);
+     return retro::task::TaskSpec(
+         [this](retro::task::TaskHandle&) noexcept {
+--- a/src/libretro/environment.cpp
++++ b/src/libretro/environment.cpp
+@@ -333,11 +333,11 @@
+ }
+ #endif
+ 
+-void retro::fmt_log(retro_log_level level, fmt::string_view fmt, fmt::format_args args) noexcept {
++void retro::fmt_log(retro_log_level level, fmt::string_view fmt, fmt::format_args args) noexcept try {
+     fmt::basic_memory_buffer<char, 1024> buffer;
+     fmt::vformat_to(std::back_inserter(buffer), fmt, args);
+ 
+-    if (buffer[buffer.size() - 1] != '\n')
++    if (buffer.size() == 0 || buffer[buffer.size() - 1] != '\n')
+         // If the string doesn't end with a newline...
+         buffer.push_back('\n');
+ 
+@@ -354,7 +354,7 @@
+     } else {
+         fprintf(stderr, "%s\n", buffer.data());
+     }
+-}
++} catch (...) { /* Logging must not terminate loading or unwinding. */ }
+ 
+ void retro_vlog(enum retro_log_level level, const char* fmt, va_list va) {
+     retro::vlog(level, fmt, va);
+@@ -404,7 +404,7 @@
+     return set_message(message_ext);
+ }
+ 
+-bool retro::fmt_message(retro_log_level level, fmt::string_view format, fmt::format_args arg) noexcept {
++bool retro::fmt_message(retro_log_level level, fmt::string_view format, fmt::format_args arg) noexcept try {
+     string message = fmt::vformat(format, arg);
+     struct retro_message_ext message_ext {
+         .msg = message.c_str(),
+@@ -417,7 +417,7 @@
+     };
+ 
+     return set_message(message_ext);
+-}
++} catch (...) { return false; }
+ 
+ bool retro::set_warn_message(const char* message, unsigned duration) {
+     if (message == nullptr) {
+@@ -632,7 +632,7 @@
+     return _saveSubdirLength ? std::make_optional<string_view>(_saveSubdir, _saveSubdirLength) : nullopt;
+ }
+ 
+-optional<string> retro::get_save_subdir_path(std::string_view name) noexcept {
++optional<string> retro::get_save_subdir_path(std::string_view name) {
+     ZoneScopedN(TracyFunction);
+ 
+     optional<string_view> savedir = get_save_directory();
+@@ -659,7 +659,7 @@
+     return _sysSubdirLength ? std::make_optional<string_view>(_sysSubdir, _sysSubdirLength) : nullopt;
+ }
+ 
+-optional<string> retro::get_system_subdir_path(std::string_view name) noexcept {
++optional<string> retro::get_system_subdir_path(std::string_view name) {
+     ZoneScopedN(TracyFunction);
+     optional<string_view> sysdir = get_system_directory();
+     if (!sysdir)
+@@ -677,7 +677,7 @@
+     return get_system_path(string_view(path, pathLength));
+ }
+ 
+-optional<string> retro::get_save_path(string_view name) noexcept {
++optional<string> retro::get_save_path(string_view name) {
+     ZoneScopedN(TracyFunction);
+     optional<string_view> savedir = retro::get_save_directory();
+     if (!savedir) {
+@@ -697,7 +697,7 @@
+     return string(fullpath);
+ }
+ 
+-optional<string> retro::get_system_path(string_view name) noexcept {
++optional<string> retro::get_system_path(string_view name) {
+     ZoneScopedN(TracyFunction);
+     optional<string_view> sysdir = retro::get_system_directory();
+     if (!sysdir) {
+--- a/src/libretro/environment.hpp
++++ b/src/libretro/environment.hpp
+@@ -129,13 +129,13 @@
+ 
+     std::optional<std::string_view> get_save_directory() noexcept;
+     std::optional<std::string_view> get_save_subdirectory() noexcept;
+-    std::optional<std::string> get_save_path(std::string_view name) noexcept;
+-    std::optional<std::string> get_save_subdir_path(std::string_view name) noexcept;
++    std::optional<std::string> get_save_path(std::string_view name);
++    std::optional<std::string> get_save_subdir_path(std::string_view name);
+ 
+     std::optional<std::string_view> get_system_directory() noexcept;
+     std::optional<std::string_view> get_system_subdirectory() noexcept;
+-    std::optional<std::string> get_system_path(std::string_view name) noexcept;
+-    std::optional<std::string> get_system_subdir_path(std::string_view name) noexcept;
++    std::optional<std::string> get_system_path(std::string_view name);
++    std::optional<std::string> get_system_subdir_path(std::string_view name);
+ 
+     namespace env {
+         void init() noexcept;
+--- a/src/libretro/libretro.cpp
++++ b/src/libretro/libretro.cpp
+@@ -61,9 +61,10 @@
+     // Aligned with CoreState to prevent undefined behavior
+     alignas(CoreState) static std::array<std::byte, sizeof(CoreState)> CoreStateBuffer;
+     CoreState& Core = *reinterpret_cast<CoreState*>(CoreStateBuffer.data());
+-}
+-
+-PUBLIC_SYMBOL void retro_init(void) {
++    static bool CoreConstructed = false;
++}
++
++PUBLIC_SYMBOL void retro_init(void) try {
+ #ifdef HAVE_TRACY
+     tracy::StartupProfiler();
+ #endif
+@@ -78,10 +79,16 @@
+ 
+     memset(MelonDsDs::CoreStateBuffer.data(), 0, MelonDsDs::CoreStateBuffer.size());
+     new(&MelonDsDs::CoreStateBuffer) MelonDsDs::CoreState(); // placement-new the CoreState
++    MelonDsDs::CoreConstructed = true;
+     retro_assert(MelonDsDs::Core.IsInitialized());
++} catch (...) {
++    // No CoreState destructor if placement construction failed.
++    retro::task::deinit();
++    retro::env::deinit();
+ }
+ 
+ PUBLIC_SYMBOL bool retro_load_game(const struct retro_game_info *info) try {
++    if (!MelonDsDs::CoreConstructed) return false;
+     ZoneScopedN(TracyFunction);
+     if (info) {
+         ZoneText(info->path, strlen(info->path));
+@@ -120,6 +127,7 @@
+ }
+ 
+ PUBLIC_SYMBOL void retro_unload_game(void) {
++    if (!MelonDsDs::CoreConstructed) return;
+     ZoneScopedN(TracyFunction);
+     using MelonDsDs::Core;
+     retro::debug("retro_unload_game()");
+@@ -139,6 +147,7 @@
+ }
+ 
+ PUBLIC_SYMBOL bool retro_load_game_special(unsigned type, const struct retro_game_info *info, size_t num) try {
++    if (!MelonDsDs::CoreConstructed) return false;
+     ZoneScopedN(TracyFunction);
+     retro::debug("retro_load_game_special({}, {}, {})", MelonDsDs::get_game_type_name(type), fmt::ptr(info), num);
+ 
+@@ -149,6 +158,8 @@
+ // It might be keeping the library around for debugging purposes,
+ // or it might just be buggy.
+ PUBLIC_SYMBOL void retro_deinit(void) {
++    if (!MelonDsDs::CoreConstructed) return;
++    MelonDsDs::CoreConstructed = false;
+     { // Scoped so that we can capture one last scope before shutting down the profiler
+         ZoneScopedN(TracyFunction);
+         retro::debug("retro_deinit()");
+--- a/src/libretro/net/net.cpp
++++ b/src/libretro/net/net.cpp
+@@ -102,7 +102,7 @@
+ #endif
+ 
+ MelonDsDs::NetState::NetState()
+-#ifdef HAVE_NETWORKING_DIRECT_MODE
++#if defined(HAVE_NETWORKING_DIRECT_MODE) && !defined(PLUMP_E4OR_OFFLINE_ONLY)
+     : _pcap(melonDS::LibPCap::New())
+ #endif
+ {
+--- a/src/libretro/render/render.cpp
++++ b/src/libretro/render/render.cpp
+@@ -104,7 +104,7 @@
+ #endif
+ }
+ 
+-void MelonDsDs::RenderStateWrapper::Apply(const CoreConfig& config, melonDS::NDS* nds) noexcept {
++void MelonDsDs::RenderStateWrapper::Apply(const CoreConfig& config, melonDS::NDS* nds) {
+     SetRenderer(config, nds);
+ }
+ 
+@@ -189,7 +189,7 @@
+     retro_assert(_renderState != nullptr);
+ }
+ 
+-void MelonDsDs::RenderStateWrapper::UpdateRenderer(const CoreConfig& config, melonDS::NDS& nds) noexcept {
++void MelonDsDs::RenderStateWrapper::UpdateRenderer(const CoreConfig& config, melonDS::NDS& nds) {
+     assert(_renderState != nullptr);
+ 
+     if (dynamic_cast<SoftwareRenderState*>(_renderState.get())) {
+--- a/src/libretro/render/render.hpp
++++ b/src/libretro/render/render.hpp
+@@ -92,8 +92,8 @@
+         /// Installs the render state that \c config asks for.
+         /// \param nds The console whose renderer should give up the frontend's OpenGL context
+         /// if this switches away from OpenGL, or \c nullptr if there isn't one yet.
+-        void Apply(const CoreConfig& config, melonDS::NDS* nds) noexcept;
+-        [[gnu::cold]] void UpdateRenderer(const CoreConfig& config, melonDS::NDS& nds) noexcept;
++        void Apply(const CoreConfig& config, melonDS::NDS* nds);
++        [[gnu::cold]] void UpdateRenderer(const CoreConfig& config, melonDS::NDS& nds);
+         void ContextReset(melonDS::NDS& nds, const CoreConfig& config);
+         /// \param nds The console whose renderer should release its OpenGL objects
+         /// while the context that made them is still current,
+--- a/src/libretro/render/software.cpp
++++ b/src/libretro/render/software.cpp
+@@ -37,8 +37,8 @@
+ using glm::uvec2;
+ using std::span;
+ 
+-MelonDsDs::SoftwareRenderState::SoftwareRenderState(const CoreConfig& config) noexcept :
+-    buffer(1, 1),
++MelonDsDs::SoftwareRenderState::SoftwareRenderState(const CoreConfig& config) :
++    buffer(NDS_SCREEN_WIDTH, 2 * NDS_SCREEN_HEIGHT),
+     hybridBuffer(1, 1),
+     hybridScaler(
+         SCALER_FMT_ARGB8888,
+--- a/src/libretro/render/software.hpp
++++ b/src/libretro/render/software.hpp
+@@ -37,7 +37,7 @@
+ 
+     class SoftwareRenderState final : public RenderState {
+     public:
+-        SoftwareRenderState(const CoreConfig& config) noexcept;
++        SoftwareRenderState(const CoreConfig& config);
+         bool Ready() const noexcept override { return true; }
+         void Render(
+             melonDS::NDS& nds,
+--- a/src/libretro/retro/dirent.cpp
++++ b/src/libretro/retro/dirent.cpp
+@@ -24,13 +24,13 @@
+ 
+ #include "tracy.hpp"
+ 
+-retro::dirent_tree retro::readdir(const std::string &path, bool hidden) noexcept {
++retro::dirent_tree retro::readdir(const std::string &path, bool hidden) {
+     ZoneScopedN(TracyFunction);
+     ZoneText(path.c_str(), path.size());
+     return dirent_tree(path, hidden);
+ }
+ 
+-retro::dirent_tree::dirent_tree(const std::string &path, bool hidden) noexcept: originalPath(path) {
++retro::dirent_tree::dirent_tree(const std::string &path, bool hidden): originalPath(path) {
+     ZoneScopedN(TracyFunction);
+     ZoneText(path.c_str(), path.size());
+     dir = retro_opendir_include_hidden(path.c_str(), hidden);
+--- a/src/libretro/retro/dirent.hpp
++++ b/src/libretro/retro/dirent.hpp
+@@ -75,7 +75,7 @@
+         dirent_iterator begin() noexcept;
+         dirent_iterator end() const noexcept;
+     private:
+-        dirent_tree(const std::string& path, bool hidden) noexcept;
++        dirent_tree(const std::string& path, bool hidden);
+         dirent_tree(const dirent_tree&) = delete;
+         dirent_tree(dirent_tree&&) = delete;
+         dirent_tree& operator=(const dirent_tree&) = delete;
+@@ -83,10 +83,10 @@
+ 
+         RDIR* dir;
+         std::string originalPath;
+-        friend dirent_tree readdir(const std::string& path, bool hidden) noexcept;
++        friend dirent_tree readdir(const std::string& path, bool hidden);
+     };
+ 
+-    dirent_tree readdir(const std::string& path, bool hidden) noexcept;
++    dirent_tree readdir(const std::string& path, bool hidden);
+ }
+ 
+ #endif //MELONDS_DS_DIRENT_HPP
+--- a/src/libretro/retro/task_queue.cpp
++++ b/src/libretro/retro/task_queue.cpp
+@@ -191,12 +191,21 @@
+     _task->handler = TaskHandlerWrapper;
+     _task->callback = callback ? &TaskCallbackWrapper : nullptr;
+     _task->cleanup = TaskCleanupWrapper;
+-    _task->user_data = new TaskFunctions {
+-        .handler = handler,
+-        .callback = callback,
+-        .cleanup = cleanup,
+-    };
+-    _task->title = title.empty() ? nullptr : strdup(title.c_str()); // the task queue will free this string later
++    try {
++        _task->user_data = new TaskFunctions {
++            .handler = handler,
++            .callback = callback,
++            .cleanup = cleanup,
++        };
++        _task->title = title.empty() ? nullptr : strdup(title.c_str());
++        if (!title.empty() && !_task->title) throw std::bad_alloc();
++    } catch (...) {
++        // A not-yet-queued task must not run its cleanup callback.
++        delete static_cast<TaskFunctions*>(_task->user_data);
++        free(_task);
++        _task = nullptr;
++        throw;
++    } // the task queue will free this string later
+ }
+ 
+ retro::task::TaskSpec::~TaskSpec() noexcept {
+--- a/src/libretro/config/constants.cpp
++++ b/src/libretro/config/constants.cpp
+@@ -179,7 +179,7 @@
+ // and 5 colons (:) for separators
+ constexpr int MacAddressStringSize = 2*6 + 5;
+ 
+-std::optional<melonDS::MacAddress> MelonDsDs::config::ParseMacAddressFile(const retro::dirent &file) noexcept {
++std::optional<melonDS::MacAddress> MelonDsDs::config::ParseMacAddressFile(const retro::dirent &file) {
+     ZoneScopedN(TracyFunction);
+     ZoneText(file.path, strnlen(file.path, sizeof(file.path)));
+     retro::debug("Reading file {}", file.path);
+@@ -218,7 +218,10 @@
+     return ret;
+ }
+ 
+-std::optional<melonDS::MacAddress> MelonDsDs::config::ParseMacAddress(std::string_view s) noexcept {
++std::optional<melonDS::MacAddress> MelonDsDs::config::ParseMacAddress(std::string_view s) {
++    // The existing grammar requires exactly six two-digit octets and five separators.
++    // In particular the absent frontend option needs no regex construction.
++    if (s.size() != 17) return std::nullopt;
+     // This would be 5 lines if scanf worked on string_view
+     melonDS::MacAddress ret;
+     const static std::regex pattern{"^([[:xdigit:]]{2})[:-]([[:xdigit:]]{2})[:-]([[:xdigit:]]{2})[:-]([[:xdigit:]]{2})[:-]([[:xdigit:]]{2})[:-]([[:xdigit:]]{2})$", std::regex_constants::extended};
+--- a/src/libretro/config/constants.hpp
++++ b/src/libretro/config/constants.hpp
+@@ -289,8 +289,8 @@
+ 
+     bool IsDsiNandImage(const retro::dirent &file) noexcept;
+     bool IsFirmwareImage(const retro::dirent &file, melonDS::Firmware::FirmwareHeader& header) noexcept;
+-    std::optional<melonDS::MacAddress> ParseMacAddressFile(const retro::dirent &file) noexcept;
+-    std::optional<melonDS::MacAddress> ParseMacAddress(std::string_view s) noexcept;
++    std::optional<melonDS::MacAddress> ParseMacAddressFile(const retro::dirent &file);
++    std::optional<melonDS::MacAddress> ParseMacAddress(std::string_view s);
+     std::string PrintMacAddress(const melonDS::MacAddress &address) noexcept;
+ 
+     // Source: https://github.com/DS-Homebrew/TWiLightMenu/blob/a836b7d30b3582d57af848dde2277ded9dfe3a50/romsel_r4theme/arm9/source/graphics/uvcoord_small_font.h#L451-L461

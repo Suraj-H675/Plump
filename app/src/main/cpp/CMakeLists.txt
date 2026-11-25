@@ -8,19 +8,19 @@ target_compile_features(plump_ds_host PRIVATE cxx_std_17)
 target_link_libraries(plump_ds_host PRIVATE android log dl)
 
 if(PLUMP_E4M_RUNTIME)
-    set(PINNED_MELONDS "${CMAKE_CURRENT_SOURCE_DIR}/../../../build/p4-e4o/core/deps/melonds-src/src")
-    set(PINNED_CORE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../build/p4-e4o/core/proof-link")
+    set(PINNED_MELONDS "${CMAKE_CURRENT_SOURCE_DIR}/../../../build/p4-e4or/core/deps/melonds-src/src")
+    set(PINNED_CORE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../build/p4-e4or/core/proof-link")
     set(PINNED_CORE "${PINNED_CORE_DIR}/libmelondsds_libretro.so")
     file(SHA256 "${PINNED_CORE}" PINNED_HASH)
-    if(NOT PINNED_HASH STREQUAL "e493445bf389605c7ff92bddf6debee163ac3241425f467bc86a265c5e92c4ab")
+    if(NOT PINNED_HASH STREQUAL "49b428ed25528a1c67f8ade80097ba4cae217233a3da8beef98c6b77e08e4bbd")
         message(FATAL_ERROR "Runtime proof requires exact accepted ARM64 core")
     endif()
     # This adapter crosses C++ ABI boundaries, unlike the ordinary Libretro host.
     # Pin every upstream header in its actual compiler dependency closure.
     set(PINNED_HEADERS
         "FATIO.h=3e99d3226a6801feef3807cef496256b1831f1ca3fee8324a365ddb17a585bfb"
-        "FATStorage.h=6c0ba4b03338d0fc54023a3c48d78b6839a1debaf4260449cfd8b75cf7d321c7"
-        "NDSCart.h=2939c0e51d3c394730d307c5b9b08c508f93a87461333b13df4ec6c202ace782"
+        "FATStorage.h=34e41c6a0c62cf2660935edd939b5b1bc6558c0587ef5955bdb1e997a67990a6"
+        "NDSCart.h=b27be18f96aaae58642a91df9f9c4e490d3bf3b79c56b1c107b8ae946cbee63d"
         "NDSCart/CartCommon.h=63799468c3afdb586a356bc7ba603cf3c87df4080ca4b0888a7e62af7c797e10"
         "NDSCart/CartSD.h=f6b4c7830080eb8e86c44f8dca51fa45c03e6a8fb3930543614e5061e8aebbdf"
         "NDSCart/melonDLDI.h=38e23bdfb91db7528be9759fe768ff7bb00f4676c21a1cf34b199a333cbeb712"

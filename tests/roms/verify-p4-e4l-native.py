@@ -42,7 +42,7 @@ def owned(raw, build=BUILD):
         raise ValueError("Only owned nonsymlink E4L build paths allowed")
     return p
 
-def main(argv=None, *, build=BUILD, fixtures=FIXTURES, schedule=None, sram_in=None, sram_out=False, rewind=False, failure_probe=None):
+def main(argv=None, *, build=BUILD, fixtures=FIXTURES, schedule=None, sram_in=None, sram_out=False, rewind=False, failure_probe=None, init_probe=None, retired_probe=None):
     argv=sys.argv if argv is None else argv
     if len(argv)!=8: raise SystemExit("FIXTURE SAVE SYSTEM RESULT plain|sd|provision|cut-provision FRAMES none|write|rewrite")
     fixture, save, system, result, mode, frames, action=argv[1:]
@@ -148,7 +148,9 @@ def main(argv=None, *, build=BUILD, fixtures=FIXTURES, schedule=None, sram_in=No
     data=ct.create_string_buffer(rom.read_bytes())
     info=GameInfo(b"plump-local.nds",ct.cast(data,ct.c_void_p),len(data)-1,None)
     loaded=False;fields=None
-    t=time.monotonic_ns();core.retro_init()
+    t=time.monotonic_ns()
+    if init_probe is None:core.retro_init()
+    else:init_probe(core,info)
     try:
         if failure_probe is not None:
             failure_probe(core, info)
@@ -156,6 +158,7 @@ def main(argv=None, *, build=BUILD, fixtures=FIXTURES, schedule=None, sram_in=No
             # callback re-registration, as in the actual JNI reset path.
             core.retro_unload_game()
             core.retro_deinit()
+            if retired_probe is not None:retired_probe(core)
             bind()
             core.retro_init()
         loaded=bool(core.retro_load_game(ct.byref(info)))
