@@ -55,8 +55,15 @@ def write_fresh(path,data):
 def response(value):
     print("E4P_RESPONSE "+value,flush=True)
 def main():
-    if len(sys.argv)!=4:raise ValueError("SAVE SYSTEM RESULT")
-    save,system,result=(owned(p) for p in sys.argv[1:])
+    global BUILD,ROM,ROM_SHA
+    if len(sys.argv) not in (4,5):raise ValueError("SAVE SYSTEM RESULT [alpha|beta]")
+    if len(sys.argv)==5:
+        BUILD=ROOT/"app/build/p4-e4q"
+        variant=sys.argv[4]
+        assert variant in ("alpha","beta")
+        ROM="app/build/p4-e4q/roms/"+variant+".nds"
+        if variant=="beta":ROM_SHA="208b0e263da0c6820175b871c39bdcb2e331390cf5725a821218b8f0d03d1a02"
+    save,system,result=(owned(p) for p in sys.argv[1:4])
     def session(core,run):
         response("READY")
         for line in sys.stdin:

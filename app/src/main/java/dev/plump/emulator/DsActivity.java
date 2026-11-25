@@ -74,8 +74,12 @@ public final class DsActivity extends Activity {
         final byte[] rom;
         final E4MAdmission admission;
         final boolean paused;
+        final String checkpointId;
         RuntimeResume(byte[] rom,E4MAdmission admission,boolean paused) {
-            this.rom=rom;this.admission=admission;this.paused=paused;
+            this(rom,admission,paused,null);
+        }
+        RuntimeResume(byte[] rom,E4MAdmission admission,boolean paused,String checkpointId) {
+            this.rom=rom;this.admission=admission;this.paused=paused;this.checkpointId=checkpointId;
         }
     }
     private static final RuntimeHostHandoff<RuntimeResume> RUNTIME_HANDOFF=new RuntimeHostHandoff<>();
@@ -88,9 +92,12 @@ public final class DsActivity extends Activity {
             E4JourneyEvidence.record(DsActivity.this,"E4O_HANDOFF_ATTACHED ready="+coreReady+" restore="+(snapshot!=null));
             if(coreReady && snapshot!=null) {
                 runtimeRestore=snapshot;
-                message("Reopening verified native progress — machine frame is not preserved");
+                message("Reopening verified progress after safe Activity retirement");
                 startRuntimeOpen(snapshot.rom,snapshot.admission,snapshot.admission.sd());
-            } else if(coreReady)drainRuntimeSelection();
+            } else if(coreReady) {
+                drainRuntimeSelection();
+                if(pendingRuntimeUri==null && runtimeRead==null)offerColdResume();
+            }
         }
         public void waiting() {
             runtimeOpenButton.setText("Retry");
@@ -106,13 +113,27 @@ public final class DsActivity extends Activity {
     };
     private RuntimeResume runtimeRestore, retiringSnapshot, runtimeRecoveryOffer;
     private boolean runtimeRetiring, runtimeKeepProgress;
-    private Uri pendingRuntimeUri;
+    private Uri pendingRuntimeUri, selectedRuntimeUri;
+    private String expectedResumeSha, selectedSourceSha;
+    private boolean recoveryChoicePending, coldResumeOffered;
+    private volatile boolean nativeProgressChanged;
+    private final AtomicBoolean automaticQueued=new AtomicBoolean();
+    private volatile long automaticIntervalMs=120_000;
+    private volatile int automaticHistoryLimit=8;
+    private volatile boolean testHoldCheckpointPublication;
+    private volatile CheckpointStore.Record lastAutoRecord;
+    private final Object automaticLifecycleGate=new Object();
+    private volatile long lastCompletedFrameNanos;
+    private final java.util.concurrent.atomic.AtomicLong inputEventNanos=new java.util.concurrent.atomic.AtomicLong();
+    private volatile boolean periodicStoppedForBackground;
+
     // Debug-only trigger for real Activity.recreate() journeys, never used by production.
     private volatile boolean testRecreateOnAdmission;
     private File systemDirectory, canonicalCoreDirectory;
     private String gameId;
     private long frames, lastStats;
-    private boolean coreReady, loaded, nativeGameLoaded, userPaused, foreground, enlarged;
+    private boolean coreReady, loaded, nativeGameLoaded, enlarged;
+    private volatile boolean userPaused, foreground;
     // E4A is a separate APK/UID. These fields are dead in the ordinary Plump package.
     private E4SdBridge e4Bridge;
     private E4SdBridge.Prepared e4Active;
@@ -215,6 +236,10 @@ public final class DsActivity extends Activity {
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
+        if(BuildConfig.DEBUG && BuildConfig.E4M_RUNTIME) {
+            automaticIntervalMs=Math.max(5_000,Math.min(600_000,getIntent().getLongExtra("dev.plump.emulator.E4Q_INTERVAL_MS",120_000)));
+            automaticHistoryLimit=Math.max(1,Math.min(16,getIntent().getIntExtra("dev.plump.emulator.E4Q_HISTORY_LIMIT",8)));
+        }
         if(BuildConfig.E4M_RUNTIME && state!=null)runtimePicker=state.getBoolean("runtime-picker",false);
         if (BuildConfig.E4_SLICE && !E4SdBridge.allowlistedRuntime(getPackageName())) {
             finish(); // A debug build may not reuse this entry point in any other package.
@@ -464,7 +489,15 @@ public final class DsActivity extends Activity {
                 } finally {
                     if (fd != null) try { Os.close(fd); } catch (android.system.ErrnoException ignored) { }
                 }
-            }, path -> new android.os.StatFs(path.toString()).getAvailableBytes(), point -> { });
+            }, path -> new android.os.StatFs(path.toString()).getAvailableBytes(), point -> {
+                if(BuildConfig.DEBUG && BuildConfig.E4M_RUNTIME && testHoldCheckpointPublication &&
+                        point==CheckpointStore.FaultPoint.BEFORE_RENAME) {
+                    testHoldCheckpointPublication=false;
+                    E4JourneyEvidence.record(DsActivity.this,"E4Q_CUT_READY BEFORE_RENAME");
+                    SystemClock.sleep(15000);
+                    throw new IOException("Disposable publication barrier expired");
+                }
+            });
             branchStore = new HistoricalBranchStore(new File(privateFiles, "historical-branches").toPath(),
                     directory -> syncPath(directory),
                     path -> new android.os.StatFs(path.toString()).getAvailableBytes(),
@@ -543,6 +576,39 @@ public final class DsActivity extends Activity {
                 @Override public boolean coherentCheckpointAvailable() { return supportsCoherentCheckpoint(); }
                 @Override public StorageOwnership checkpointOwnership() { return e4Bridge==null?null:e4Bridge.ownership(); }
                 @Override public long checkpointFrame() { return frames; }
+                @Override public boolean coherentAutoEnabled() { return BuildConfig.E4M_RUNTIME; }
+                @Override public int coherentAutoLimit() { return automaticHistoryLimit; }
+                @Override public boolean checkpointNativeProgressChanged(){return nativeProgressChanged;}
+                @Override public boolean resumeAutomatic(java.util.function.BooleanSupplier resume) {
+                    synchronized(automaticLifecycleGate) {
+                        return foreground&&!userPaused&&!e4Destroyed&&!periodicStoppedForBackground&&resume.getAsBoolean();
+                    }
+                }
+                @Override public void automaticBoundaryCaptured(String reason,long frame,long ms) {
+                    E4JourneyEvidence.record(DsActivity.this,"E4Q_CAPTURE_BOUNDARY reason="+reason+" frame="+frame+" ms="+ms);
+                }
+                @Override public void automaticPublicationFinished(String reason,long frame,long ms,boolean committed) {
+                    E4JourneyEvidence.record(DsActivity.this,"E4Q_PUBLICATION reason="+reason+" frame="+frame+" ms="+ms+" committed="+committed);
+                }
+                @Override public void automaticCheckpointResult(String reason,CheckpointStore.Record record,String failure,long ms) {
+                    if(record==null) {
+                        E4JourneyEvidence.record(DsActivity.this,"E4Q_AUTO_DEFERRED reason="+reason+" ms="+ms+" detail="+failure);
+                        message("Automatic checkpoint deferred; prior progress preserved: "+failure);
+                        return;
+                    }
+                    lastAutoRecord=record;
+                    nativeProgressChanged=false;
+                    long allocated=0;
+                    try {
+                        File slot=new File(new File(getFilesDir(),"checkpoints"),"slot-"+record.id);
+                        for(String name:new String[]{"machine.bin","native.bin","manifest.pcm"})
+                            allocated+=Os.stat(new File(slot,name).getAbsolutePath()).st_blocks*512L;
+                    } catch(android.system.ErrnoException e){allocated=-1;}
+                    E4JourneyEvidence.record(DsActivity.this,"E4Q_AUTO_COMMITTED reason="+reason+" rom="+record.identity.romSha256+
+                            " id="+record.id+" generation="+record.nativeGeneration+" frame="+record.captureFrame+
+                            " nativeSha="+record.nativeSha256+" machineSha="+record.machineSha256+
+                            " allocated="+allocated+" ms="+ms);
+                }
                 @Override public boolean reopenCoherentTimeline(HistoricalBranchStore.Branch branch,byte[] nativeSave,byte[] machineState) {
                     return DsActivity.this.reopenCoherentTimeline(branch,nativeSave,machineState);
                 }
@@ -698,6 +764,7 @@ public final class DsActivity extends Activity {
             int mask = left.mask() | right.mask();
             if (mask == 0 || sessionOwner.isCurrentRun(hostToken, runToken)) {
                 NativeDs.buttons(mask);
+                if(BuildConfig.E4M_RUNTIME && mask!=0)inputEventNanos.set(System.nanoTime());
                 if (BuildConfig.E4B_JOURNEY)
                     android.util.Log.i("PlumpE4B", "E4B_BUTTON_MASK mask=" + mask);
                 E4JourneyEvidence.record(this, "BUTTON_MASK=" + mask);
@@ -710,7 +777,7 @@ public final class DsActivity extends Activity {
         Intent picker = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         picker.addCategory(Intent.CATEGORY_OPENABLE);
         picker.setType("*/*");
-        picker.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        picker.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
         if(BuildConfig.E4M_RUNTIME)runtimePicker=true;
         try {startActivityForResult(picker, REQUEST_ROM);}
         catch(android.content.ActivityNotFoundException failure) {
@@ -756,6 +823,10 @@ public final class DsActivity extends Activity {
                 resumeAfterRuntimeImport("Import canceled");
             } else {
                 pendingRuntimeUri=data.getData();
+                expectedResumeSha=null;
+                try {getContentResolver().takePersistableUriPermission(pendingRuntimeUri,Intent.FLAG_GRANT_READ_URI_PERMISSION);}
+                catch(SecurityException denied){E4JourneyEvidence.record(this,"E4Q_PERSISTABLE_GRANT_UNAVAILABLE");}
+
                 drainRuntimeSelection();
             }
             return;
@@ -771,12 +842,13 @@ public final class DsActivity extends Activity {
         if(pendingRuntimeUri==null || !coreReady || e4Switching || runtimePrompt ||
                 e4Destroyed || runtimeRead!=null || !RUNTIME_HANDOFF.owns(runtimeClient))return;
         Uri uri=pendingRuntimeUri;pendingRuntimeUri=null;
+        selectedRuntimeUri=uri;selectedSourceSha=null;
         inspectRuntimeDocument(uri);
     }
 
     private void inspectRuntimeDocument(Uri uri) {
         if(e4Switching || runtimePrompt || e4Destroyed || !RUNTIME_HANDOFF.owns(runtimeClient))return;
-        if(loaded && !sessionOwner.pause(hostToken)) {
+        if(loaded && !sessionOwner.pause(hostToken,"switch")) {
             message("Current game could not pause safely");return;
         }
         e4Switching=true;
@@ -812,6 +884,10 @@ public final class DsActivity extends Activity {
                 long readMs=android.os.SystemClock.elapsedRealtime()-t;
                 t=android.os.SystemClock.elapsedRealtime();
                 E4MAdmission admission=E4MAdmission.inspect(bytes);
+                if(expectedResumeSha!=null && !expectedResumeSha.equals(admission.sha))
+                    throw new IOException("Remembered ROM content changed; reselect the original ROM");
+                expectedResumeSha=null;
+                selectedSourceSha=admission.sha;
                 if(gate.isCanceled())throw new IOException("ROM import canceled");
                 runtimeMemory.stage("choice");
                 E4JourneyEvidence.record(this,"E4M_ADMITTED sha="+admission.sha+" bytes="+bytes.length+
@@ -891,12 +967,46 @@ public final class DsActivity extends Activity {
         resumeAfterRuntimeImport("Storage selection canceled");
     }
 
+    private void offerColdResume() {
+        if(!BuildConfig.E4M_RUNTIME || coldResumeOffered || loaded || e4Destroyed || runtimePicker)return;
+        coldResumeOffered=true;
+        var prefs=getSharedPreferences("e4q-resume-reference",MODE_PRIVATE);
+        String uri=prefs.getString("uri",null),sha=prefs.getString("sha",null);
+        if(uri==null || sha==null || !sha.matches("[0-9a-f]{64}"))return;
+        Uri source=Uri.parse(uri);
+        if(!"content".equals(source.getScheme()))return;
+        runtimePrompt=true;
+        new android.app.AlertDialog.Builder(this).setTitle("Resume last game or Library?")
+                .setMessage("Resume checks the original ROM and verified native history before offering checkpoints. Library opens the local file picker.")
+                .setPositiveButton("Resume",(d,w)->{
+                    runtimePrompt=false;expectedResumeSha=sha;pendingRuntimeUri=source;drainRuntimeSelection();
+                })
+                .setNegativeButton("Library",(d,w)->{runtimePrompt=false;openRom();})
+                .setOnCancelListener(d->runtimePrompt=false).show();
+    }
+
+    private void rememberResumeReference() {
+        if(!supportsCoherentCheckpoint() || selectedRuntimeUri==null || !gameId.equals(selectedSourceSha))return;
+        boolean granted=getContentResolver().getPersistedUriPermissions().stream()
+                .anyMatch(p->p.isReadPermission() && selectedRuntimeUri.equals(p.getUri()));
+        if(granted) {
+            boolean saved=getSharedPreferences("e4q-resume-reference",MODE_PRIVATE).edit()
+                    .putString("uri",selectedRuntimeUri.toString()).putString("sha",gameId).commit();
+            E4JourneyEvidence.record(this,"E4Q_RESUME_REFERENCE saved="+saved+" rom="+gameId);
+        }
+    }
+
     private void confirmRuntimeOpen(byte[] bytes,E4MAdmission admission,boolean sd) {
         if(e4Destroyed || !RUNTIME_HANDOFF.owns(runtimeClient))return;
         // Same active ROM switches through the existing controlled close,
         // not the crash recovery dialog.
         SessionReceiptStore.ReadResult prior=sessionOwner.readReceipt(EmulatorSessionOwner.Console.DS,admission.sha);
-        if(!admission.sha.equals(gameId) && (prior.corrupt || prior.state==SessionReceiptStore.State.RUNNING ||
+        if(admission.mode==E4MAdmission.CARTRIDGE && !sd && !admission.sha.equals(gameId) &&
+                (prior.receipt!=null || prior.corrupt)) {
+            recoveryChoicePending=true;
+            E4JourneyEvidence.record(this,"E4Q_RECOVERY_REQUEST rom="+admission.sha+" previous="+prior.state+" corrupt="+prior.corrupt);
+            startRuntimeOpen(bytes,admission,false);
+        } else if(!admission.sha.equals(gameId) && (prior.corrupt || prior.state==SessionReceiptStore.State.RUNNING ||
                 prior.state==SessionReceiptStore.State.PAUSED)) {
             runtimePrompt=true;
             new android.app.AlertDialog.Builder(this).setTitle("Recover DS progress?")
@@ -918,7 +1028,7 @@ public final class DsActivity extends Activity {
     private void startRuntimeOpen(byte[] bytes,E4MAdmission admission,boolean sd,boolean recoverCanonical) {
         if(e4Switching || e4Destroyed || runtimePrompt || (runtimePicker && runtimeRestore==null) ||
                 runtimeRead!=null || !RUNTIME_HANDOFF.owns(runtimeClient) || !coreReady)return;
-        if(loaded && !sessionOwner.pause(hostToken)) {message("Current game could not pause safely");return;}
+        if(loaded && !sessionOwner.pause(hostToken,"switch")) {message("Current game could not pause safely");return;}
         e4Switching=true;
         runtimeRecoveryOffer=null;
         e4CAction=E4CAction.OPEN;
@@ -940,7 +1050,19 @@ public final class DsActivity extends Activity {
                         (android.os.SystemClock.elapsedRealtime()-t)+(sd?" padded="+selected.padded+
                                 " injected="+selected.proof.injectedSha:""));
                 if(runtimeMemory!=null)runtimeMemory.stage("core-load");
-                if(!e4Destroyed)openRomBytes(bytes,selected,recoverCanonical);
+                if(!e4Destroyed) {
+                    openRomBytes(bytes,selected,recoverCanonical);
+                    if(loaded && selected.sha.equals(gameId)) {
+                        lastAutoRecord=null;nativeProgressChanged=false;
+                        if(runtimeRestore!=null && runtimeRestore.checkpointId!=null && activeBranch==null) {
+                            var result=sessionOwner.restoreCoherentCheckpoint(hostToken,runtimeRestore.checkpointId,
+                                    EmulatorSessionOwner.CoherentAction.EXACT_CANONICAL,checkpointControl());
+                            E4JourneyEvidence.record(this,"E4Q_HANDOFF_EXACT result="+result.disposition+
+                                    " checkpoint="+runtimeRestore.checkpointId);
+                        }
+                        rememberResumeReference();
+                    }
+                }
             }catch(IOException | RuntimeException | LinkageError | OutOfMemoryError failure){
                 E4JourneyEvidence.record(this,"E4M_REJECTED route");
                 message("ROM storage refused: "+failure.getMessage());
@@ -953,12 +1075,18 @@ public final class DsActivity extends Activity {
                         userPaused=restore.paused;
                         pauseButton.setText(userPaused?"Resume":"Pause");
                         E4JourneyEvidence.record(this,"E4O_HANDOFF_RESTORED sha="+gameId+" paused="+userPaused);
-                        message("Verified native progress reopened — not an exact-frame resume");
+                        message(restore.checkpointId==null?"Verified native progress reopened — no matching retirement checkpoint":"Retirement checkpoint checked; restore result recorded");
                     } else if(restore!=null && !e4Destroyed)
                         message("Could not reopen verified progress. Select the original ROM again; saves retained.");
+                    boolean choose=recoveryChoicePending;
+                    recoveryChoicePending=false;
                     if(e4Destroyed)maybeRetireRuntimeHost();
                     else if(runtimeRecoveryOffer!=null && !loaded)offerCanonicalRecovery();
-                    else if(pendingRuntimeUri!=null)drainRuntimeSelection();
+                    else if(choose && loaded && admission.sha.equals(gameId) && supportsCoherentCheckpoint()) {
+                        rememberResumeReference();
+                        userPaused=true;pauseButton.setText("Resume");
+                        offerRecoveryCandidates();
+                    } else if(pendingRuntimeUri!=null)drainRuntimeSelection();
                     else if(loaded && foreground && !userPaused && !runtimePicker && !runtimePrompt) {
                         boolean resumed=sessionOwner.resume(hostToken);
                         E4JourneyEvidence.record(this,"E4N_IMPORT_RESUME success="+resumed);
@@ -986,7 +1114,7 @@ public final class DsActivity extends Activity {
         if (!BuildConfig.E4C_HISTORY && action != E4CAction.OPEN) return;
         // Pause on the UI thread *before* performing any worker-side allocation
         // or opening a new session. Backgrounding while switching is safe.
-        if (loaded && !sessionOwner.pause(hostToken)) {
+        if (loaded && !sessionOwner.pause(hostToken,"exit")) {
             e4Update(new E4JourneyStatus(E4JourneyStatus.State.RECOVERY_REQUIRED,
                     e4GameName(gameId), 0, 0, "Game did not pause safely; switching blocked"));
             return;
@@ -1758,6 +1886,14 @@ public final class DsActivity extends Activity {
     }
 
     private void togglePause() {
+        if(BuildConfig.E4M_RUNTIME && automaticQueued.get() && e4Switching) {
+            synchronized(automaticLifecycleGate) {
+                userPaused=true;periodicStoppedForBackground=true;running.set(false);
+            }
+            pauseButton.setText("Resume");
+            message("Pausing after the current checkpoint publication");
+            return;
+        }
         if (BuildConfig.E4_SLICE && (e4Switching || runtimePrompt)) {
             message("E4A cannot change pause state during a storage transition");
             return;
@@ -1804,16 +1940,24 @@ public final class DsActivity extends Activity {
             long period = (long) (1_000_000_000.0 / NativeDs.rate());
             long deadline = System.nanoTime();
             long previousSave = SystemClock.elapsedRealtime();
+            long previousAuto = previousSave;
             boolean firstFrame=true;
             DsFrameTiming timings = new DsFrameTiming();
             while (running.get() && sessionOwner.isCurrentRun(hostToken, token)) {
                 long start = System.nanoTime();
                 NativeDs.frame();
+                long completed=System.nanoTime();
+                long inputTime=inputEventNanos.get();
+                if(inputTime>0 && inputTime<=start && inputEventNanos.compareAndSet(inputTime,0))
+                    E4JourneyEvidence.record(this,"E4Q_INPUT_NEXT_FRAME ms="+((completed-inputTime)/1000000)+" duringAuto="+automaticQueued.get());
                 if(firstFrame) {
                     firstFrame=false;
+                    if(BuildConfig.E4M_RUNTIME && automaticQueued.get() && lastCompletedFrameNanos>0)
+                        E4JourneyEvidence.record(this,"E4Q_FRAME_GAP ms="+((completed-lastCompletedFrameNanos)/1000000));
                     if(BuildConfig.E4M_RUNTIME) E4JourneyEvidence.record(this,"E4P_FIRST_FRAME ms="+((SystemClock.elapsedRealtimeNanos()-resumeStart)/1000000));
                 }
-                long frameNs = System.nanoTime() - start;
+                lastCompletedFrameNanos=completed;
+                long frameNs = completed - start;
                 timings.record(frameNs);
                 ++frames;
                 if (BuildConfig.E4B_JOURNEY && frames == 180)
@@ -1837,9 +1981,18 @@ public final class DsActivity extends Activity {
                     });
                     timings.reset();
                 }
-                if (now - previousSave >= 30_000) {
+                if (now - previousSave >= 30_000 && !automaticQueued.get()) {
                     save(false, token);
                     previousSave = now;
+                    if(BuildConfig.E4M_RUNTIME && nativeProgressChanged && supportsCoherentCheckpoint() && activeBranch==null) {
+                        previousAuto=now;
+                        queueAutomatic(token,"native-progress");
+                    }
+                }
+                if(BuildConfig.E4M_RUNTIME && supportsCoherentCheckpoint() && activeBranch==null &&
+                        now-previousAuto>=automaticIntervalMs) {
+                    previousAuto=now;
+                    queueAutomatic(token,"periodic");
                 }
                 deadline += period;
                 long wait = deadline - System.nanoTime();
@@ -1857,6 +2010,50 @@ public final class DsActivity extends Activity {
             join(audioThread);
             return false;
         }
+    }
+
+    private void queueAutomatic(long token,String reason) {
+        if(!automaticQueued.compareAndSet(false,true))return;
+        runOnUiThread(()->{
+            if(e4Destroyed || e4Switching || runtimePrompt || runtimePicker || !foreground || userPaused ||
+                    !sessionOwner.isCurrentRun(hostToken,token) || !supportsCoherentCheckpoint() || activeBranch!=null) {
+                automaticQueued.set(false);return;
+            }
+            e4Switching=true;
+            final EmulatorSessionOwner.HostToken host=hostToken;
+            final long began=SystemClock.elapsedRealtime();
+            periodicStoppedForBackground=false;
+            RuntimeImportMemory sampler=new RuntimeImportMemory(this);
+            sampler.stage("auto-"+reason);
+            new Thread(()->{
+                boolean paused=false;
+                try {paused=sessionOwner.periodicCoherentCheckpoint(host,token,reason);}
+                finally {
+                    sampler.finish();
+                    boolean safe=paused;
+                    runOnUiThread(()->{
+                        // A background event during resumed publication stops the
+                        // loops immediately. Reconcile the receipt only after
+                        // publication relinquishes the owner and storage leases.
+                        boolean reconciled=!periodicStoppedForBackground || !sessionOwner.isCurrentHost(host) ||
+                                sessionOwner.pause(host,userPaused?"pause":"background");
+                        periodicStoppedForBackground=false;
+                        e4Switching=false;automaticQueued.set(false);
+                        if(e4Destroyed){maybeRetireRuntimeHost();return;}
+                        if(safe && reconciled && foreground && !userPaused && !runtimePicker && !runtimePrompt &&
+                                sessionOwner.isCurrentHost(host)) {
+                            boolean resumed=sessionOwner.resume(host);
+                            E4JourneyEvidence.record(this,"E4Q_AUTO_RESUME reason="+reason+" success="+resumed+
+                                    " operationMs="+(SystemClock.elapsedRealtime()-began));
+                            if(!resumed){userPaused=true;pauseButton.setText("Resume");message("Automatic resume blocked; native history retained");}
+                        }else if(!safe || !reconciled){
+                            running.set(false);userPaused=true;pauseButton.setText("Resume");
+                            message("Automatic pause failed; recovery required");
+                        }
+                    });
+                }
+            },"Plump-auto-checkpoint").start();
+        });
     }
 
     private void pumpAudio(long token) {
@@ -1991,6 +2188,7 @@ public final class DsActivity extends Activity {
             if (!pointer.committed || pointer.nativeGeneration <= 0 ||
                     !ActiveTimelineStore.sha256(data).equals(pointer.nativeSha256))
                 throw new IOException("Active timeline native generation failed post-write verification");
+            if(BuildConfig.E4M_RUNTIME)nativeProgressChanged=true;
             if(BuildConfig.E4L_GENERAL)
                 E4JourneyEvidence.record(this,(BuildConfig.E4M_RUNTIME?"E4M_CARTRIDGE_COMMITTED":"E4L_CARTRIDGE_COMMITTED")+" rom="+gameId+
                         " generation="+pointer.nativeGeneration+" sha256="+pointer.nativeSha256+
@@ -2053,10 +2251,11 @@ public final class DsActivity extends Activity {
             return;
         }
         new android.app.AlertDialog.Builder(this).setTitle("Cartridge checkpoints")
-                .setItems(new String[]{"Create checkpoint","Exact canonical resume","Restore as new historical branch","Reopen existing historical branch"},
+                .setItems(new String[]{"Create checkpoint","Exact canonical resume","Restore as new historical branch","Reopen existing historical branch","Recovery candidates"},
                         (d,w)-> {
                             if(w==0) checkpointOperation(null,null);
                             else if(w==3) chooseExistingBranch();
+                            else if(w==4) offerRecoveryCandidates();
                             else chooseCheckpoint(w==1?EmulatorSessionOwner.CoherentAction.EXACT_CANONICAL:
                                     EmulatorSessionOwner.CoherentAction.HISTORICAL);
                         }).setNegativeButton("Cancel",null).show();
@@ -2089,6 +2288,58 @@ public final class DsActivity extends Activity {
         },"Plump-branch-list").start();
     }
 
+    private void offerRecoveryCandidates() {
+        if(!checkpointMenuReady())return;
+        if(activeBranch!=null) {
+            message("Historical native progress reopened. Exact historical resume is unsupported.");
+            return;
+        }
+        e4Switching=true;
+        final CheckpointStore.Identity identity=activeIdentity;
+        new Thread(()->{
+            java.util.List<CheckpointStore.Record> valid=new java.util.ArrayList<>();
+            java.util.List<Boolean> exact=new java.util.ArrayList<>(),replayed=new java.util.ArrayList<>();
+            try {
+                e4Bridge.ownership().run(checkpointControl(),()->{
+                    var records=checkpointStore.listMetadata(identity);
+                    java.util.Collections.reverse(records);
+                    for(var r:records) {
+                        if(!r.coherent())continue;
+                        try {
+                            var pair=checkpointStore.readPair(r.id,identity);
+                            boolean eligible=timelineStore.exactCanonicalEligible(identity,saveStore,pair);
+                            valid.add(pair.record);exact.add(eligible);replayed.add(checkpointStore.replayVerified(pair.record));
+                        }catch(IOException invalid) {
+                            E4JourneyEvidence.record(this,"E4Q_RECOVERY_REJECTED id="+r.id+" detail="+invalid.getMessage());
+                        }
+                    }
+                    return null;
+                });
+            }catch(IOException | RuntimeException | OutOfMemoryError failure) {message("Recovery verification incomplete; native fallback available");}
+            runOnUiThread(()->{
+                e4Switching=false;
+                if(e4Destroyed){maybeRetireRuntimeHost();return;}
+                if(!checkpointMenuReady() || !identity.sameAs(activeIdentity))return;
+                String[] labels=new String[valid.size()+1];
+                labels[0]="Native save fallback";
+                for(int j=0;j<valid.size();j++) {
+                    var r=valid.get(j);
+                    labels[j+1]=(r.kind==CheckpointStore.Kind.AUTO?"Auto":"Manual")+" · gen "+r.nativeGeneration+
+                            " · frame "+r.captureFrame+" · "+r.id.substring(0,8)+" · "+
+                            (exact.get(j)?"exact eligible":"isolated history only")+" · "+
+                            (replayed.get(j)?"replay verified":"structural only");
+                }
+                E4JourneyEvidence.record(this,"E4Q_RECOVERY_OPTIONS rom="+identity.romSha256+" candidates="+valid.size());
+                new android.app.AlertDialog.Builder(this).setTitle("Choose verified recovery")
+                        .setItems(labels,(d,w)->{
+                            if(w==0){E4JourneyEvidence.record(this,"E4Q_NATIVE_FALLBACK rom="+identity.romSha256);togglePause();}
+                            else {int j=w-1;checkpointOperation(exact.get(j)?EmulatorSessionOwner.CoherentAction.EXACT_CANONICAL:
+                                    EmulatorSessionOwner.CoherentAction.HISTORICAL,valid.get(j).id);}
+                        }).setNegativeButton("Stay paused",null).show();
+            });
+        },"Plump-recovery-verify").start();
+    }
+
     private void chooseCheckpoint(EmulatorSessionOwner.CoherentAction action) {
         if(!checkpointMenuReady())return;
         e4Switching=true;
@@ -2109,7 +2360,7 @@ public final class DsActivity extends Activity {
                 String[] labels=new String[list.size()];
                 for(int i=0;i<labels.length;i++) {
                     CheckpointStore.Record r=list.get(i);
-                    labels[i]="Native generation "+r.nativeGeneration+" · frame "+r.captureFrame+" · "+r.id.substring(0,8);
+                    labels[i]="Native generation "+r.nativeGeneration+" · frame "+r.captureFrame+" · "+r.id.substring(0,8)+" · "+r.kind;
                 }
                 new android.app.AlertDialog.Builder(this).setTitle(action==EmulatorSessionOwner.CoherentAction.EXACT_CANONICAL?
                         "Exact resume — must match canonical":"Restore isolated history")
@@ -2130,6 +2381,7 @@ public final class DsActivity extends Activity {
             try {
                 if(action==null) {
                     CheckpointStore.Record record=sessionOwner.createManualCheckpoint(hostToken,checkpointControl());
+                    lastAutoRecord=record;
                     long elapsed=(SystemClock.elapsedRealtimeNanos()-start)/1000000;
                     File slot=new File(new File(getFilesDir(),"checkpoints"),"slot-"+record.id);
                     long allocated=0;
@@ -2180,6 +2432,7 @@ public final class DsActivity extends Activity {
             return false;
         activeBranch=branch;
         activeSaveStore=branch==null?saveStore:branch.saves;
+        lastAutoRecord=null;nativeProgressChanged=false;
         userPaused=true;
         try {
             if(initializeForTimeline(branch)!=null || NativeDs.load(rom)!=null)return false;
@@ -2272,11 +2525,17 @@ public final class DsActivity extends Activity {
     }
 
     @Override protected void onPause() {
-        foreground = false;
+        synchronized(automaticLifecycleGate) {
+            foreground=false;
+            if(BuildConfig.E4M_RUNTIME && automaticQueued.get() && e4Switching) {
+                periodicStoppedForBackground=true;
+                running.set(false);
+            }
+        }
         // The E4A switch worker started only after the UI thread paused its
         // old run. Do not wait on its 128 MiB allocation while Android pauses.
         if (hostToken != null && !(BuildConfig.E4_SLICE && e4Switching) &&
-                !sessionOwner.pause(hostToken))
+                !sessionOwner.pause(hostToken,runtimePicker?"switch":"background"))
             message("DS background pause unresolved; core switch and resume are blocked");
         super.onPause();
     }
@@ -2290,6 +2549,12 @@ public final class DsActivity extends Activity {
         super.onNewIntent(intent);
         if(BuildConfig.DEBUG && BuildConfig.E4M_RUNTIME && !e4Destroyed &&
                 RUNTIME_HANDOFF.owns(runtimeClient)) {
+            if(intent.hasExtra("dev.plump.emulator.E4Q_INTERVAL_MS"))
+                automaticIntervalMs=Math.max(5000,Math.min(600000,intent.getLongExtra("dev.plump.emulator.E4Q_INTERVAL_MS",120000)));
+            if(intent.hasExtra("dev.plump.emulator.E4Q_HISTORY_LIMIT"))
+                automaticHistoryLimit=Math.max(1,Math.min(16,intent.getIntExtra("dev.plump.emulator.E4Q_HISTORY_LIMIT",8)));
+            if(intent.getBooleanExtra("dev.plump.emulator.E4Q_HOLD_PUBLICATION",false))
+                testHoldCheckpointPublication=true;
             if(intent.getBooleanExtra("dev.plump.emulator.E4O_RECREATE_ON_ADMISSION",false))
                 testRecreateOnAdmission=true;
             if(intent.getBooleanExtra("dev.plump.emulator.E4O_RECREATE",false))
@@ -2308,6 +2573,7 @@ public final class DsActivity extends Activity {
         finishRuntimeMemory();
         E4JourneyEvidence.record(this,"E4O_HANDOFF_RETIRE_START snapshot="+(retiringSnapshot!=null));
         EmulatorSessionOwner.HostToken token=hostToken;
+        final long retiredFrame=frames;
         new Thread(()->{
             boolean clean=token==null || sessionOwner.closeHost(token);
             runOnUiThread(()->{
@@ -2315,6 +2581,10 @@ public final class DsActivity extends Activity {
                 if(clean)hostToken=null;
                 E4JourneyEvidence.record(this,"E4O_HANDOFF_RETIRE_DONE success="+clean);
                 RuntimeResume snapshot=clean?retiringSnapshot:null;
+                CheckpointStore.Record boundary=lastAutoRecord;
+                if(snapshot!=null && boundary!=null && retiredFrame>0 && boundary.captureFrame==retiredFrame &&
+                        boundary.identity.romSha256.equals(snapshot.admission.sha))
+                    snapshot=new RuntimeResume(snapshot.rom,snapshot.admission,snapshot.paused,boundary.id);
                 if(clean)retiringSnapshot=null;
                 RUNTIME_HANDOFF.retired(runtimeClient,clean,snapshot);
             });
@@ -2324,7 +2594,10 @@ public final class DsActivity extends Activity {
     @Override protected void onDestroy() {
         if(BuildConfig.E4M_RUNTIME) {
             e4Destroyed=true;
-            foreground=false;
+            synchronized(automaticLifecycleGate) {
+                foreground=false;
+                if(automaticQueued.get()){periodicStoppedForBackground=true;running.set(false);}
+            }
             runtimeKeepProgress=!isFinishing() || isChangingConfigurations() ||
                     RUNTIME_HANDOFF.hasReplacement(runtimeClient);
             RUNTIME_HANDOFF.withdrawn(runtimeClient);

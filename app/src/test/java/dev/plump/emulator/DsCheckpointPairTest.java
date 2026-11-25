@@ -50,6 +50,32 @@ public final class DsCheckpointPairTest {
         assertArrayEquals(save,actual.nativeSave);
         assertFalse(store.create(ID,CheckpointStore.Capture.supported(1,state,save),CheckpointStore.Kind.MANUAL).coherent());
     }
+    @Test public void coherentAutomaticHistoryNeverUsesLegacyPruningAndReplayIsEvidenceOnly()throws Exception{
+        Path root=temp.newFolder().toPath();
+        CheckpointStore store=new CheckpointStore(root);
+        byte[] save={1,2,3};
+        var capture=CheckpointStore.Capture.supported(1,machine(save),save);
+        var durable=new GameSaveStore.Recovery(save,null,1,GameSaveStore.Status.AVAILABLE);
+        String epoch=UUID.randomUUID().toString();
+        var control=VirtualSdGenerationStore.NO_CANCELLATION;
+        CheckpointStore.Record first=null;
+        for(int i=1;i<=5;i++){
+            var r=store.createCoherent(ID,capture,i,epoch,i*120,durable,CheckpointStore.Kind.AUTO,control);
+            assertEquals(CheckpointStore.Kind.AUTO,r.kind);
+            if(first==null)first=r;
+        }
+        assertEquals(5,store.listValid(ID).size());
+        var pair=store.readPair(first.id,ID);
+        assertFalse(store.replayVerified(pair.record));
+        store.recordReplay(pair.record);
+        assertTrue(store.replayVerified(pair.record));
+        Files.write(root.resolve("slot-"+first.id).resolve("replay.ok"),new byte[]{1});
+        assertFalse(store.replayVerified(pair.record));
+        assertTrue(store.readPair(first.id,ID).record.coherent());
+        assertThrows(IOException.class,()->store.recordReplay(pair.record));
+        assertEquals(5,store.listValid(ID).size());
+    }
+
     @Test public void cancellationPreservesUnpublishedEvidenceAndPriorRecord()throws Exception{
         Path root=temp.newFolder().toPath();
         CheckpointStore store=new CheckpointStore(root);

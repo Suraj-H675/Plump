@@ -51,10 +51,15 @@ public final class E4PCheckpointHostProbe {
         final Path result;
         int next;
         Child(Path evidence,Path coreData,Path system)throws IOException {
+            this(evidence,coreData,system,null);
+        }
+        Child(Path evidence,Path coreData,Path system,String variant)throws IOException {
             Files.createDirectories(coreData);Files.createDirectories(system);
             result=Files.createDirectory(evidence.resolve("core-"+UUID.randomUUID()));
-            process=new ProcessBuilder("python3","-u","tests/roms/verify-p4-e4p-native.py",
-                    coreData.toString(),system.toString(),result.toString()).redirectErrorStream(true).start();
+            var command=new java.util.ArrayList<>(java.util.List.of("python3","-u","tests/roms/verify-p4-e4p-native.py",
+                    coreData.toString(),system.toString(),result.toString()));
+            if(variant!=null)command.add(variant);
+            process=new ProcessBuilder(command).redirectErrorStream(true).start();
             reader=new BufferedReader(new InputStreamReader(process.getInputStream()));
             writer=new BufferedWriter(new OutputStreamWriter(process.getOutputStream()));
             log=Files.newBufferedWriter(result.resolve("native.log"));
@@ -109,8 +114,10 @@ public final class E4PCheckpointHostProbe {
         }
     }
 
-    static final class Host implements EmulatorSessionOwner.Host {
+    static class Host implements EmulatorSessionOwner.Host {
         final Path root,files,evidence;
+        CheckpointStore.Identity identity=ID;
+        String variant;
         final StorageOwnership storage;
         final GameSaveStore canonical;
         final CheckpointStore checkpoints;
@@ -140,12 +147,12 @@ public final class E4PCheckpointHostProbe {
             try{return storage.run(CONTROL,()->{
                 GameSaveStore target=active==null?canonical:active.saves;
                 String branch=active==null?null:active.id;
-                timelines.assertWritable(ID,branch,target);
+                timelines.assertWritable(identity,branch,target);
                 byte[] bytes=child.snapshot();
-                if(timelines.matchesVerifiedNative(ID,branch,target,bytes))return true;
+                if(timelines.matchesVerifiedNative(identity,branch,target,bytes))return true;
                 storage.require(8*MIB);
-                target.write(ROM,bytes);
-                ActiveTimelineStore.SelectionResult r=timelines.recordDurableSave(ID,branch,target,bytes);
+                target.write(identity.romSha256,bytes);
+                ActiveTimelineStore.SelectionResult r=timelines.recordDurableSave(identity,branch,target,bytes);
                 check(r.committed&&r.nativeSha256.equals(sha(bytes)),"Save pointer not committed");
                 System.out.println("NATIVE_COMMITTED branch="+(branch==null?"canonical":branch)+" gen="+r.nativeGeneration+" sha="+r.nativeSha256);
                 return true;
@@ -157,7 +164,7 @@ public final class E4PCheckpointHostProbe {
         @Override public boolean coherentCheckpointAvailable(){return child!=null;}
         @Override public StorageOwnership checkpointOwnership(){return storage;}
         @Override public CheckpointStore checkpointStore(){return checkpoints;}
-        @Override public CheckpointStore.Identity checkpointIdentity(){return ID;}
+        @Override public CheckpointStore.Identity checkpointIdentity(){return identity;}
         @Override public HistoricalBranchStore historicalBranchStore(){return branches;}
         @Override public ActiveTimelineStore activeTimelineStore(){return timelines;}
         @Override public GameSaveStore canonicalGameSaveStore(){return canonical;}
@@ -175,7 +182,7 @@ public final class E4PCheckpointHostProbe {
             active=branch;
             try {
                 child=new Child(evidence,branch==null?files.resolve("nds-core-data"):branch.coreDataDirectory,
-                        branch==null?files.resolve("nds-system"):branch.systemDirectory);
+                        branch==null?files.resolve("nds-system"):branch.systemDirectory,variant);
                 if(nativeSave!=null&&!child.restore(nativeSave,machine))return false;
                 frames=0;return true;
             }catch(IOException e){System.out.println("NATIVE_REOPEN_FAILED "+e);return false;}
@@ -184,8 +191,8 @@ public final class E4PCheckpointHostProbe {
             return new EmulatorSessionOwner.GameLoader(){
                 @Override public String loadAndRestore() {
                     try{return storage.run(CONTROL,()->{
-                        E4MAdmission.requireRoute(files,ROM,false);
-                        ActiveTimelineStore.Resolution r=timelines.resolveCold(true,ID,canonical,branches);
+                        E4MAdmission.requireRoute(files,identity.romSha256,false);
+                        ActiveTimelineStore.Resolution r=timelines.resolveCold(true,identity,canonical,branches);
                         if(!r.mayLoad())return r.detail;
                         if(!reopenCoherentTimeline(r.branch,r.nativeSave,null))return "Cold native reopen refused";
                         System.out.println("COLD_NATIVE "+r.classification+" branch="+(active==null?"canonical":active.id)+
@@ -201,7 +208,7 @@ public final class E4PCheckpointHostProbe {
             var token=owner.attach(EmulatorSessionOwner.Console.DS,this,
                     new SessionReceiptStore(files.resolve("session-receipts"),SessionReceiptStore.NO_FAULTS,storage));
             check(owner.initialize(token),"Owner initialization refused");
-            EmulatorSessionOwner.OpenResult r=owner.open(token,ROM,loader());
+            EmulatorSessionOwner.OpenResult r=owner.open(token,identity.romSha256,loader());
             check(r.opened,"Cold open failed: "+r.error);
             return token;
         }

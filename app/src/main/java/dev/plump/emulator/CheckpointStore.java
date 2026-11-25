@@ -177,9 +177,15 @@ final class CheckpointStore {
         return createInternal(identity,capture,kind,sessionRunToken,0,"none",0,VirtualSdGenerationStore.NO_CANCELLATION);
     }
 
-    /** Version 2 is an owned, manual cartridge pair, not a new save authority. */
+    /** Version 2 is an owned cartridge pair, not a new save authority. */
     synchronized Record createCoherent(Identity identity, Capture capture, long runToken,
             String sessionId, long frame, GameSaveStore.Recovery durable,
+            VirtualSdGenerationStore.TransactionControl control) throws IOException {
+        return createCoherent(identity,capture,runToken,sessionId,frame,durable,Kind.MANUAL,control);
+    }
+
+    synchronized Record createCoherent(Identity identity, Capture capture, long runToken,
+            String sessionId, long frame, GameSaveStore.Recovery durable, Kind kind,
             VirtualSdGenerationStore.TransactionControl control) throws IOException {
         if (identity == null || capture == null || !capture.supported || durable == null ||
                 durable.status != GameSaveStore.Status.AVAILABLE || durable.warning != null ||
@@ -188,7 +194,7 @@ final class CheckpointStore {
                 sessionId == null || !sessionId.matches("[0-9a-f-]{36}") || frame <= 0 || runToken <= 0)
             throw new IOException("Checkpoint capture does not match verified native progress or boundary");
         DsCheckpointPair.verify(identity,capture.machineState,capture.nativeSave);
-        return createInternal(identity,capture,Kind.MANUAL,runToken,durable.generation,sessionId,frame,control);
+        return createInternal(identity,capture,kind,runToken,durable.generation,sessionId,frame,control);
     }
 
     private Record createInternal(Identity identity, Capture capture, Kind kind, long sessionRunToken,
@@ -211,7 +217,7 @@ final class CheckpointStore {
         long required = (long) state.length + nativeSave.length + MAX_MANIFEST_BYTES;
         if (usableSpace.bytes(root) < required) throw new IOException("Insufficient checkpoint storage space");
 
-        List<Record> before = listValid(identity);
+        List<Record> before = nativeGeneration>0?listMetadata(identity):listValid(identity);
         long previousGeneration = before.stream().mapToLong(record -> record.generation).max().orElse(0L);
         if (previousGeneration == Long.MAX_VALUE) throw new IOException("Checkpoint generation is exhausted");
         long generation = Math.max(System.currentTimeMillis(), previousGeneration + 1L);
@@ -301,6 +307,54 @@ final class CheckpointStore {
             this.machineState = machineState;
             this.nativeSave = nativeSave;
         }
+    }
+
+    // Metadata only: use for generation allocation and conservative auto count.
+    // Every recovery candidate must still pass readPair and native replay.
+    synchronized List<Record> listMetadata(Identity expected) throws IOException {
+        ensureRoot();
+        List<Record> result=new ArrayList<>();
+        try(DirectoryStream<Path> children=Files.newDirectoryStream(root,"slot-*")) {
+            for(Path child:children) {
+                try {
+                    if(!Files.isDirectory(child,LinkOption.NOFOLLOW_LINKS))continue;
+                    Path manifest=child.resolve("manifest.pcm");
+                    if(!Files.isRegularFile(manifest,LinkOption.NOFOLLOW_LINKS))continue;
+                    Record record=decode(readBounded(manifest,MAX_MANIFEST_BYTES));
+                    if(child.getFileName().toString().equals("slot-"+record.id)&&expected.sameAs(record.identity))
+                        result.add(record);
+                }catch(IOException ignored){}
+            }
+        }
+        result.sort(Comparator.comparingLong(r->r.generation));
+        return result;
+    }
+
+    // A receipt is descriptive evidence, never a load permission or resume selector.
+    private byte[] replayEvidence(Record r) {
+        String body="PLUMP_REPLAY_1|"+r.id+"|"+r.identity.coreBinarySha256+"|"+r.machineSha256+"|"+r.nativeSha256;
+        return (body+"|"+sha256(body.getBytes(StandardCharsets.UTF_8))+"\n").getBytes(StandardCharsets.UTF_8);
+    }
+
+    synchronized boolean replayVerified(Record r) {
+        try {
+            Path p=root.resolve("slot-"+r.id).resolve("replay.ok");
+            return Files.isRegularFile(p,LinkOption.NOFOLLOW_LINKS)&&
+                    MessageDigest.isEqual(replayEvidence(r),readBounded(p,512));
+        }catch(IOException failure){return false;}
+    }
+
+    synchronized void recordReplay(Record r) throws IOException {
+        if(replayVerified(r))return;
+        Record verified=verify(r.id,r.identity);
+        Path slot=root.resolve("slot-"+r.id);
+        // Never overwrite unresolved evidence.
+        if(Files.exists(slot.resolve("replay.ok"),LinkOption.NOFOLLOW_LINKS))throw new IOException("Unresolved replay evidence");
+        Path pending=slot.resolve(".replay-"+UUID.randomUUID());
+        writeFile(pending,replayEvidence(verified));
+        Files.move(pending,slot.resolve("replay.ok"),StandardCopyOption.ATOMIC_MOVE);
+        directorySync.sync(slot);
+        if(!replayVerified(verified))throw new IOException("Replay evidence readback failed");
     }
 
     synchronized List<Record> listValid(Identity expected) throws IOException {
@@ -469,7 +523,7 @@ final class CheckpointStore {
             nativeGeneration=parseLong(values[19],"native generation");
             sessionId=values[20];
             captureFrame=parseLong(values[21],"capture frame");
-            if (nativeGeneration<=0 || captureFrame<=0 || sessionRunToken<=0 || kind!=Kind.MANUAL ||
+            if (nativeGeneration<=0 || captureFrame<=0 || sessionRunToken<=0 ||
                     !sessionId.matches("[0-9a-f-]{36}") || !DsCheckpointPair.STATE_FORMAT.equals(values[22]))
                 throw new IOException("Coherent checkpoint boundary is invalid");
         }

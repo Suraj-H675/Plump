@@ -47,6 +47,15 @@ final class EmulatorSessionOwner {
         default boolean coherentCheckpointAvailable() { return false; }
         default StorageOwnership checkpointOwnership() { return null; }
         default long checkpointFrame() { return 0; }
+        default boolean coherentAutoEnabled() { return false; }
+        default int coherentAutoLimit() { return 0; }
+        default boolean checkpointNativeProgressChanged() { return false; }
+        default boolean resumeAutomatic(java.util.function.BooleanSupplier resume) { return false; }
+        default void automaticBoundaryCaptured(String reason,long frame,long ms) {}
+        default void automaticPublicationFinished(String reason,long frame,long ms,boolean committed) {}
+
+        default void automaticCheckpointResult(String reason, CheckpointStore.Record record, String failure, long ms) {}
+
         default boolean reopenCoherentTimeline(HistoricalBranchStore.Branch branch,
                 byte[] nativeSave, byte[] machineState) { return false; }
         default void discardCoherentCore() { }
@@ -174,11 +183,12 @@ final class EmulatorSessionOwner {
 
     private static final class Session {
         final long id;
-        final String captureSessionId=java.util.UUID.randomUUID().toString();
+        String captureSessionId=java.util.UUID.randomUUID().toString();
         final Console console;
         final String gameId;
         Phase phase;
         long runToken;
+        long lastAutoAttemptFrame, lastCheckpointFrame;
         String branchId;
         StopResult stopResult;
         StopResult finalizationResult;
@@ -538,7 +548,11 @@ final class EmulatorSessionOwner {
         }
     }
 
-    boolean pause(HostToken token) {
+    boolean pause(HostToken token) { return pause(token,"pause"); }
+
+    boolean pause(HostToken token,String reason) { return pauseInternal(token,reason,true); }
+
+    private boolean pauseInternal(HostToken token,String reason,boolean captureAuto) {
         transitions.lock();
         try {
             HostEntry entry = currentHost(token);
@@ -567,7 +581,7 @@ final class EmulatorSessionOwner {
             synchronized (this) {
                 session.phase = Phase.PAUSED;
             }
-            maybeCreateAutoCheckpoint(entry, session);
+            if(captureAuto)maybeCreateAutoCheckpoint(entry, session,reason);
             synchronized (this) { if (exclusiveConsole == token.console) exclusiveConsole = null; }
             return true;
         } finally {
@@ -600,7 +614,7 @@ final class EmulatorSessionOwner {
                     return false;
                 }
                 if (ownsActiveSlot && !reusedTerminalStop)
-                    maybeCreateAutoCheckpoint(entry, session);
+                    maybeCreateAutoCheckpoint(entry, session,"retire");
                 if (!session.gameUnloaded) {
                     if (!finalizeBeforeUnload(entry, session)) {
                         markRecovery(session, ownsActiveSlot);
@@ -676,7 +690,11 @@ final class EmulatorSessionOwner {
             }
             try {
                 if(entry.host.coherentCheckpointHost())
-                    return createCoherentCheckpoint(entry,session,control);
+                    {
+                        CheckpointStore.Record record=createCoherentCheckpoint(entry,session,control,CheckpointStore.Kind.MANUAL);
+                        session.lastCheckpointFrame=record.captureFrame;
+                        return record;
+                    }
                 return createCheckpoint(entry, session, CheckpointStore.Kind.MANUAL);
             }
             finally {
@@ -687,31 +705,121 @@ final class EmulatorSessionOwner {
         }
     }
 
+    /** Owned immutable capture. Only this owner consumes the arrays returned by
+     * the quiesced native host. Never references mutable guest memory. */
+    private static final class CoherentCapture {
+        final CheckpointStore.Identity identity;
+        final CheckpointStore.Capture capture;
+        final long run,frame,generation;
+        final String epoch;
+        CoherentCapture(CheckpointStore.Identity identity,CheckpointStore.Capture capture,Session session,
+                long frame,long generation) {
+            this.identity=identity;this.capture=capture;this.run=session.runToken;
+            this.epoch=session.captureSessionId;this.frame=frame;this.generation=generation;
+        }
+    }
+
+    private static void admitCoherent(Host host,CheckpointStore.Identity identity,CheckpointStore.Kind kind)
+            throws IOException {
+        if(kind==CheckpointStore.Kind.AUTO) {
+            long count=host.checkpointStore().listMetadata(identity).stream()
+                    .filter(r->r.coherent()&&r.kind==CheckpointStore.Kind.AUTO).count();
+            if(count>=host.coherentAutoLimit())throw new IOException("Automatic history limit reached; existing checkpoints preserved");
+        }
+        host.checkpointOwnership().require(CheckpointStore.MAX_MACHINE_BYTES+CheckpointStore.MAX_NATIVE_BYTES+4L*1024*1024);
+    }
+
+    private CoherentCapture captureCoherentOwned(Host host,Session session,
+            VirtualSdGenerationStore.TransactionControl control,CheckpointStore.Kind kind) throws IOException {
+        CheckpointStore.Identity identity=coherentIdentity(host,session);
+        admitCoherent(host,identity,kind);
+        GameSaveStore.Recovery durable=host.activeTimelineStore().verifiedCanonical(identity,host.canonicalGameSaveStore());
+        long frame=host.checkpointFrame();
+        if(frame<=0 || session.runToken<=0 || durable.generation<=0)
+            throw new IOException("No durable guest execution boundary");
+        CheckpointStore.Capture captured=host.captureCheckpoint();
+        control.checkCancellation();
+        if(frame!=host.checkpointFrame())throw new IOException("Guest execution advanced during checkpoint capture");
+        if(captured==null||!captured.supported||captured.libretroApi!=identity.libretroApi)
+            throw new IOException(captured==null?"No machine capture":captured.error==null?"Serializer capability mismatch":captured.error);
+        DsCheckpointPair.verify(identity,captured.machineState,captured.nativeSave);
+        GameSaveStore.Recovery after=host.activeTimelineStore().verifiedCanonical(identity,host.canonicalGameSaveStore());
+        if(after.generation!=durable.generation || !java.security.MessageDigest.isEqual(after.bytes,captured.nativeSave))
+            throw new IOException("Capture no longer matches durable native generation");
+        return new CoherentCapture(identity,captured,session,frame,after.generation);
+    }
+
+    private CheckpointStore.Record publishCoherentOwned(Host host,Session session,CoherentCapture pending,
+            VirtualSdGenerationStore.TransactionControl control,CheckpointStore.Kind kind) throws IOException {
+        // A periodic publication may be delayed past resumed frames, never
+        // past a different session, epoch, branch or verified native generation.
+        if(!session.captureSessionId.equals(pending.epoch) || session.branchId!=null ||
+                !pending.identity.sameAs(coherentIdentity(host,session)))
+            throw new IOException("Captured checkpoint no longer belongs to the owned timeline");
+        GameSaveStore.Recovery durable=host.activeTimelineStore().verifiedCanonical(pending.identity,host.canonicalGameSaveStore());
+        if(durable.generation!=pending.generation || !java.security.MessageDigest.isEqual(durable.bytes,pending.capture.nativeSave))
+            throw new IOException("Canonical progress advanced during checkpoint publication");
+        host.checkpointOwnership().require((long)pending.capture.machineState.length+pending.capture.nativeSave.length+4L*1024*1024);
+        return host.checkpointStore().createCoherent(pending.identity,pending.capture,pending.run,pending.epoch,
+                pending.frame,durable,kind,control);
+    }
+
     private CheckpointStore.Record createCoherentCheckpoint(HostEntry entry,Session session,
-            VirtualSdGenerationStore.TransactionControl control) throws IOException {
+            VirtualSdGenerationStore.TransactionControl control,CheckpointStore.Kind kind) throws IOException {
         Host host=entry.host;
         StorageOwnership storage=host.checkpointOwnership();
         if(!host.coherentCheckpointAvailable() || storage==null)
             throw new IOException("Coherent checkpoints require supported DS cartridge mode");
-        return storage.run(control,()->{
-            CheckpointStore.Identity identity=coherentIdentity(host,session);
-            CheckpointStore store=host.checkpointStore();
-            ActiveTimelineStore timelines=host.activeTimelineStore();
-            GameSaveStore canonical=host.canonicalGameSaveStore();
-            GameSaveStore.Recovery durable=timelines.verifiedCanonical(identity,canonical);
+        return storage.run(control,()->publishCoherentOwned(host,session,captureCoherentOwned(host,session,control,kind),control,kind));
+    }
+
+    /** One periodic operation at a time, holding the owner transition lock.
+     * The host must defer ordinary periodic native flushes until this returns.
+     * Resume happens only after the stopped-frame pair is verified. Publication
+     * owns storage independently of the resumed guest, not of its timeline. */
+    boolean periodicCoherentCheckpoint(HostToken token,long expectedRun,String reason) {
+        transitions.lock();
+        try {
+            HostEntry entry=currentHost(token);
+            Session session=sessionFor(token);
+            if(entry==null||session==null||!isCurrentRun(token,expectedRun)||session.branchId!=null||
+                    !entry.host.coherentAutoEnabled()||!entry.host.coherentCheckpointAvailable())return false;
+            Host host=entry.host;
+            long start=System.nanoTime();
+            StorageOwnership storage=host.checkpointOwnership();
+            var control=VirtualSdGenerationStore.NO_CANCELLATION;
+            try {
+                // Do not interrupt the guest merely to discover a full history.
+                storage.run(control,()->{admitCoherent(host,coherentIdentity(host,session),CheckpointStore.Kind.AUTO);return null;});
+            }catch(IOException | RuntimeException e) {
+                host.automaticCheckpointResult(reason,null,e.getMessage(),(System.nanoTime()-start)/1000000);
+                return true;
+            }
+            if(!pauseInternal(token,reason,false))return false;
             long frame=host.checkpointFrame();
-            if(frame<=0 || session.runToken<=0 || durable.generation<=0)
-                throw new IOException("No durable guest execution boundary");
-            storage.require(CheckpointStore.MAX_MACHINE_BYTES+CheckpointStore.MAX_NATIVE_BYTES+4L*1024*1024);
-            CheckpointStore.Capture captured=host.captureCheckpoint();
-            control.checkCancellation();
-            if(frame!=host.checkpointFrame())
-                throw new IOException("Guest execution advanced during checkpoint capture");
-            // The actual paused capture must equal the verified PLSV generation.
-            durable=timelines.verifiedCanonical(identity,canonical);
-            return store.createCoherent(identity,captured,session.runToken,session.captureSessionId,
-                    frame,durable,control);
-        });
+            session.lastAutoAttemptFrame=frame;
+            CoherentCapture capture=null;
+            String failure=null;
+            try {
+                capture=storage.run(control,()->captureCoherentOwned(host,session,control,CheckpointStore.Kind.AUTO));
+                host.automaticBoundaryCaptured(reason,capture.frame,(System.nanoTime()-start)/1000000);
+            }catch(IOException | RuntimeException | OutOfMemoryError e){failure=e.getMessage();}
+            // Resume is guarded by the Activity's foreground gate. No other
+            // owner transition can interleave while this worker publishes.
+            host.resumeAutomatic(()->resume(token));
+            CheckpointStore.Record record=null;
+            if(capture!=null) {
+                final CoherentCapture immutable=capture;
+                long publicationStart=System.nanoTime();
+                try {
+                    record=storage.run(control,()->publishCoherentOwned(host,session,immutable,control,CheckpointStore.Kind.AUTO));
+                    session.lastCheckpointFrame=record.captureFrame;
+                }catch(IOException | RuntimeException | OutOfMemoryError e){failure=e.getMessage();}
+                host.automaticPublicationFinished(reason,immutable.frame,(System.nanoTime()-publicationStart)/1000000,record!=null);
+            }
+            host.automaticCheckpointResult(reason,record,failure,(System.nanoTime()-start)/1000000);
+            return true;
+        }finally{transitions.unlock();}
     }
 
     enum CoherentAction { EXACT_CANONICAL, HISTORICAL, OPEN_EXISTING_BRANCH, RETURN_CANONICAL }
@@ -811,7 +919,13 @@ final class EmulatorSessionOwner {
             // Keep the last verified receipt, but issue a new paused receipt
             // before exposing a newly restored live session.
             publish(session,SessionReceiptStore.State.PAUSED);
+            if(pair!=null) {
+                try {host.checkpointOwnership().require(64*1024);host.checkpointStore().recordReplay(pair.record);}
+                catch(IOException | RuntimeException ignored) { /* Replay receipt is optional evidence. */ }
+            }
             synchronized(this) {
+                session.captureSessionId=java.util.UUID.randomUUID().toString();
+                session.lastCheckpointFrame=session.lastAutoAttemptFrame=0;
                 session.branchId=target==null?null:target.id;
                 session.phase=Phase.PAUSED;
                 session.stopResult=null;
@@ -837,6 +951,8 @@ final class EmulatorSessionOwner {
                 } else timelines.verifiedCanonical(identity,canonical);
                 publish(session,SessionReceiptStore.State.PAUSED);
                 synchronized(this) {
+                    session.captureSessionId=java.util.UUID.randomUUID().toString();
+                    session.lastCheckpointFrame=session.lastAutoAttemptFrame=0;
                     session.branchId=null;
                     session.phase=Phase.PAUSED;
                     session.stopResult=null;
@@ -984,7 +1100,7 @@ final class EmulatorSessionOwner {
         synchronized (this) {
             session.phase = Phase.PAUSED;
         }
-        maybeCreateAutoCheckpoint(entry, session);
+        maybeCreateAutoCheckpoint(entry, session,"switch");
         synchronized (this) { if (exclusiveConsole == session.console) exclusiveConsole = null; }
         return true;
     }
@@ -1027,9 +1143,30 @@ final class EmulatorSessionOwner {
         return true;
     }
 
-    private void maybeCreateAutoCheckpoint(HostEntry entry, Session session) {
-        // E4P is manual-only; do not activate legacy auto pruning/scheduling.
-        if(entry.host.coherentCheckpointHost())return;
+    private void maybeCreateAutoCheckpoint(HostEntry entry, Session session,String reason) {
+        if(entry.host.coherentCheckpointHost()) {
+            Host host=entry.host;
+            if(!host.coherentAutoEnabled() || session.branchId!=null || !host.coherentCheckpointAvailable())return;
+            long frame=host.checkpointFrame();
+            // Safe events coalesce with already captured or attempted boundaries.
+            // A new execution epoch is established on every successful restore.
+            if(frame<=0 || frame<=session.lastCheckpointFrame || frame<=session.lastAutoAttemptFrame ||
+                    (frame-Math.max(session.lastCheckpointFrame,session.lastAutoAttemptFrame)<60 &&
+                            !host.checkpointNativeProgressChanged()))return;
+            session.lastAutoAttemptFrame=frame;
+            long start=System.nanoTime();
+            CheckpointStore.Record record=null;
+            String failure=null;
+            try {
+                record=createCoherentCheckpoint(entry,session,VirtualSdGenerationStore.NO_CANCELLATION,CheckpointStore.Kind.AUTO);
+                session.lastCheckpointFrame=record.captureFrame;
+            }catch(IOException | RuntimeException | OutOfMemoryError e) {
+                failure=e.getMessage()==null?e.getClass().getSimpleName():e.getMessage();
+            }
+            try {host.automaticCheckpointResult(reason,record,failure,(System.nanoTime()-start)/1000000);}
+            catch(RuntimeException ignored){}
+            return;
+        }
         synchronized (this) { if (session.branchId != null) return; }
         try { createCheckpoint(entry, session, CheckpointStore.Kind.AUTO); }
         catch (IOException | RuntimeException failure) {
