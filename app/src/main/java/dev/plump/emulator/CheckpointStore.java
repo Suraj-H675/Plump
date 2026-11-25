@@ -533,7 +533,12 @@ final class CheckpointStore {
 
     private void pruneAutos(Identity identity) throws IOException {
         List<Record> autos = new ArrayList<>();
-        for (Record record : listValid(identity)) if (record.kind == Kind.AUTO) autos.add(record);
+        // This legacy GBA-only policy must never retire DS checkpoint history.
+        // A coherent slot may share the root with legacy records, but only the
+        // dependency-closed retirement protocol may ever retire coherent data.
+        if (!"gba".equals(identity.console)) return;
+        for (Record record : listValid(identity))
+            if (!record.coherent() && record.kind == Kind.AUTO) autos.add(record);
         if (autos.size() <= AUTO_RECENT + 1) return;
         autos.sort(Comparator.comparingLong((Record record) -> record.generation).reversed());
         List<Record> keep = new ArrayList<>(autos.subList(0, AUTO_RECENT));

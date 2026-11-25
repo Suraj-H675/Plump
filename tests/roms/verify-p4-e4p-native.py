@@ -62,8 +62,10 @@ def main():
         phase="p4-e4q"
         if variant.startswith("e4r-"):
             phase="p4-e4r";variant=variant[4:]
+        elif variant.startswith("e4s-"):
+            phase="p4-e4s";variant=variant[4:]
         BUILD=ROOT/"app/build"/phase
-        assert variant in ("alpha","beta","audio") and (variant!="audio" or phase=="p4-e4r")
+        assert variant in ("alpha","beta","audio") and (variant!="audio" or phase in ("p4-e4r","p4-e4s"))
         ROM="app/build/"+phase+"/roms/"+variant+".nds"
         ROM_SHA={"alpha":ROM_SHA,"beta":"208b0e263da0c6820175b871c39bdcb2e331390cf5725a821218b8f0d03d1a02",
                  "audio":"e20554ef3117ea774d0f572148837637716d1c4af49b0f4b3c8ca17007c20a67"}[variant]

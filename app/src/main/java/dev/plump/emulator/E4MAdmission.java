@@ -10,7 +10,7 @@ import java.security.NoSuchAlgorithmException;
 /** No ROM catalog, no persistent admission authority. Exact import bytes are
  * kept by the caller and independently rebound to the result before load. */
 final class E4MAdmission {
-    static final String PACKAGE="dev.plump.emulator.e4latency";
+    static final String PACKAGE="dev.plump.emulator.e4retention";
     static final int CARTRIDGE=1, PLAIN=2, DLDI=3;
     static final int MAX=64*1024*1024;
     private static native int[] nativeInspect(byte[] bytes) throws IOException;
@@ -70,7 +70,8 @@ final class E4MAdmission {
                 String prefix=checkpoint?"(slot-|[.]pending-)":"(branch-|[.]pending-|quarantine-)";
                 try(var children=Files.newDirectoryStream(path)) {
                     for(Path entry:children) {
-                        if(!entry.getFileName().toString().matches(prefix+uuid) ||
+                        if((!entry.getFileName().toString().matches(prefix+uuid) &&
+                                !(checkpoint&&!sd&&E4SArchiveRetention.knownTombstone(files,entry))) ||
                                 !Files.isDirectory(entry,LinkOption.NOFOLLOW_LINKS))
                             throw new IOException("Unrecognized historical storage evidence");
                         if(sd) {

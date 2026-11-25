@@ -55,6 +55,13 @@ final class EmulatorSessionOwner {
         default void checkpointProfile(String stage,long micros) {}
 
         default int coherentAutoLimit() { return 0; }
+        // Production hosts never opt in. A disposable external archive gate may
+        // authorize one replacement at the cap; never remove before publication.
+        default boolean rollingRetentionEnabled(){return false;}
+        default boolean admitRollingReplacement(CheckpointStore.Identity identity,int cap) throws IOException { return false; }
+        default void retireAfterRollingReplacement(CheckpointStore.Record replacement,int cap) throws IOException {}
+        default void retentionDeferred(String reason) {}
+
         default boolean checkpointNativeProgressChanged() { return false; }
         default boolean resumeAutomatic(java.util.function.BooleanSupplier resume) { return false; }
         default void automaticBoundaryCaptured(String reason,long frame,long ms) {}
@@ -771,7 +778,7 @@ final class EmulatorSessionOwner {
             record=storage.run(control,()->{
                 long stage=System.nanoTime();
                 var identity=coherentIdentity(host,session);
-                admitCoherent(host,identity,CheckpointStore.Kind.AUTO);
+                boolean rolling=admitCoherent(host,identity,CheckpointStore.Kind.AUTO,true);
                 host.checkpointProfile("admission",microsSince(stage));
                 var boundary=host.captureAtFrameBoundary(run);
                 if(boundary.run!=run || !isCurrentRun(token,run) || boundary.frame<=0 ||
@@ -791,9 +798,20 @@ final class EmulatorSessionOwner {
                 nativeUnresolved[0]=false;
                 var captured=new CoherentCapture(identity,boundary.capture,session,boundary.frame,durable.generation);
                 stage=System.nanoTime();
+                CheckpointStore.Record replacement;
                 try {
-                    return publishCoherentOwned(host,session,captured,control,CheckpointStore.Kind.AUTO);
+                    replacement=publishCoherentOwned(host,session,captured,control,CheckpointStore.Kind.AUTO);
                 }finally{host.checkpointProfile("publication",microsSince(stage));}
+                {
+                    if(rolling) {
+                        long retirement=System.nanoTime();
+                        try {host.retireAfterRollingReplacement(replacement,host.coherentAutoLimit());}
+                        catch(IOException | RuntimeException | OutOfMemoryError refused){
+                            host.retentionDeferred(refused.getMessage()==null?"Retirement refused":refused.getMessage());
+                        } finally{host.checkpointProfile("retirement",microsSince(retirement));}
+                    }
+                    return replacement;
+                }
             });
             session.lastCheckpointFrame=record.captureFrame;
         }catch(IOException | RuntimeException | OutOfMemoryError e) {
@@ -820,12 +838,27 @@ final class EmulatorSessionOwner {
 
     private static void admitCoherent(Host host,CheckpointStore.Identity identity,CheckpointStore.Kind kind)
             throws IOException {
+        admitCoherent(host,identity,kind,false);
+    }
+
+    private static boolean admitCoherent(Host host,CheckpointStore.Identity identity,CheckpointStore.Kind kind,
+                                         boolean periodic) throws IOException {
+        boolean rolling=false;
         if(kind==CheckpointStore.Kind.AUTO) {
             long count=host.checkpointStore().listMetadata(identity).stream()
                     .filter(r->r.coherent()&&r.kind==CheckpointStore.Kind.AUTO).count();
-            if(count>=host.coherentAutoLimit())throw new IOException("Automatic history limit reached; existing checkpoints preserved");
+            int cap=host.coherentAutoLimit();
+            if(count>=cap){
+                if(!periodic || !host.rollingRetentionEnabled() || cap<=0 || count!=cap)
+                    throw new IOException("Automatic history limit reached; existing checkpoints preserved");
+                host.checkpointOwnership().require(CheckpointStore.MAX_MACHINE_BYTES+CheckpointStore.MAX_NATIVE_BYTES+4L*1024*1024);
+                if(!host.admitRollingReplacement(identity,cap))
+                    throw new IOException("Automatic history limit reached; existing checkpoints preserved");
+                rolling=true;
+            }
         }
         host.checkpointOwnership().require(CheckpointStore.MAX_MACHINE_BYTES+CheckpointStore.MAX_NATIVE_BYTES+4L*1024*1024);
+        return rolling;
     }
 
     private CoherentCapture captureCoherentOwned(Host host,Session session,

@@ -297,6 +297,19 @@ public final class CheckpointStoreTest {
         assertEquals(other.id, store.verify(other.id, otherGame).id);
     }
 
+    @Test public void legacyDsAutoCreationCannotPruneDsHistory() throws Exception {
+        Path root = temporary.newFolder().toPath();
+        CheckpointStore store = store(root, point -> { }, path -> Long.MAX_VALUE);
+        CheckpointStore.Identity ds = new CheckpointStore.Identity("ds", GBA.romSha256,
+                "melonds-libretro-ds", DsCheckpointPair.REVISION, DsCheckpointPair.FRONTEND,
+                DsCheckpointPair.CORE,"arm64-v8a",1);
+        List<CheckpointStore.Record> records = new ArrayList<>();
+        for (int i=0;i<8;i++) records.add(store.create(ds,
+                capture(bytes(256,i+1),NATIVE),CheckpointStore.Kind.AUTO));
+        assertEquals(8,store.listValid(ds).size());
+        for (var r:records)assertEquals(r.id,store.verify(r.id,ds).id);
+    }
+
     private void assertCreateFails(CheckpointStore store, CheckpointStore.Capture capture,
                                    CheckpointStore.Kind kind, String message) throws Exception {
         try { store.create(GBA, capture, kind); fail("Expected checkpoint failure"); }

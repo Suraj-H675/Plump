@@ -130,6 +130,7 @@ public final class DsActivity extends Activity {
     private volatile boolean periodicStoppedForBackground;
     private final FrameCheckpointMailbox frameCheckpointMailbox=new FrameCheckpointMailbox();
     private volatile boolean baselineAutomatic, failNextCapture, holdNextCapture;
+    private volatile boolean testRollingRetention;
     private boolean queuedRuntimeOpen,queuedRuntimeClose;
     private volatile boolean runtimeResumePending;
     private volatile long lastAudioStopNanos;
@@ -251,6 +252,7 @@ public final class DsActivity extends Activity {
         super.onCreate(state);
         if(BuildConfig.DEBUG && BuildConfig.E4M_RUNTIME) {
             baselineAutomatic=getIntent().getBooleanExtra("dev.plump.emulator.E4R_BASELINE",false);
+            testRollingRetention=getIntent().getBooleanExtra("dev.plump.emulator.E4S_ROLL",false);
             automaticIntervalMs=Math.max(5_000,Math.min(600_000,getIntent().getLongExtra("dev.plump.emulator.E4Q_INTERVAL_MS",120_000)));
             automaticHistoryLimit=Math.max(1,Math.min(16,getIntent().getIntExtra("dev.plump.emulator.E4Q_HISTORY_LIMIT",8)));
         }
@@ -615,6 +617,28 @@ public final class DsActivity extends Activity {
                         E4JourneyEvidence.record(DsActivity.this,"E4R_STAGE mode="+(baselineAutomatic?"baseline":"boundary")+" stage="+stage+" us="+micros);
                 }
                 @Override public int coherentAutoLimit() { return automaticHistoryLimit; }
+                private E4SArchiveRetention retention()throws IOException {
+                    return new E4SArchiveRetention(DsActivity.this,e4Bridge.ownership(),checkpointStore,
+                            timelineStore,saveStore,DsActivity.this::syncPath);
+                }
+                private String retainedBoundary(CheckpointStore.Identity identity){
+                    var r=lastAutoRecord;
+                    return r!=null&&r.identity.sameAs(identity)?r.id:null;
+                }
+                @Override public boolean rollingRetentionEnabled(){
+                    return BuildConfig.DEBUG&&BuildConfig.E4M_RUNTIME&&testRollingRetention&&!baselineAutomatic;
+                }
+                @Override public boolean admitRollingReplacement(CheckpointStore.Identity identity,int cap)throws IOException{
+                    if(!BuildConfig.DEBUG||!BuildConfig.E4M_RUNTIME||!testRollingRetention||baselineAutomatic)return false;
+                    return retention().admit(identity,cap,retainedBoundary(identity));
+                }
+                @Override public void retireAfterRollingReplacement(CheckpointStore.Record record,int cap)throws IOException{
+                    retention().retire(record,cap,retainedBoundary(record.identity));
+                }
+                @Override public void retentionDeferred(String reason){
+                    E4JourneyEvidence.record(DsActivity.this,"E4S_RETIRE_DEFERRED "+reason);
+                }
+
                 @Override public boolean checkpointNativeProgressChanged(){return nativeProgressChanged;}
                 @Override public boolean resumeAutomatic(java.util.function.BooleanSupplier resume) {
                     synchronized(automaticLifecycleGate) {
@@ -2096,6 +2120,8 @@ public final class DsActivity extends Activity {
             long previousAuto = previousSave;
             boolean firstFrame=true;
             DsFrameTiming timings = new DsFrameTiming();
+            DsFrameTiming completionGaps = new DsFrameTiming();
+            long previousCompletion=0;
             while (running.get() && sessionOwner.isCurrentRun(hostToken, token)) {
                 long start = System.nanoTime();
                 int latched=0;
@@ -2118,6 +2144,9 @@ public final class DsActivity extends Activity {
                         E4JourneyEvidence.record(this,"E4R_FRAME_GAP mode=baseline us="+((completed-lastCompletedFrameNanos)/1000));
                     if(BuildConfig.E4M_RUNTIME) E4JourneyEvidence.record(this,"E4P_FIRST_FRAME ms="+((SystemClock.elapsedRealtimeNanos()-resumeStart)/1000000));
                 }
+                if(BuildConfig.E4M_RUNTIME&&testRollingRetention&&previousCompletion>0)
+                    completionGaps.record(completed-previousCompletion);
+                previousCompletion=completed;
                 lastCompletedFrameNanos=completed;
                 long frameNs = completed - start;
                 timings.record(frameNs);
@@ -2143,9 +2172,17 @@ public final class DsActivity extends Activity {
                         if (sessionOwner.isCurrentRun(hostToken, token)) message("DS " + metrics);
                     });
                     timings.reset();
+                    if(BuildConfig.E4M_RUNTIME&&testRollingRetention){
+                        E4JourneyEvidence.record(this,"E4S_FRAME_WINDOW n="+completionGaps.count()+" p95Ms="+completionGaps.percentileMillis(95)+
+                                " maxMs="+completionGaps.peakMillis()+" autoPending="+automaticQueued.get());
+                        completionGaps.reset();
+                    }
                 }
                 if (now - previousSave >= 30_000 && !automaticQueued.get()) {
+                    long flushStart=System.nanoTime();
                     save(false, token);
+                    if(BuildConfig.E4M_RUNTIME&&testRollingRetention)
+                        E4JourneyEvidence.record(this,"E4S_NATIVE_FLUSH us="+((System.nanoTime()-flushStart)/1000));
                     previousSave = now;
                     if(BuildConfig.E4M_RUNTIME && nativeProgressChanged && supportsCoherentCheckpoint() && activeBranch==null) {
                         previousAuto=now;
@@ -2771,6 +2808,8 @@ public final class DsActivity extends Activity {
         super.onNewIntent(intent);
         if(BuildConfig.DEBUG && BuildConfig.E4M_RUNTIME && !e4Destroyed &&
                 RUNTIME_HANDOFF.owns(runtimeClient)) {
+            if(intent.hasExtra("dev.plump.emulator.E4S_ROLL")&&!e4Switching)
+                testRollingRetention=intent.getBooleanExtra("dev.plump.emulator.E4S_ROLL",false);
             if(intent.hasExtra("dev.plump.emulator.E4R_BASELINE")&&!e4Switching)
                 baselineAutomatic=intent.getBooleanExtra("dev.plump.emulator.E4R_BASELINE",false);
             if(intent.hasExtra("dev.plump.emulator.E4R_DELAY_PUBLICATION_MS"))
