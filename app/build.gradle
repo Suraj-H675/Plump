@@ -285,8 +285,8 @@ android {
         }
         e4runtime {
             dimension 'mode'
-            applicationId 'dev.plump.emulator.e4autocheckpoint'
-            versionNameSuffix '-e4q-auto-checkpoints'
+            applicationId 'dev.plump.emulator.e4latency'
+            versionNameSuffix '-e4r-latency'
             buildConfigField 'boolean', 'E4_SLICE', 'true'
             buildConfigField 'boolean', 'E4B_JOURNEY', 'true'
             buildConfigField 'boolean', 'E4C_HISTORY', 'true'
@@ -298,7 +298,7 @@ android {
             buildConfigField 'boolean', 'E4K_COORDINATED', 'true'
             buildConfigField 'boolean', 'E4L_GENERAL', 'true'
             buildConfigField 'boolean', 'E4M_RUNTIME', 'true'
-            buildConfigField 'String', 'E4_EXPECTED_PACKAGE', '"dev.plump.emulator.e4autocheckpoint"'
+            buildConfigField 'String', 'E4_EXPECTED_PACKAGE', '"dev.plump.emulator.e4latency"'
             buildConfigField 'String', 'E4_CORE_SHA256', '"' + verifiedE4ORCoreSha + '"'
             buildConfigField 'String', 'E4_BASELINE_SHA256', '"' + verifiedE3BaselineSha + '"'
             externalNativeBuild { cmake { cppFlags '-DPLUMP_E3_DLDI_TEST=1 -DPLUMP_E4H_PROVISION=1 -DPLUMP_E4M_RUNTIME=1'; arguments '-DPLUMP_E4M_RUNTIME=ON' } }

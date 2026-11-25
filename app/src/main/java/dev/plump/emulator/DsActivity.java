@@ -121,11 +121,24 @@ public final class DsActivity extends Activity {
     private volatile long automaticIntervalMs=120_000;
     private volatile int automaticHistoryLimit=8;
     private volatile boolean testHoldCheckpointPublication;
+    private volatile int testPublicationDelayMs;
+    private volatile boolean testCancelPublication;
     private volatile CheckpointStore.Record lastAutoRecord;
     private final Object automaticLifecycleGate=new Object();
     private volatile long lastCompletedFrameNanos;
     private final java.util.concurrent.atomic.AtomicLong inputEventNanos=new java.util.concurrent.atomic.AtomicLong();
     private volatile boolean periodicStoppedForBackground;
+    private final FrameCheckpointMailbox frameCheckpointMailbox=new FrameCheckpointMailbox();
+    private volatile boolean baselineAutomatic, failNextCapture, holdNextCapture;
+    private boolean queuedRuntimeOpen,queuedRuntimeClose;
+    private volatile boolean runtimeResumePending;
+    private volatile long lastAudioStopNanos;
+    private volatile long nextCaptureGapFrame;
+    private final Object captureInputGate=new Object();
+    private boolean captureInputWindow;
+    private int capturePresses,liveButtonMask;
+
+
 
     // Debug-only trigger for real Activity.recreate() journeys, never used by production.
     private volatile boolean testRecreateOnAdmission;
@@ -237,6 +250,7 @@ public final class DsActivity extends Activity {
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         if(BuildConfig.DEBUG && BuildConfig.E4M_RUNTIME) {
+            baselineAutomatic=getIntent().getBooleanExtra("dev.plump.emulator.E4R_BASELINE",false);
             automaticIntervalMs=Math.max(5_000,Math.min(600_000,getIntent().getLongExtra("dev.plump.emulator.E4Q_INTERVAL_MS",120_000)));
             automaticHistoryLimit=Math.max(1,Math.min(16,getIntent().getIntExtra("dev.plump.emulator.E4Q_HISTORY_LIMIT",8)));
         }
@@ -273,7 +287,9 @@ public final class DsActivity extends Activity {
                     return;
                 }
                 if(runtimeRead!=null)cancelRuntimeRead();
-                else if(!e4Switching && !runtimePrompt && !runtimePicker)openRom();
+                else if(automaticQueued.get() && e4Switching) {
+                    queuedRuntimeOpen=true;message("Game selection queued until checkpoint resolves");
+                } else if(!e4Switching && !runtimePrompt && !runtimePicker)openRom();
             }
             else if (BuildConfig.E4L_GENERAL) {
                 E4LFixtureCatalog.Entry[] entries=E4LFixtureCatalog.entries();
@@ -490,6 +506,18 @@ public final class DsActivity extends Activity {
                     if (fd != null) try { Os.close(fd); } catch (android.system.ErrnoException ignored) { }
                 }
             }, path -> new android.os.StatFs(path.toString()).getAvailableBytes(), point -> {
+                if(BuildConfig.DEBUG && BuildConfig.E4M_RUNTIME && point==CheckpointStore.FaultPoint.BEFORE_RENAME) {
+                    if(testPublicationDelayMs>0) {
+                        int delay=testPublicationDelayMs;testPublicationDelayMs=0;
+                        E4JourneyEvidence.record(DsActivity.this,"E4R_PUBLICATION_HOLD_READY ms="+delay);
+                        SystemClock.sleep(delay);
+                    }
+                    if(testCancelPublication) {
+                        testCancelPublication=false;
+                        E4JourneyEvidence.record(DsActivity.this,"E4R_PUBLICATION_CANCELED");
+                        throw new IOException("Disposable publication canceled before rename");
+                    }
+                }
                 if(BuildConfig.DEBUG && BuildConfig.E4M_RUNTIME && testHoldCheckpointPublication &&
                         point==CheckpointStore.FaultPoint.BEFORE_RENAME) {
                     testHoldCheckpointPublication=false;
@@ -577,6 +605,15 @@ public final class DsActivity extends Activity {
                 @Override public StorageOwnership checkpointOwnership() { return e4Bridge==null?null:e4Bridge.ownership(); }
                 @Override public long checkpointFrame() { return frames; }
                 @Override public boolean coherentAutoEnabled() { return BuildConfig.E4M_RUNTIME; }
+                @Override public boolean frameBoundaryAutomatic(){return BuildConfig.E4M_RUNTIME&&!baselineAutomatic;}
+                @Override public EmulatorSessionOwner.FrameCapture captureAtFrameBoundary(long run) throws IOException {
+                    if(!running.get())throw new IOException("Gameplay already stopped");
+                    return frameCheckpointMailbox.request(run,running::get);
+                }
+                @Override public void checkpointProfile(String stage,long micros) {
+                    if(BuildConfig.E4M_RUNTIME)
+                        E4JourneyEvidence.record(DsActivity.this,"E4R_STAGE mode="+(baselineAutomatic?"baseline":"boundary")+" stage="+stage+" us="+micros);
+                }
                 @Override public int coherentAutoLimit() { return automaticHistoryLimit; }
                 @Override public boolean checkpointNativeProgressChanged(){return nativeProgressChanged;}
                 @Override public boolean resumeAutomatic(java.util.function.BooleanSupplier resume) {
@@ -606,8 +643,8 @@ public final class DsActivity extends Activity {
                     } catch(android.system.ErrnoException e){allocated=-1;}
                     E4JourneyEvidence.record(DsActivity.this,"E4Q_AUTO_COMMITTED reason="+reason+" rom="+record.identity.romSha256+
                             " id="+record.id+" generation="+record.nativeGeneration+" frame="+record.captureFrame+
-                            " nativeSha="+record.nativeSha256+" machineSha="+record.machineSha256+
                             " allocated="+allocated+" ms="+ms);
+                    E4JourneyEvidence.record(DsActivity.this,"E4R_PAIR id="+record.id+" native="+record.nativeSha256+" machine="+record.machineSha256);
                 }
                 @Override public boolean reopenCoherentTimeline(HistoricalBranchStore.Branch branch,byte[] nativeSave,byte[] machineState) {
                     return DsActivity.this.reopenCoherentTimeline(branch,nativeSave,machineState);
@@ -624,29 +661,7 @@ public final class DsActivity extends Activity {
                     } catch (IOException failure) { throw new IllegalStateException(failure); }
                 }
                 @Override public CheckpointStore.Capture captureCheckpoint() {
-                    if (BuildConfig.E4_SLICE && !supportsCoherentCheckpoint())
-                        return CheckpointStore.Capture.unsupported(1,
-                                "E4A DLDI cannot safely load a serialized state over native FAT progress");
-                    int capabilities = NativeDs.serializerCapabilities();
-                    int apiVersion = NativeDs.serializerApiVersion();
-                    if (capabilities != PinnedCheckpointIdentity.REQUIRED_CAPABILITIES || apiVersion != 1)
-                        return CheckpointStore.Capture.unsupported(apiVersion,
-                                "Pinned melonDS serializer capability is unsupported");
-                    byte[][] captured;
-                    long begin=SystemClock.elapsedRealtimeNanos();
-                    try { captured = NativeDs.captureCheckpoint(); }
-                    catch (OutOfMemoryError exhausted) {
-                        return CheckpointStore.Capture.unsupported(apiVersion,
-                                "Not enough memory for a bounded melonDS checkpoint capture");
-                    }
-                    if (captured == null || captured.length != 2 || captured[0] == null || captured[1] == null)
-                        return CheckpointStore.Capture.unsupported(apiVersion,
-                                "Pinned melonDS state or cartridge EEPROM capture failed validation");
-                    if(BuildConfig.E4M_RUNTIME)
-                        E4JourneyEvidence.record(DsActivity.this,"E4P_CAPTURE machineBytes="+captured[0].length+
-                                " nativeBytes="+captured[1].length+" frame="+frames+
-                                " serializeMs="+((SystemClock.elapsedRealtimeNanos()-begin)/1000000));
-                    return CheckpointStore.Capture.supported(apiVersion, captured[0], captured[1]);
+                    return captureRuntimeCheckpoint();
                 }
                 @Override public void checkpointFailed(String detail) {
                     android.util.Log.w("Plump", "DS automatic checkpoint unavailable: " + detail);
@@ -763,7 +778,13 @@ public final class DsActivity extends Activity {
         if (coreReady && hostToken != null && sessionOwner.isCurrentHost(hostToken) && left != null && right != null) {
             int mask = left.mask() | right.mask();
             if (mask == 0 || sessionOwner.isCurrentRun(hostToken, runToken)) {
-                NativeDs.buttons(mask);
+                if(BuildConfig.E4M_RUNTIME) {
+                    synchronized(captureInputGate) {
+                        if(captureInputWindow && running.get())capturePresses|=mask&~liveButtonMask;
+                        liveButtonMask=mask;
+                        NativeDs.buttons(mask);
+                    }
+                } else NativeDs.buttons(mask);
                 if(BuildConfig.E4M_RUNTIME && mask!=0)inputEventNanos.set(System.nanoTime());
                 if (BuildConfig.E4B_JOURNEY)
                     android.util.Log.i("PlumpE4B", "E4B_BUTTON_MASK mask=" + mask);
@@ -1343,15 +1364,20 @@ public final class DsActivity extends Activity {
     }
 
     private void closeE4Game() {
+        if(BuildConfig.E4M_RUNTIME && automaticQueued.get() && e4Switching) {
+            queuedRuntimeClose=true;stopForLifecycle();return;
+        }
         if (!BuildConfig.E4B_JOURNEY || e4Destroyed || e4Switching || runtimePrompt || runtimeRead!=null || hostToken == null) return;
-        if (loaded && !sessionOwner.pause(hostToken)) {
+        boolean asyncCartridge=BuildConfig.E4M_RUNTIME && supportsCoherentCheckpoint();
+        if (loaded && !asyncCartridge && !sessionOwner.pause(hostToken)) {
             e4Update(new E4JourneyStatus(E4JourneyStatus.State.RECOVERY_REQUIRED,
                     e4GameName(gameId), 0, 0, "Cannot close until running frames stop"));
             return;
         }
         e4Switching = true;
+        if(asyncCartridge)stopForLifecycle();
         new Thread(() -> {
-            boolean closed = sessionOwner.closeHost(hostToken);
+            boolean closed = (!asyncCartridge || sessionOwner.pause(hostToken,"exit")) && sessionOwner.closeHost(hostToken);
             if (closed) {
                 android.util.Log.i("PlumpE4B", "E4B_SAVE_AND_CLOSE_SUCCESS");
                 E4JourneyEvidence.record(this, "SAVE_AND_CLOSE success=true");
@@ -1885,13 +1911,138 @@ public final class DsActivity extends Activity {
         } catch (NoSuchAlgorithmException impossible) { throw new AssertionError(impossible); }
     }
 
-    private void togglePause() {
-        if(BuildConfig.E4M_RUNTIME && automaticQueued.get() && e4Switching) {
-            synchronized(automaticLifecycleGate) {
-                userPaused=true;periodicStoppedForBackground=true;running.set(false);
+    private CheckpointStore.Capture captureRuntimeCheckpoint() {
+        if(BuildConfig.E4_SLICE && !supportsCoherentCheckpoint())
+            return CheckpointStore.Capture.unsupported(1,"Unsupported cartridge checkpoint route");
+        int capabilities=NativeDs.serializerCapabilities(),apiVersion=NativeDs.serializerApiVersion();
+        if(capabilities!=PinnedCheckpointIdentity.REQUIRED_CAPABILITIES || apiVersion!=1)
+            return CheckpointStore.Capture.unsupported(apiVersion,"Pinned serializer unavailable");
+        if(BuildConfig.DEBUG && BuildConfig.E4M_RUNTIME && failNextCapture) {
+            failNextCapture=false;
+            E4JourneyEvidence.record(this,"E4R_CAPTURE_FAULT");
+            return CheckpointStore.Capture.unsupported(1,"Disposable capture failure");
+        }
+        byte[][] captured;
+        long[] profile=BuildConfig.E4M_RUNTIME?new long[10]:null;
+        long begin=System.nanoTime();
+        try { captured=BuildConfig.E4M_RUNTIME?NativeDs.captureProfiled(profile,!baselineAutomatic):NativeDs.captureCheckpoint(); }
+        catch(OutOfMemoryError exhausted){return CheckpointStore.Capture.unsupported(apiVersion,"Bounded capture allocation failed");}
+        if(captured==null||captured.length!=2||captured[0]==null||captured[1]==null)
+            return CheckpointStore.Capture.unsupported(apiVersion,"Native capture failed");
+        if(BuildConfig.E4M_RUNTIME) {
+            E4JourneyEvidence.record(this,"E4R_NATIVE mode="+(baselineAutomatic?"baseline":"boundary")+" frame="+frames+
+                    " totalUs="+((System.nanoTime()-begin)/1000)+" lock="+profile[0]+" size="+profile[1]+
+                    " alloc="+profile[2]+" extract="+profile[3]+" serialize="+profile[4]+" recheck="+profile[5]+
+                    " jniAlloc="+profile[6]+" jniCopy="+profile[7]+" jniOther="+profile[8]+" bytes="+profile[9]);
+        }
+        return CheckpointStore.Capture.supported(apiVersion,captured[0],captured[1]);
+    }
+
+    // Executed only by the frame thread after retro_run returns. No storage
+    // or ownership transition is performed here. The owner awaits this result.
+    private void serviceFrameCheckpoint(long token) {
+        if(!BuildConfig.E4M_RUNTIME)return;
+        var request=frameCheckpointMailbox.take(token);
+        if(request==null)return;
+        if(!running.get() || !sessionOwner.isCurrentRun(hostToken,token)) {
+            request.complete(null,new IOException("Frame capture canceled by lifecycle"));
+            return;
+        }
+        long start=System.nanoTime();
+        nextCaptureGapFrame=frames+1;
+        synchronized(captureInputGate){captureInputWindow=true;}
+        try {
+            if(BuildConfig.DEBUG && holdNextCapture) {
+                holdNextCapture=false;
+                E4JourneyEvidence.record(this,"E4R_CAPTURE_HOLD_READY frame="+frames);
+                SystemClock.sleep(1200);
             }
-            pauseButton.setText("Resume");
-            message("Pausing after the current checkpoint publication");
+            var capture=captureRuntimeCheckpoint();
+            request.complete(new EmulatorSessionOwner.FrameCapture(token,frames,capture),null);
+        }catch(RuntimeException | OutOfMemoryError e) {
+            request.complete(null,new IOException("Frame capture failed",e));
+        } finally {
+            synchronized(captureInputGate){captureInputWindow=false;}
+            E4JourneyEvidence.record(this,"E4R_BOUNDARY frame="+frames+" us="+((System.nanoTime()-start)/1000));
+        }
+    }
+
+    private void stopForLifecycle() {
+        synchronized(automaticLifecycleGate) {
+            periodicStoppedForBackground=true;
+            running.set(false);
+            frameCheckpointMailbox.cancelPending();
+            synchronized(captureInputGate){capturePresses=0;captureInputWindow=false;}
+        }
+    }
+
+    /** UI owns the desired lifecycle state; workers own native/storage transitions. */
+    private void queueLifecyclePause(String reason) {
+        if(e4Switching || hostToken==null)return;
+        e4Switching=true;
+        stopForLifecycle();
+        final EmulatorSessionOwner.HostToken host=hostToken;
+        long start=System.nanoTime();
+        new Thread(()->{
+            boolean ok=sessionOwner.pause(host,reason);
+            runOnUiThread(()->{
+                periodicStoppedForBackground=false;
+                e4Switching=false;
+                E4JourneyEvidence.record(this,"E4R_LIFECYCLE_PAUSE reason="+reason+" ok="+ok+" ms="+((System.nanoTime()-start)/1000000));
+                finishRuntimeTransition(ok);
+            });
+        },"Plump-runtime-pause").start();
+    }
+
+    private void finishRuntimeTransition(boolean ok) {
+        if(e4Destroyed){maybeRetireRuntimeHost();return;}
+        if(!ok) {
+            running.set(false);userPaused=true;pauseButton.setText("Resume");
+            queuedRuntimeOpen=queuedRuntimeClose=false;
+            message("Transition unresolved; verified progress preserved");
+            return;
+        }
+        if(queuedRuntimeClose){queuedRuntimeClose=false;closeE4Game();return;}
+        if(queuedRuntimeOpen && foreground && !runtimePicker && !runtimePrompt) {
+            queuedRuntimeOpen=false;openRom();return;
+        }
+        if(pendingRuntimeUri!=null){drainRuntimeSelection();return;}
+        if(loaded && foreground && !userPaused && !runtimePicker && !runtimePrompt &&
+                !sessionOwner.isCurrentRun(hostToken,runToken))resumeRuntimeAsync();
+    }
+
+    private void resumeRuntimeAsync() {
+        if(e4Switching || hostToken==null || e4Destroyed || !foreground || userPaused)return;
+        e4Switching=true;
+        runtimeResumePending=true;
+        final EmulatorSessionOwner.HostToken host=hostToken;
+        new Thread(()->{
+            boolean ok=foreground&&!userPaused&&!e4Destroyed&&sessionOwner.resume(host);
+            runOnUiThread(()->{
+                runtimeResumePending=false;
+                e4Switching=false;
+                if(periodicStoppedForBackground || !foreground || userPaused || e4Destroyed) {
+                    periodicStoppedForBackground=false;
+                    queueLifecyclePause("background");
+                } else {
+                    if(ok)pauseButton.setText("Pause");
+                    E4JourneyEvidence.record(this,"E4R_LIFECYCLE_RESUME ok="+ok);
+                    finishRuntimeTransition(ok);
+                }
+            });
+        },"Plump-runtime-resume").start();
+    }
+
+    private void togglePause() {
+        if(BuildConfig.E4M_RUNTIME && loaded && supportsCoherentCheckpoint() && !runtimePrompt && !runtimePicker) {
+            if(e4Switching && !automaticQueued.get() && !periodicStoppedForBackground)return;
+            userPaused=!userPaused;
+            pauseButton.setText(userPaused?"Resume":"Pause");
+            if(userPaused) {
+                stopForLifecycle();
+                if(!e4Switching)queueLifecyclePause("pause");
+            } else if(!e4Switching)resumeRuntimeAsync();
+            E4JourneyEvidence.record(this,"E4R_USER_PAUSE desired="+userPaused+" pending="+e4Switching);
             return;
         }
         if (BuildConfig.E4_SLICE && (e4Switching || runtimePrompt)) {
@@ -1927,11 +2078,13 @@ public final class DsActivity extends Activity {
     }
 
     private boolean startOwnedLoops(long token) {
-        if (!loaded || !coreReady || !foreground || userPaused) return false;
-        if ((emulatorThread != null && emulatorThread.isAlive()) || (audioThread != null && audioThread.isAlive()))
-            return false;
-        if (!running.compareAndSet(false, true)) return false;
-        runToken = token;
+        synchronized(automaticLifecycleGate) {
+            if (!loaded || !coreReady || !foreground || userPaused || e4Destroyed) return false;
+            if ((emulatorThread != null && emulatorThread.isAlive()) || (audioThread != null && audioThread.isAlive()))
+                return false;
+            if (!running.compareAndSet(false, true)) return false;
+            runToken = token;
+        }
         lastStats = SystemClock.elapsedRealtime();
         final long resumeStart=SystemClock.elapsedRealtimeNanos();
         audioUnderruns.set(0);
@@ -1945,21 +2098,31 @@ public final class DsActivity extends Activity {
             DsFrameTiming timings = new DsFrameTiming();
             while (running.get() && sessionOwner.isCurrentRun(hostToken, token)) {
                 long start = System.nanoTime();
-                NativeDs.frame();
+                int latched=0;
+                if(BuildConfig.E4M_RUNTIME) {
+                    synchronized(captureInputGate){latched=capturePresses;capturePresses=0;}
+                }
+                if(latched!=0)NativeDs.frameLatched(latched);else NativeDs.frame();
                 long completed=System.nanoTime();
+                if(latched!=0)E4JourneyEvidence.record(this,"E4R_INPUT_LATCH consumed="+latched+" frame="+(frames+1));
                 long inputTime=inputEventNanos.get();
                 if(inputTime>0 && inputTime<=start && inputEventNanos.compareAndSet(inputTime,0))
                     E4JourneyEvidence.record(this,"E4Q_INPUT_NEXT_FRAME ms="+((completed-inputTime)/1000000)+" duringAuto="+automaticQueued.get());
+                if(BuildConfig.E4M_RUNTIME && nextCaptureGapFrame>0 && frames+1==nextCaptureGapFrame) {
+                    E4JourneyEvidence.record(this,"E4R_FRAME_GAP mode=boundary us="+((completed-lastCompletedFrameNanos)/1000));
+                    nextCaptureGapFrame=0;
+                }
                 if(firstFrame) {
                     firstFrame=false;
                     if(BuildConfig.E4M_RUNTIME && automaticQueued.get() && lastCompletedFrameNanos>0)
-                        E4JourneyEvidence.record(this,"E4Q_FRAME_GAP ms="+((completed-lastCompletedFrameNanos)/1000000));
+                        E4JourneyEvidence.record(this,"E4R_FRAME_GAP mode=baseline us="+((completed-lastCompletedFrameNanos)/1000));
                     if(BuildConfig.E4M_RUNTIME) E4JourneyEvidence.record(this,"E4P_FIRST_FRAME ms="+((SystemClock.elapsedRealtimeNanos()-resumeStart)/1000000));
                 }
                 lastCompletedFrameNanos=completed;
                 long frameNs = completed - start;
                 timings.record(frameNs);
                 ++frames;
+                serviceFrameCheckpoint(token);
                 if (BuildConfig.E4B_JOURNEY && frames == 180)
                     E4JourneyEvidence.record(this, "REAL_DS_FRAMES " + NativeDs.stats());
                 long now = SystemClock.elapsedRealtime();
@@ -2035,21 +2198,14 @@ public final class DsActivity extends Activity {
                         // A background event during resumed publication stops the
                         // loops immediately. Reconcile the receipt only after
                         // publication relinquishes the owner and storage leases.
-                        boolean reconciled=!periodicStoppedForBackground || !sessionOwner.isCurrentHost(host) ||
-                                sessionOwner.pause(host,userPaused?"pause":"background");
+                        boolean reconcile=periodicStoppedForBackground || !foreground || userPaused || e4Destroyed;
                         periodicStoppedForBackground=false;
                         e4Switching=false;automaticQueued.set(false);
-                        if(e4Destroyed){maybeRetireRuntimeHost();return;}
-                        if(safe && reconciled && foreground && !userPaused && !runtimePicker && !runtimePrompt &&
-                                sessionOwner.isCurrentHost(host)) {
-                            boolean resumed=sessionOwner.resume(host);
-                            E4JourneyEvidence.record(this,"E4Q_AUTO_RESUME reason="+reason+" success="+resumed+
-                                    " operationMs="+(SystemClock.elapsedRealtime()-began));
-                            if(!resumed){userPaused=true;pauseButton.setText("Resume");message("Automatic resume blocked; native history retained");}
-                        }else if(!safe || !reconciled){
-                            running.set(false);userPaused=true;pauseButton.setText("Resume");
-                            message("Automatic pause failed; recovery required");
-                        }
+                        E4JourneyEvidence.record(this,"E4R_AUTO_DONE mode="+(baselineAutomatic?"baseline":"boundary")+
+                                " reason="+reason+" ok="+safe+" ms="+(SystemClock.elapsedRealtime()-began)+" reconcile="+reconcile);
+                        if(reconcile && safe && sessionOwner.isCurrentHost(host)) {
+                            queueLifecyclePause(userPaused?"pause":"background");
+                        } else finishRuntimeTransition(safe);
                     });
                 }
             },"Plump-auto-checkpoint").start();
@@ -2058,6 +2214,10 @@ public final class DsActivity extends Activity {
 
     private void pumpAudio(long token) {
         AudioTrack output = null;
+        final long opening=System.nanoTime();
+        long submitted=0,nonzero=0,totalValues=0,window=opening,lastPcm=0,emptySince=0,depletedSince=0;
+        long maxSourceGap=0,maxDepleted=0;
+        int lastUnderruns=0;
         try {
             int rate = NativeDs.audioRate();
             int min = AudioTrack.getMinBufferSize(rate, AudioFormat.CHANNEL_OUT_STEREO,
@@ -2070,6 +2230,9 @@ public final class DsActivity extends Activity {
                     Math.max(min, 16384), AudioTrack.MODE_STREAM, AudioManager.AUDIO_SESSION_ID_GENERATE);
             if (output.getState() != AudioTrack.STATE_INITIALIZED) throw new IllegalStateException("AudioTrack unavailable");
             output.play();
+            if(BuildConfig.E4M_RUNTIME)E4JourneyEvidence.record(this,"E4R_AUDIO_START openUs="+((System.nanoTime()-opening)/1000)+
+                    " sinceStopUs="+(lastAudioStopNanos==0?0:(System.nanoTime()-lastAudioStopNanos)/1000)+
+                    " bufferFrames="+output.getBufferSizeInFrames()+" rate="+rate);
             if (BuildConfig.E4B_JOURNEY)
                 android.util.Log.i("PlumpE4B", "E4B_AUDIO_TRACK_STARTED rate=" + rate +
                         " channel=stereo format=PCM16");
@@ -2084,6 +2247,38 @@ public final class DsActivity extends Activity {
                     lastUnderrunSample = now;
                 }
                 int size = NativeDs.drain(samples);
+                if(BuildConfig.E4M_RUNTIME) {
+                    long at=System.nanoTime();
+                    long head=Integer.toUnsignedLong(output.getPlaybackHeadPosition());
+                    long queued=Math.max(0,submitted-head);
+                    if(size==0) {
+                        if(emptySince==0)emptySince=at;
+                        if(queued<=2 && submitted>0 && depletedSince==0)depletedSince=at;
+                    } else {
+                        if(lastPcm!=0) {
+                            long gap=at-lastPcm;
+                            maxSourceGap=Math.max(maxSourceGap,gap);
+                            long depleted=depletedSince==0?0:at-depletedSince;
+                            maxDepleted=Math.max(maxDepleted,depleted);
+                            if(gap>35_000_000 || depleted>0)
+                                E4JourneyEvidence.record(this,"E4R_PCM_GAP mode="+(baselineAutomatic?"baseline":"boundary")+
+                                        " sourceUs="+gap/1000+" depletedUs="+depleted/1000+
+                                        " queuedFrames="+queued+" underruns="+output.getUnderrunCount()+" auto="+automaticQueued.get());
+                        } else E4JourneyEvidence.record(this,"E4R_AUDIO_FIRST_PCM us="+((at-opening)/1000)+
+                                " sinceStopUs="+(lastAudioStopNanos==0?0:(at-lastAudioStopNanos)/1000));
+                        lastPcm=at;emptySince=depletedSince=0;
+                        for(int i=0;i<size;i++)if(samples[i]!=0)nonzero++;
+                        totalValues+=size;
+                    }
+                    if(at-window>=3_000_000_000L) {
+                        int underruns=output.getUnderrunCount();
+                        E4JourneyEvidence.record(this,"E4R_AUDIO_WINDOW mode="+(baselineAutomatic?"baseline":"boundary")+
+                                " pcmValues="+totalValues+" nonzero="+nonzero+" queuedFrames="+queued+
+                                " maxSourceUs="+maxSourceGap/1000+" depletedUs="+maxDepleted/1000+
+                                " underruns="+(underruns-lastUnderruns));
+                        window=at;nonzero=totalValues=maxSourceGap=maxDepleted=0;lastUnderruns=underruns;
+                    }
+                }
                 if (size == 0) { SystemClock.sleep(5); continue; }
                 if (BuildConfig.E4B_JOURNEY && !e4BLoggedAudioSamples) {
                     e4BLoggedAudioSamples = true;
@@ -2095,7 +2290,7 @@ public final class DsActivity extends Activity {
                     int result = output.write(samples, written, size - written, AudioTrack.WRITE_NON_BLOCKING);
                     if (result < 0) throw new IllegalStateException("PCM output failed: " + result);
                     if (result == 0) SystemClock.sleep(3);
-                    else written += result;
+                    else {written += result;submitted+=result/2;}
                 }
             }
         } catch (Exception failure) {
@@ -2103,19 +2298,33 @@ public final class DsActivity extends Activity {
             running.set(false);
             sessionOwner.noteSaveFailure(hostToken, token);
         } finally {
-            if (output != null) try { output.pause(); output.flush(); output.release(); }
-            catch (IllegalStateException ignored) { }
+            if (output != null) try {
+                lastAudioStopNanos=System.nanoTime();
+                if(BuildConfig.E4M_RUNTIME)E4JourneyEvidence.record(this,"E4R_AUDIO_STOP auto="+automaticQueued.get()+
+                        " submitted="+submitted+" played="+Integer.toUnsignedLong(output.getPlaybackHeadPosition())+
+                        " underruns="+output.getUnderrunCount());
+                output.pause(); output.flush(); output.release();
+            } catch (IllegalStateException ignored) { }
         }
     }
 
     private boolean stopAndSave() {
         running.set(false);
+        frameCheckpointMailbox.cancelPending();
+        nextCaptureGapFrame=0;
+        long stopStart=System.nanoTime();
         if (bottom != null && coreReady) bottom.release();
         if (left != null) left.releaseAll();
         if (right != null) right.releaseAll();
-        if (coreReady) NativeDs.buttons(0);
+        if (coreReady) {
+            synchronized(captureInputGate){capturePresses=liveButtonMask=0;captureInputWindow=false;NativeDs.buttons(0);}
+        }
+        long joinStart=System.nanoTime();
         boolean coreStopped = join(emulatorThread);
+        long coreDone=System.nanoTime();
         boolean audioStopped = join(audioThread);
+        if(BuildConfig.E4M_RUNTIME)E4JourneyEvidence.record(this,"E4R_QUIESCE inputUs="+((joinStart-stopStart)/1000)+
+                " frameJoinUs="+((coreDone-joinStart)/1000)+" audioJoinUs="+((System.nanoTime()-coreDone)/1000));
         if (!coreStopped || !audioStopped) {
             message("DS threads did not stop; save and core unload blocked");
             return false;
@@ -2140,7 +2349,9 @@ public final class DsActivity extends Activity {
             try {
                 return e4Bridge.ownership().run(VirtualSdGenerationStore.NO_CANCELLATION,()->{
                     // Cartridge generations and timeline metadata consume capacity too.
+                    long begin=System.nanoTime();
                     if(loaded && NativeDs.saveSize()>0) e4Bridge.ownership().require(8L*1024*1024);
+                    if(BuildConfig.E4M_RUNTIME)E4JourneyEvidence.record(this,"E4R_STAGE stage=native-save-admission us="+((System.nanoTime()-begin)/1000));
                     return saveCartridge(report,callbackRun);
                 });
             } catch(IOException failure) {
@@ -2167,7 +2378,9 @@ public final class DsActivity extends Activity {
             if (activeIdentity == null || timelineStore == null)
                 throw new IOException("Active timeline identity is unavailable; cartridge save blocked");
             String branchId = activeBranch == null ? null : activeBranch.id;
+            long verifyStart=System.nanoTime();
             timelineStore.assertWritable(activeIdentity, branchId, destination);
+            long extractStart=System.nanoTime();
             int size = NativeDs.saveSize();
             if (size == 0) return true; // Homebrew virtual SD files are NOT cartridge SRAM.
             if (size < 0 || size > 1024 * 1024)
@@ -2175,6 +2388,8 @@ public final class DsActivity extends Activity {
             byte[] data = NativeDs.snapshot();
             if (data == null || data.length != size)
                 throw new IOException("DS cartridge SRAM returned no complete snapshot");
+            if(BuildConfig.E4M_RUNTIME)E4JourneyEvidence.record(this,"E4R_NATIVE_SAVE assertUs="+((extractStart-verifyStart)/1000)+
+                    " extractUs="+((System.nanoTime()-extractStart)/1000));
             long saveStart=BuildConfig.E4M_RUNTIME?android.os.SystemClock.elapsedRealtime():0;
             if(BuildConfig.E4M_RUNTIME && timelineStore.matchesVerifiedNative(activeIdentity,branchId,destination,data)) {
                 E4JourneyEvidence.record(this,"E4M_CARTRIDGE_UNCHANGED rom="+gameId+" sha256="+ActiveTimelineStore.sha256(data)+
@@ -2182,13 +2397,18 @@ public final class DsActivity extends Activity {
                 return true;
             }
             writeAttempted = true;
+            long journalStart=System.nanoTime();
             destination.write(gameId, data);
+            long selectorStart=System.nanoTime();
             ActiveTimelineStore.SelectionResult pointer = timelineStore.recordDurableSave(
                     activeIdentity, branchId, destination, data);
             if (!pointer.committed || pointer.nativeGeneration <= 0 ||
                     !ActiveTimelineStore.sha256(data).equals(pointer.nativeSha256))
                 throw new IOException("Active timeline native generation failed post-write verification");
-            if(BuildConfig.E4M_RUNTIME)nativeProgressChanged=true;
+            if(BuildConfig.E4M_RUNTIME){
+                nativeProgressChanged=true;
+                E4JourneyEvidence.record(this,"E4R_NATIVE_SAVE journalUs="+((selectorStart-journalStart)/1000)+" selectorUs="+((System.nanoTime()-selectorStart)/1000));
+            }
             if(BuildConfig.E4L_GENERAL)
                 E4JourneyEvidence.record(this,(BuildConfig.E4M_RUNTIME?"E4M_CARTRIDGE_COMMITTED":"E4L_CARTRIDGE_COMMITTED")+" rom="+gameId+
                         " generation="+pointer.nativeGeneration+" sha256="+pointer.nativeSha256+
@@ -2519,22 +2739,24 @@ public final class DsActivity extends Activity {
 
     @Override protected void onResume() {
         super.onResume();
-        foreground = true;
+        foreground=true;
+        if(BuildConfig.E4M_RUNTIME && supportsCoherentCheckpoint()) {
+            if(loaded && !userPaused && !e4Switching && !runtimePrompt && !runtimePicker &&
+                    !sessionOwner.isCurrentRun(hostToken,runToken))resumeRuntimeAsync();
+            return;
+        }
         if (loaded && !userPaused && !e4Switching && !runtimePrompt && !runtimePicker && !sessionOwner.resume(hostToken))
             message("DS resume blocked; prior stop, save or receipt is unresolved");
     }
 
     @Override protected void onPause() {
-        synchronized(automaticLifecycleGate) {
-            foreground=false;
-            if(BuildConfig.E4M_RUNTIME && automaticQueued.get() && e4Switching) {
-                periodicStoppedForBackground=true;
-                running.set(false);
+        foreground=false;
+        if(BuildConfig.E4M_RUNTIME && supportsCoherentCheckpoint() && hostToken!=null) {
+            if(!e4Switching || automaticQueued.get() || periodicStoppedForBackground || runtimeResumePending) {
+                stopForLifecycle();
+                if(!e4Switching)queueLifecyclePause(runtimePicker?"switch":"background");
             }
-        }
-        // The E4A switch worker started only after the UI thread paused its
-        // old run. Do not wait on its 128 MiB allocation while Android pauses.
-        if (hostToken != null && !(BuildConfig.E4_SLICE && e4Switching) &&
+        } else if (hostToken != null && !(BuildConfig.E4_SLICE && e4Switching) &&
                 !sessionOwner.pause(hostToken,runtimePicker?"switch":"background"))
             message("DS background pause unresolved; core switch and resume are blocked");
         super.onPause();
@@ -2549,6 +2771,13 @@ public final class DsActivity extends Activity {
         super.onNewIntent(intent);
         if(BuildConfig.DEBUG && BuildConfig.E4M_RUNTIME && !e4Destroyed &&
                 RUNTIME_HANDOFF.owns(runtimeClient)) {
+            if(intent.hasExtra("dev.plump.emulator.E4R_BASELINE")&&!e4Switching)
+                baselineAutomatic=intent.getBooleanExtra("dev.plump.emulator.E4R_BASELINE",false);
+            if(intent.hasExtra("dev.plump.emulator.E4R_DELAY_PUBLICATION_MS"))
+                testPublicationDelayMs=Math.max(0,Math.min(8000,intent.getIntExtra("dev.plump.emulator.E4R_DELAY_PUBLICATION_MS",0)));
+            if(intent.getBooleanExtra("dev.plump.emulator.E4R_CANCEL_PUBLICATION",false))testCancelPublication=true;
+            if(intent.getBooleanExtra("dev.plump.emulator.E4R_FAIL_CAPTURE",false))failNextCapture=true;
+            if(intent.getBooleanExtra("dev.plump.emulator.E4R_HOLD_CAPTURE",false))holdNextCapture=true;
             if(intent.hasExtra("dev.plump.emulator.E4Q_INTERVAL_MS"))
                 automaticIntervalMs=Math.max(5000,Math.min(600000,intent.getLongExtra("dev.plump.emulator.E4Q_INTERVAL_MS",120000)));
             if(intent.hasExtra("dev.plump.emulator.E4Q_HISTORY_LIMIT"))
@@ -2596,7 +2825,7 @@ public final class DsActivity extends Activity {
             e4Destroyed=true;
             synchronized(automaticLifecycleGate) {
                 foreground=false;
-                if(automaticQueued.get()){periodicStoppedForBackground=true;running.set(false);}
+                if(automaticQueued.get()){periodicStoppedForBackground=true;running.set(false);frameCheckpointMailbox.cancelPending();}
             }
             runtimeKeepProgress=!isFinishing() || isChangingConfigurations() ||
                     RUNTIME_HANDOFF.hasReplacement(runtimeClient);

@@ -58,11 +58,15 @@ def main():
     global BUILD,ROM,ROM_SHA
     if len(sys.argv) not in (4,5):raise ValueError("SAVE SYSTEM RESULT [alpha|beta]")
     if len(sys.argv)==5:
-        BUILD=ROOT/"app/build/p4-e4q"
         variant=sys.argv[4]
-        assert variant in ("alpha","beta")
-        ROM="app/build/p4-e4q/roms/"+variant+".nds"
-        if variant=="beta":ROM_SHA="208b0e263da0c6820175b871c39bdcb2e331390cf5725a821218b8f0d03d1a02"
+        phase="p4-e4q"
+        if variant.startswith("e4r-"):
+            phase="p4-e4r";variant=variant[4:]
+        BUILD=ROOT/"app/build"/phase
+        assert variant in ("alpha","beta","audio") and (variant!="audio" or phase=="p4-e4r")
+        ROM="app/build/"+phase+"/roms/"+variant+".nds"
+        ROM_SHA={"alpha":ROM_SHA,"beta":"208b0e263da0c6820175b871c39bdcb2e331390cf5725a821218b8f0d03d1a02",
+                 "audio":"e20554ef3117ea774d0f572148837637716d1c4af49b0f4b3c8ca17007c20a67"}[variant]
     save,system,result=(owned(p) for p in sys.argv[1:4])
     def session(core,run):
         response("READY")
@@ -81,15 +85,18 @@ def main():
                 elif op=="CAPTURE":
                     before=snapshot(core,0)
                     start=time.monotonic_ns();n=core.retro_serialize_size()
+                    sized=time.monotonic_ns()
                     assert 0<n<=64*1024*1024
-                    buf=ct.create_string_buffer(n);assert core.retro_serialize(buf,n)
+                    buf=ct.create_string_buffer(n);allocated=time.monotonic_ns()
+                    assert core.retro_serialize(buf,n)
+                    serialized=time.monotonic_ns()
                     state=buf.raw
                     elapsed=(time.monotonic_ns()-start)//1000000
                     assert snapshot(core,0)==before
                     ram=split_state(state,before)
                     assert ram==snapshot(core,2)
                     write_fresh(owned(fields[1]),state);write_fresh(owned(fields[2]),before)
-                    response(f"OK CAPTURE state={sha(state)} native={sha(before)} ram={sha(ram)} bytes={n} ms={elapsed}")
+                    response(f"OK CAPTURE state={sha(state)} native={sha(before)} ram={sha(ram)} bytes={n} ms={elapsed} sizeUs={(sized-start)//1000} allocUs={(allocated-sized)//1000} serializeUs={(serialized-allocated)//1000}")
                 elif op=="NATIVE":
                     data=owned(fields[1]).read_bytes();put(core,data)
                     response("OK NATIVE "+sha(data))

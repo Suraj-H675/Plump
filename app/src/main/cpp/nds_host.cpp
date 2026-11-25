@@ -12,6 +12,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <chrono>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -77,6 +79,12 @@ ANativeWindow* lowerWindow = nullptr;
 std::string systemDir, saveDir;
 std::vector<uint8_t> rom;
 bool loaded = false;
+#ifdef PLUMP_E4M_RUNTIME
+// Single owned scratch allocation, protected by coreMutex, released on unload.
+// No state bytes escape except through freshly owned Java arrays.
+std::unique_ptr<uint8_t[]> checkpointScratch;
+size_t checkpointScratchSize=0;
+#endif
 #ifdef PLUMP_E3_DLDI_TEST
 bool experimentalDldi = false; // Written only while holding coreMutex.
 #endif
@@ -86,6 +94,9 @@ bool experimentalDldi = false; // Written only while holding coreMutex.
 // retro_deinit -> callback registration -> retro_init before the next load.
 bool needsCoreReset = false;
 std::atomic<uint32_t> buttonMask{0};
+#ifdef PLUMP_E4M_RUNTIME
+uint32_t latchedFrameMask=0; // only under coreMutex during one retro_run
+#endif
 std::atomic<uint64_t> touchState{0};
 std::atomic<uint64_t> videoFrames{0}, postedFrames{0}, rejectedFrames{0};
 double fps = 59.8261, audioRate = 32768;
@@ -221,7 +232,11 @@ int16_t input(unsigned port, unsigned device, unsigned index, unsigned id) {
     if (port != 0 || index != 0) return 0;
     if (device == 1) {
         if (id >= 32) return 0;
-        return (buttonMask.load(std::memory_order_relaxed) >> id) & 1;
+        auto mask=buttonMask.load(std::memory_order_relaxed);
+#ifdef PLUMP_E4M_RUNTIME
+        mask|=latchedFrameMask;
+#endif
+        return (mask >> id) & 1;
     }
     if (device == 6) {
         const uint64_t touch = touchState.load(std::memory_order_relaxed);
@@ -262,8 +277,15 @@ jstring problem(JNIEnv* env,const char* message) { return env->ExceptionCheck()?
 void unload() {
     if (loaded) api.unload();
     loaded = false;
+#ifdef PLUMP_E4M_RUNTIME
+    checkpointScratch.reset();
+    checkpointScratchSize=0;
+#endif
     rom.clear();
     buttonMask = 0;
+#ifdef PLUMP_E4M_RUNTIME
+    latchedFrameMask=0;
+#endif
     touchState = 0;
     emptyAudio();
     videoFrames = postedFrames = rejectedFrames = 0;
@@ -508,6 +530,16 @@ Java_dev_plump_emulator_NativeDs_frame(JNIEnv*, jclass) {
     std::lock_guard<std::mutex> lock(coreMutex);
     if (loaded) api.run();
 }
+#ifdef PLUMP_E4M_RUNTIME
+extern "C" JNIEXPORT void JNICALL
+Java_dev_plump_emulator_NativeDs_frameLatched(JNIEnv*,jclass,jint mask) {
+    std::lock_guard<std::mutex> lock(coreMutex);
+    if(!loaded)return;
+    latchedFrameMask=static_cast<uint32_t>(mask);
+    api.run();
+    latchedFrameMask=0;
+}
+#endif
 extern "C" JNIEXPORT jbyteArray JNICALL
 Java_dev_plump_emulator_NativeDs_snapshot(JNIEnv* env, jclass) {
     std::lock_guard<std::mutex> lock(coreMutex);
@@ -533,25 +565,53 @@ Java_dev_plump_emulator_NativeDs_serializerApiVersion(JNIEnv*, jclass) {
     return api.apiVersion ? static_cast<jint>(api.apiVersion()) : -1;
 }
 
-extern "C" JNIEXPORT jobjectArray JNICALL
-Java_dev_plump_emulator_NativeDs_captureCheckpoint(JNIEnv* env, jclass) {
+static jobjectArray captureCheckpointLocked(JNIEnv* env, jlongArray metrics, bool reuse) {
+    using Clock=std::chrono::steady_clock;
+    auto tick=[](){return std::chrono::duration_cast<std::chrono::microseconds>(
+        Clock::now().time_since_epoch()).count();};
+    const auto begin=tick();
     std::lock_guard<std::mutex> lock(coreMutex);
+    const auto acquired=tick();
     constexpr size_t MAX_MACHINE_BYTES = 64 * 1024 * 1024;
     constexpr size_t MAX_NATIVE_BYTES = 1024 * 1024;
     if (!loaded || !api.serializeSize || !api.serialize || !api.unserialize ||
             !api.apiVersion || api.apiVersion() != 1) return nullptr;
 
     const size_t stateSize = api.serializeSize();
+    const auto sized=tick();
     const size_t nativeSize = api.memorySize(0);
     void* nativeData = api.memoryData(0);
     if (stateSize == 0 || stateSize > MAX_MACHINE_BYTES ||
             nativeSize == 0 || nativeSize > MAX_NATIVE_BYTES || !nativeData) return nullptr;
 
     try {
-        std::vector<uint8_t> state(stateSize);
+        const auto allocating=tick();
+        std::vector<uint8_t> state;
+        uint8_t* machine=nullptr;
+#ifdef PLUMP_E4M_RUNTIME
+        if(reuse) {
+            if(checkpointScratchSize!=stateSize) {
+                checkpointScratch.reset();
+                checkpointScratchSize=0;
+                checkpointScratch.reset(new uint8_t[stateSize]);
+                checkpointScratchSize=stateSize;
+            }
+            machine=checkpointScratch.get();
+            // Upstream skips reserved header/section bytes. Preserve the
+            // previous zero-initialized buffer semantics on every reuse.
+            std::memset(machine,0,stateSize);
+        } else
+#endif
+        {
+            state.resize(stateSize);
+            machine=state.data();
+        }
         std::vector<uint8_t> nativeSave(nativeSize);
+        const auto allocated=tick();
         std::memcpy(nativeSave.data(), nativeData, nativeSize);
-        if (!api.serialize(state.data(), state.size())) return nullptr;
+        const auto extracted=tick();
+        if (!api.serialize(machine,stateSize)) return nullptr;
+        const auto serialized=tick();
 
         const size_t afterSize = api.memorySize(0);
         void* afterData = api.memoryData(0);
@@ -562,11 +622,14 @@ Java_dev_plump_emulator_NativeDs_captureCheckpoint(JNIEnv* env, jclass) {
             return nullptr;
         }
 
+        const auto checked=tick();
         jbyteArray stateArray = env->NewByteArray(static_cast<jsize>(stateSize));
         if (!stateArray) return nullptr;
+        const auto javaAllocated=tick();
         env->SetByteArrayRegion(stateArray, 0, static_cast<jsize>(stateSize),
-                                reinterpret_cast<const jbyte*>(state.data()));
+                                reinterpret_cast<const jbyte*>(machine));
         if (env->ExceptionCheck()) { env->DeleteLocalRef(stateArray); return nullptr; }
+        const auto transferred=tick();
         jbyteArray nativeArray = env->NewByteArray(static_cast<jsize>(nativeSize));
         if (!nativeArray) { env->DeleteLocalRef(stateArray); return nullptr; }
         env->SetByteArrayRegion(nativeArray, 0, static_cast<jsize>(nativeSize),
@@ -590,11 +653,29 @@ Java_dev_plump_emulator_NativeDs_captureCheckpoint(JNIEnv* env, jclass) {
         }
         env->DeleteLocalRef(stateArray);
         env->DeleteLocalRef(nativeArray);
+        if(metrics && env->GetArrayLength(metrics)==10 && !env->ExceptionCheck()) {
+            const jlong values[]={acquired-begin,sized-acquired,allocated-allocating,
+                extracted-allocated,serialized-extracted,checked-serialized,
+                javaAllocated-checked,transferred-javaAllocated,tick()-transferred,
+                static_cast<jlong>(stateSize)};
+            env->SetLongArrayRegion(metrics,0,10,values);
+        }
         return env->ExceptionCheck() ? nullptr : result;
     } catch (const std::bad_alloc&) {
         return nullptr;
     }
 }
+
+extern "C" JNIEXPORT jobjectArray JNICALL
+Java_dev_plump_emulator_NativeDs_captureCheckpoint(JNIEnv* env,jclass) {
+    return captureCheckpointLocked(env,nullptr,false);
+}
+#ifdef PLUMP_E4M_RUNTIME
+extern "C" JNIEXPORT jobjectArray JNICALL
+Java_dev_plump_emulator_NativeDs_captureProfiled(JNIEnv* env,jclass,jlongArray metrics,jboolean reuse) {
+    return captureCheckpointLocked(env,metrics,reuse==JNI_TRUE);
+}
+#endif
 
 extern "C" JNIEXPORT jstring JNICALL
 Java_dev_plump_emulator_NativeDs_restoreCheckpoint(JNIEnv* env, jclass, jbyteArray stateArray,

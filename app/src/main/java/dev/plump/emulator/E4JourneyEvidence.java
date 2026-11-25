@@ -54,7 +54,7 @@ final class E4JourneyEvidence {
             long existing = Files.exists(path) ? Files.size(path) : 0;
             byte[] line = (android.os.SystemClock.elapsedRealtime() + " " + event + "\n")
                     .getBytes(StandardCharsets.UTF_8);
-            if (existing + line.length > MAX_BYTES) return;
+            if (existing + line.length > (BuildConfig.E4M_RUNTIME?512*1024:MAX_BYTES)) return;
             try (FileChannel out = FileChannel.open(path,
                     StandardOpenOption.WRITE, StandardOpenOption.CREATE, StandardOpenOption.APPEND)) {
                 ByteBuffer buffer = ByteBuffer.wrap(line);

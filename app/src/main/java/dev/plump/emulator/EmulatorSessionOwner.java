@@ -48,6 +48,12 @@ final class EmulatorSessionOwner {
         default StorageOwnership checkpointOwnership() { return null; }
         default long checkpointFrame() { return 0; }
         default boolean coherentAutoEnabled() { return false; }
+        default boolean frameBoundaryAutomatic() { return false; }
+        default FrameCapture captureAtFrameBoundary(long run) throws IOException {
+            throw new IOException("Frame boundary capture unavailable");
+        }
+        default void checkpointProfile(String stage,long micros) {}
+
         default int coherentAutoLimit() { return 0; }
         default boolean checkpointNativeProgressChanged() { return false; }
         default boolean resumeAutomatic(java.util.function.BooleanSupplier resume) { return false; }
@@ -705,6 +711,99 @@ final class EmulatorSessionOwner {
         }
     }
 
+    static final class FrameCapture {
+        final long run,frame;
+        final CheckpointStore.Capture capture;
+        FrameCapture(long run,long frame,CheckpointStore.Capture capture) {
+            this.run=run;this.frame=frame;this.capture=capture;
+        }
+    }
+
+    private static long microsSince(long start){return (System.nanoTime()-start)/1000;}
+
+    /** The accepted journal/selector transaction, using the immutable native
+     * bytes from the exact captured frame rather than rereading a live core.
+     * Called only under the coordinated lease and the owner's transition lock.
+     * Failure after a possible write must block normal execution and recovery. */
+    private static GameSaveStore.Recovery commitCapturedCanonical(Host host,
+            CheckpointStore.Identity identity,byte[] bytes) throws IOException {
+        var timelines=host.activeTimelineStore();
+        var canonical=host.canonicalGameSaveStore();
+        long begin=System.nanoTime();
+        timelines.assertWritable(identity,null,canonical);
+        boolean same=timelines.matchesVerifiedNative(identity,null,canonical,bytes);
+        host.checkpointProfile("native-verify",microsSince(begin));
+        if(!same) {
+            host.checkpointOwnership().require(8L*1024*1024);
+            try {
+                begin=System.nanoTime();
+                canonical.write(identity.romSha256,bytes);
+                host.checkpointProfile("native-journal",microsSince(begin));
+                begin=System.nanoTime();
+                var result=timelines.recordDurableSave(identity,null,canonical,bytes);
+                if(!result.committed || result.nativeGeneration<=0 ||
+                        !ActiveTimelineStore.sha256(bytes).equals(result.nativeSha256))
+                    throw new IOException("Captured native journal publication unresolved");
+                host.checkpointProfile("native-selector",microsSince(begin));
+            }catch(IOException | RuntimeException | OutOfMemoryError e) {
+                timelines.markAmbiguous(identity);
+                throw e;
+            }
+        }
+        var verified=timelines.verifiedCanonical(identity,canonical);
+        if(verified.generation<=0 || !java.security.MessageDigest.isEqual(verified.bytes,bytes))
+            throw new IOException("Captured native bytes not durable");
+        return verified;
+    }
+
+    /** No pause receipt or thread teardown: the session remains RUNNING.
+     * Native progress is committed from the owned capture before the machine
+     * pair can be published. The old native authority remains valid until the
+     * same existing journal/selector transaction completes. */
+    private boolean frameBoundaryCheckpoint(HostToken token,Session session,Host host,long run,String reason) {
+        long start=System.nanoTime();
+        var storage=host.checkpointOwnership();
+        var control=VirtualSdGenerationStore.NO_CANCELLATION;
+        CheckpointStore.Record record=null;
+        String failure=null;
+        final boolean[] nativeUnresolved={false};
+        try {
+            record=storage.run(control,()->{
+                long stage=System.nanoTime();
+                var identity=coherentIdentity(host,session);
+                admitCoherent(host,identity,CheckpointStore.Kind.AUTO);
+                host.checkpointProfile("admission",microsSince(stage));
+                var boundary=host.captureAtFrameBoundary(run);
+                if(boundary.run!=run || !isCurrentRun(token,run) || boundary.frame<=0 ||
+                        boundary.frame<=session.lastAutoAttemptFrame ||
+                        boundary.capture==null || !boundary.capture.supported ||
+                        boundary.capture.libretroApi!=identity.libretroApi)
+                    throw new IOException("Frame capture unavailable, duplicate or stale");
+                session.lastAutoAttemptFrame=boundary.frame;
+                host.automaticBoundaryCaptured(reason,boundary.frame,microsSince(start)/1000);
+                stage=System.nanoTime();
+                DsCheckpointPair.verify(identity,boundary.capture.machineState,boundary.capture.nativeSave);
+                host.checkpointProfile("pair-validation",microsSince(stage));
+                // No later live save may interleave while this lease and the
+                // transition lock are held. A newer guest write stays in RAM.
+                nativeUnresolved[0]=true;
+                var durable=commitCapturedCanonical(host,identity,boundary.capture.nativeSave);
+                nativeUnresolved[0]=false;
+                var captured=new CoherentCapture(identity,boundary.capture,session,boundary.frame,durable.generation);
+                stage=System.nanoTime();
+                try {
+                    return publishCoherentOwned(host,session,captured,control,CheckpointStore.Kind.AUTO);
+                }finally{host.checkpointProfile("publication",microsSince(stage));}
+            });
+            session.lastCheckpointFrame=record.captureFrame;
+        }catch(IOException | RuntimeException | OutOfMemoryError e) {
+            failure=e.getMessage()==null?e.getClass().getSimpleName():e.getMessage();
+            if(nativeUnresolved[0])markRecovery(session,true);
+        }
+        host.automaticCheckpointResult(reason,record,failure,microsSince(start)/1000);
+        return !nativeUnresolved[0];
+    }
+
     /** Owned immutable capture. Only this owner consumes the arrays returned by
      * the quiesced native host. Never references mutable guest memory. */
     private static final class CoherentCapture {
@@ -732,8 +831,12 @@ final class EmulatorSessionOwner {
     private CoherentCapture captureCoherentOwned(Host host,Session session,
             VirtualSdGenerationStore.TransactionControl control,CheckpointStore.Kind kind) throws IOException {
         CheckpointStore.Identity identity=coherentIdentity(host,session);
+        long stage=System.nanoTime();
         admitCoherent(host,identity,kind);
+        host.checkpointProfile("paused-admission",microsSince(stage));
+        stage=System.nanoTime();
         GameSaveStore.Recovery durable=host.activeTimelineStore().verifiedCanonical(identity,host.canonicalGameSaveStore());
+        host.checkpointProfile("paused-native-verify",microsSince(stage));
         long frame=host.checkpointFrame();
         if(frame<=0 || session.runToken<=0 || durable.generation<=0)
             throw new IOException("No durable guest execution boundary");
@@ -742,10 +845,14 @@ final class EmulatorSessionOwner {
         if(frame!=host.checkpointFrame())throw new IOException("Guest execution advanced during checkpoint capture");
         if(captured==null||!captured.supported||captured.libretroApi!=identity.libretroApi)
             throw new IOException(captured==null?"No machine capture":captured.error==null?"Serializer capability mismatch":captured.error);
+        stage=System.nanoTime();
         DsCheckpointPair.verify(identity,captured.machineState,captured.nativeSave);
+        host.checkpointProfile("paused-pair-validation",microsSince(stage));
+        stage=System.nanoTime();
         GameSaveStore.Recovery after=host.activeTimelineStore().verifiedCanonical(identity,host.canonicalGameSaveStore());
         if(after.generation!=durable.generation || !java.security.MessageDigest.isEqual(after.bytes,captured.nativeSave))
             throw new IOException("Capture no longer matches durable native generation");
+        host.checkpointProfile("paused-native-reverify",microsSince(stage));
         return new CoherentCapture(identity,captured,session,frame,after.generation);
     }
 
@@ -785,6 +892,8 @@ final class EmulatorSessionOwner {
             if(entry==null||session==null||!isCurrentRun(token,expectedRun)||session.branchId!=null||
                     !entry.host.coherentAutoEnabled()||!entry.host.coherentCheckpointAvailable())return false;
             Host host=entry.host;
+            if(host.frameBoundaryAutomatic())
+                return frameBoundaryCheckpoint(token,session,host,expectedRun,reason);
             long start=System.nanoTime();
             StorageOwnership storage=host.checkpointOwnership();
             var control=VirtualSdGenerationStore.NO_CANCELLATION;
@@ -795,7 +904,10 @@ final class EmulatorSessionOwner {
                 host.automaticCheckpointResult(reason,null,e.getMessage(),(System.nanoTime()-start)/1000000);
                 return true;
             }
+            host.checkpointProfile("baseline-admission",microsSince(start));
+            long stopStart=System.nanoTime();
             if(!pauseInternal(token,reason,false))return false;
+            host.checkpointProfile("baseline-stop-and-receipt",microsSince(stopStart));
             long frame=host.checkpointFrame();
             session.lastAutoAttemptFrame=frame;
             CoherentCapture capture=null;
@@ -806,7 +918,9 @@ final class EmulatorSessionOwner {
             }catch(IOException | RuntimeException | OutOfMemoryError e){failure=e.getMessage();}
             // Resume is guarded by the Activity's foreground gate. No other
             // owner transition can interleave while this worker publishes.
+            long restart=System.nanoTime();
             host.resumeAutomatic(()->resume(token));
+            host.checkpointProfile("baseline-restart-and-receipt",microsSince(restart));
             CheckpointStore.Record record=null;
             if(capture!=null) {
                 final CoherentCapture immutable=capture;
@@ -1200,7 +1314,11 @@ final class EmulatorSessionOwner {
         SessionReceiptStore store;
         synchronized (this) { store = receipts; }
         if (store == null) throw new IOException("Session receipt storage unavailable");
+        long start=System.nanoTime();
         store.publish(toReceiptConsole(session.console), session.gameId, state);
+        HostEntry entry;
+        synchronized(this){entry=hosts.get(session.console);}
+        if(entry!=null)entry.host.checkpointProfile("receipt-"+state,microsSince(start));
         return true;
     }
 

@@ -33,9 +33,11 @@ final class NativeDs {
     static native long[] snapshotE3DldiStatus();
     static native String load(byte[] rom);
     static native void frame();
+    static native void frameLatched(int pressedDuringCapture);
     static native int serializerCapabilities();
     static native int serializerApiVersion();
     static native byte[][] captureCheckpoint();
+    static native byte[][] captureProfiled(long[] micros,boolean reuse);
     static native String restoreCheckpoint(byte[] machineState, byte[] nativeSave);
     /** E4P only: no SRAM overlay; verify embedded state and restored RAM. */
     static native String restoreCoherentCheckpoint(byte[] machineState,byte[] nativeSave);
