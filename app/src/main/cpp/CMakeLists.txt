@@ -8,10 +8,11 @@ target_compile_features(plump_ds_host PRIVATE cxx_std_17)
 target_link_libraries(plump_ds_host PRIVATE android log dl)
 
 if(PLUMP_E4M_RUNTIME)
-    set(PINNED_MELONDS "${CMAKE_CURRENT_SOURCE_DIR}/../../../build/p4-e4f-candidate/deps/melonds-src/src")
-    set(PINNED_CORE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../build/e4g-core/jniLibs/${ANDROID_ABI}")
-    file(SHA256 "${PINNED_CORE_DIR}/libmelondsds_libretro.so" PINNED_HASH)
-    if(NOT PINNED_HASH STREQUAL "9846373535250be9aed51256c90d8312bde597d872194d7340f7de148e0983cd")
+    set(PINNED_MELONDS "${CMAKE_CURRENT_SOURCE_DIR}/../../../build/p4-e4o/core/deps/melonds-src/src")
+    set(PINNED_CORE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../build/p4-e4o/core/proof-link")
+    set(PINNED_CORE "${PINNED_CORE_DIR}/libmelondsds_libretro.so")
+    file(SHA256 "${PINNED_CORE}" PINNED_HASH)
+    if(NOT PINNED_HASH STREQUAL "e493445bf389605c7ff92bddf6debee163ac3241425f467bc86a265c5e92c4ab")
         message(FATAL_ERROR "Runtime proof requires exact accepted ARM64 core")
     endif()
     # This adapter crosses C++ ABI boundaries, unlike the ordinary Libretro host.
@@ -27,7 +28,7 @@ if(PLUMP_E4M_RUNTIME)
         "Platform.h=d87135c85e60a9fa0adf2ce66eefdf77d37c225d80687ef976e3b98c62356083"
         "ROMList.h=be8cbd7915e5320de7140dca4ea9d4f796b71fc5c0ca909ef1af9d9616ead97a"
         "Savestate.h=396bd3734ef4e96ded07b70925f1e67f1b14ad36448c82c732a82aa345045b4b"
-        "Utils.h=db383e60ba06358e3f04d20fee54e0d83aa78e5ec93052906c00f10f0c359c44"
+        "Utils.h=52744d27a6ef63571b4110f035c0dc72bef9e04a8c71a4483fbd96cc740baf3f"
         "fatfs/ff.h=4b08fb7b639e081ffe644f8bd180dafff43f95c640c5dfea82048d10b0958158"
         "fatfs/ffconf.h=569f6924c7f6fdf0c1c1d08cc37886bd971d9f3028cc67b73a944f973b653362"
         "types.h=a6ff1d964bbc9d83bbf516646feb97e8c5b1814f4f4a110dfb756b7925a04385"

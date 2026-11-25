@@ -42,7 +42,7 @@ def owned(raw, build=BUILD):
         raise ValueError("Only owned nonsymlink E4L build paths allowed")
     return p
 
-def main(argv=None, *, build=BUILD, fixtures=FIXTURES, schedule=None, sram_in=None, sram_out=False, rewind=False):
+def main(argv=None, *, build=BUILD, fixtures=FIXTURES, schedule=None, sram_in=None, sram_out=False, rewind=False, failure_probe=None):
     argv=sys.argv if argv is None else argv
     if len(argv)!=8: raise SystemExit("FIXTURE SAVE SYSTEM RESULT plain|sd|provision|cut-provision FRAMES none|write|rewrite")
     fixture, save, system, result, mode, frames, action=argv[1:]
@@ -131,10 +131,13 @@ def main(argv=None, *, build=BUILD, fixtures=FIXTURES, schedule=None, sram_in=No
             return int(115<=frame<128 and key==(8 if action=="write" else 0))
         return int(fixture=="cartridge" and 115<=frame<128 and key==8)
     core=ct.CDLL(str(CORE))
-    for name,callback in zip(("retro_set_environment","retro_set_video_refresh","retro_set_audio_sample",
+    callbacks=list(zip(("retro_set_environment","retro_set_video_refresh","retro_set_audio_sample",
                               "retro_set_audio_sample_batch","retro_set_input_poll","retro_set_input_state"),
-                             (environment,video,audio,audio_batch,poll,input_state)):
-        fn=getattr(core,name);fn.argtypes=[type(callback)];fn(callback)
+                             (environment,video,audio,audio_batch,poll,input_state)))
+    def bind():
+        for name,callback in callbacks:
+            fn=getattr(core,name);fn.argtypes=[type(callback)];fn(callback)
+    bind()
     core.retro_load_game.argtypes=[ct.POINTER(GameInfo)];core.retro_load_game.restype=ct.c_bool
     core.retro_get_memory_size.argtypes=[ct.c_uint];core.retro_get_memory_size.restype=ct.c_size_t
     core.retro_get_memory_data.argtypes=[ct.c_uint];core.retro_get_memory_data.restype=ct.c_void_p
@@ -147,6 +150,14 @@ def main(argv=None, *, build=BUILD, fixtures=FIXTURES, schedule=None, sram_in=No
     loaded=False;fields=None
     t=time.monotonic_ns();core.retro_init()
     try:
+        if failure_probe is not None:
+            failure_probe(core, info)
+            # Same host process and loaded DSO, full libretro retirement and
+            # callback re-registration, as in the actual JNI reset path.
+            core.retro_unload_game()
+            core.retro_deinit()
+            bind()
+            core.retro_init()
         loaded=bool(core.retro_load_game(ct.byref(info)))
         if not loaded:raise RuntimeError("Pinned core refused licensed input")
         loaded_at=time.monotonic_ns();initial=status(core);sram=core.retro_get_memory_size(0)

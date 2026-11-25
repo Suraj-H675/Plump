@@ -1,0 +1,254 @@
+--- a/src/NDSCart/CartSD.cpp
++++ b/src/NDSCart/CartSD.cpp
+@@ -17,6 +17,7 @@
+ */
+ 
+ #include "CartSD.h"
++#include <cstring>
+ #include "../NDS.h"
+ #include "../Utils.h"
+ 
+@@ -49,6 +50,21 @@
+ // The SD card is destroyed by the optional's destructor
+ 
+ 
++// DLDI words are little-endian and may be at arbitrary byte offsets.
++static u32 ReadDLDIWord(const u8* p)
++{
++    return u32(p[0]) | (u32(p[1]) << 8) | (u32(p[2]) << 16) | (u32(p[3]) << 24);
++}
++static void WriteDLDIWord(u8* p, u32 value)
++{
++    for (unsigned i = 0; i < 4; ++i)
++        p[i] = static_cast<u8>(value >> (8*i));
++}
++static void RelocateDLDIWord(u8* p, u32 delta)
++{
++    WriteDLDIWord(p, ReadDLDIWord(p) + delta);
++}
++
+ void CartSD::ApplyDLDIPatchAt(u8* binary, u32 dldioffset, const u8* patch, u32 patchlen, bool readonly) const
+ {
+     if (patch[0x0D] > binary[dldioffset+0x0F])
+@@ -57,14 +73,14 @@
+         return;
+     }
+ 
+-    Log(LogLevel::Info, "existing driver is: %s\n", &binary[dldioffset+0x10]);
+-    Log(LogLevel::Info, "new driver is: %s\n", &patch[0x10]);
+-
+-    u32 memaddr = *(u32*)&binary[dldioffset+0x40];
++    Log(LogLevel::Info, "existing driver is: %.48s\n", &binary[dldioffset+0x10]);
++    Log(LogLevel::Info, "new driver is: %.48s\n", &patch[0x10]);
++
++    u32 memaddr = ReadDLDIWord(&binary[dldioffset+0x40]);
+     if (memaddr == 0)
+-        memaddr = *(u32*)&binary[dldioffset+0x68] - 0x80;
+-
+-    u32 patchbase = *(u32*)&patch[0x40];
++        memaddr = ReadDLDIWord(&binary[dldioffset+0x68]) - 0x80;
++
++    u32 patchbase = ReadDLDIWord(&patch[0x40]);
+     u32 delta = memaddr - patchbase;
+ 
+     u32 patchsize = 1 << patch[0x0D];
+@@ -72,64 +88,64 @@
+ 
+     memcpy(&binary[dldioffset], patch, patchlen);
+ 
+-    *(u32*)&binary[dldioffset+0x40] += delta;
+-    *(u32*)&binary[dldioffset+0x44] += delta;
+-    *(u32*)&binary[dldioffset+0x48] += delta;
+-    *(u32*)&binary[dldioffset+0x4C] += delta;
+-    *(u32*)&binary[dldioffset+0x50] += delta;
+-    *(u32*)&binary[dldioffset+0x54] += delta;
+-    *(u32*)&binary[dldioffset+0x58] += delta;
+-    *(u32*)&binary[dldioffset+0x5C] += delta;
+-
+-    *(u32*)&binary[dldioffset+0x68] += delta;
+-    *(u32*)&binary[dldioffset+0x6C] += delta;
+-    *(u32*)&binary[dldioffset+0x70] += delta;
+-    *(u32*)&binary[dldioffset+0x74] += delta;
+-    *(u32*)&binary[dldioffset+0x78] += delta;
+-    *(u32*)&binary[dldioffset+0x7C] += delta;
++    RelocateDLDIWord(&binary[dldioffset+0x40], delta);
++    RelocateDLDIWord(&binary[dldioffset+0x44], delta);
++    RelocateDLDIWord(&binary[dldioffset+0x48], delta);
++    RelocateDLDIWord(&binary[dldioffset+0x4C], delta);
++    RelocateDLDIWord(&binary[dldioffset+0x50], delta);
++    RelocateDLDIWord(&binary[dldioffset+0x54], delta);
++    RelocateDLDIWord(&binary[dldioffset+0x58], delta);
++    RelocateDLDIWord(&binary[dldioffset+0x5C], delta);
++
++    RelocateDLDIWord(&binary[dldioffset+0x68], delta);
++    RelocateDLDIWord(&binary[dldioffset+0x6C], delta);
++    RelocateDLDIWord(&binary[dldioffset+0x70], delta);
++    RelocateDLDIWord(&binary[dldioffset+0x74], delta);
++    RelocateDLDIWord(&binary[dldioffset+0x78], delta);
++    RelocateDLDIWord(&binary[dldioffset+0x7C], delta);
+ 
+     u8 fixmask = patch[0x0E];
+ 
+     if (fixmask & 0x01)
+     {
+-        u32 fixstart = *(u32*)&patch[0x40] - patchbase;
+-        u32 fixend = *(u32*)&patch[0x44] - patchbase;
++        u32 fixstart = ReadDLDIWord(&patch[0x40]) - patchbase;
++        u32 fixend = ReadDLDIWord(&patch[0x44]) - patchbase;
+ 
+         for (u32 addr = fixstart; addr < fixend; addr+=4)
+         {
+-            u32 val = *(u32*)&binary[dldioffset+addr];
++            u32 val = ReadDLDIWord(&binary[dldioffset+addr]);
+             if (val >= patchbase && val < patchend)
+-                *(u32*)&binary[dldioffset+addr] += delta;
++                RelocateDLDIWord(&binary[dldioffset+addr], delta);
+         }
+     }
+     if (fixmask & 0x02)
+     {
+-        u32 fixstart = *(u32*)&patch[0x48] - patchbase;
+-        u32 fixend = *(u32*)&patch[0x4C] - patchbase;
++        u32 fixstart = ReadDLDIWord(&patch[0x48]) - patchbase;
++        u32 fixend = ReadDLDIWord(&patch[0x4C]) - patchbase;
+ 
+         for (u32 addr = fixstart; addr < fixend; addr+=4)
+         {
+-            u32 val = *(u32*)&binary[dldioffset+addr];
++            u32 val = ReadDLDIWord(&binary[dldioffset+addr]);
+             if (val >= patchbase && val < patchend)
+-                *(u32*)&binary[dldioffset+addr] += delta;
++                RelocateDLDIWord(&binary[dldioffset+addr], delta);
+         }
+     }
+     if (fixmask & 0x04)
+     {
+-        u32 fixstart = *(u32*)&patch[0x50] - patchbase;
+-        u32 fixend = *(u32*)&patch[0x54] - patchbase;
++        u32 fixstart = ReadDLDIWord(&patch[0x50]) - patchbase;
++        u32 fixend = ReadDLDIWord(&patch[0x54]) - patchbase;
+ 
+         for (u32 addr = fixstart; addr < fixend; addr+=4)
+         {
+-            u32 val = *(u32*)&binary[dldioffset+addr];
++            u32 val = ReadDLDIWord(&binary[dldioffset+addr]);
+             if (val >= patchbase && val < patchend)
+-                *(u32*)&binary[dldioffset+addr] += delta;
++                RelocateDLDIWord(&binary[dldioffset+addr], delta);
+         }
+     }
+     if (fixmask & 0x08)
+     {
+-        u32 fixstart = *(u32*)&patch[0x58] - patchbase;
+-        u32 fixend = *(u32*)&patch[0x5C] - patchbase;
++        u32 fixstart = ReadDLDIWord(&patch[0x58]) - patchbase;
++        u32 fixend = ReadDLDIWord(&patch[0x5C]) - patchbase;
+ 
+         memset(&binary[dldioffset+fixstart], 0, fixend-fixstart);
+     }
+@@ -140,11 +156,11 @@
+         binary[dldioffset+0x64] &= ~0x02;
+ 
+         // make writeSectors() return failure
+-        u32 writesec_addr = *(u32*)&binary[dldioffset+0x74];
++        u32 writesec_addr = ReadDLDIWord(&binary[dldioffset+0x74]);
+         writesec_addr -= memaddr;
+         writesec_addr += dldioffset;
+-        *(u32*)&binary[writesec_addr+0x00] = 0xE3A00000; // mov r0, #0
+-        *(u32*)&binary[writesec_addr+0x04] = 0xE12FFF1E; // bx lr
++        WriteDLDIWord(&binary[writesec_addr+0x00], 0xE3A00000); // mov r0, #0
++        WriteDLDIWord(&binary[writesec_addr+0x04], 0xE12FFF1E); // bx lr
+     }
+ 
+     Log(LogLevel::Debug, "applied DLDI patch at %08X\n", dldioffset);
+@@ -152,26 +168,33 @@
+ 
+ void CartSD::ApplyDLDIPatch(const u8* patch, u32 patchlen, bool readonly)
+ {
+-    if (*(u32*)&patch[0] != 0xBF8DA5ED ||
+-        *(u32*)&patch[4] != 0x69684320 ||
+-        *(u32*)&patch[8] != 0x006D6873)
++    if (!patch || patchlen < 0x80 || ReadDLDIWord(&patch[0]) != 0xBF8DA5ED ||
++        ReadDLDIWord(&patch[4]) != 0x69684320 ||
++        ReadDLDIWord(&patch[8]) != 0x006D6873)
+     {
+         Log(LogLevel::Error, "bad DLDI patch\n");
+         return;
+     }
+ 
+-    u32 offset = *(u32*)&ROM[0x20];
+-    u32 size = *(u32*)&ROM[0x2C];
+-
++    u32 offset = ReadDLDIWord(&ROM[0x20]);
++    u32 size = ReadDLDIWord(&ROM[0x2C]);
++
++    if (offset > ROMLength || size > ROMLength - offset)
++        return;
+     u8* binary = &ROM[offset];
+ 
+-    for (u32 i = 0; i < size; )
+-    {
+-        if (*(u32*)&binary[i  ] == 0xBF8DA5ED &&
+-            *(u32*)&binary[i+4] == 0x69684320 &&
+-            *(u32*)&binary[i+8] == 0x006D6873)
++    for (u32 i = 0; i <= size && size - i >= 12; )
++    {
++        if (ReadDLDIWord(&binary[i  ]) == 0xBF8DA5ED &&
++            ReadDLDIWord(&binary[i+4]) == 0x69684320 &&
++            ReadDLDIWord(&binary[i+8]) == 0x006D6873)
+         {
+             Log(LogLevel::Debug, "DLDI structure found at %08X (%08X)\n", i, offset+i);
++            // The driver header and replacement must fit in the ARM9 binary.
++            // The source driver name is bounded to its 48-byte header field.
++            if (size - i < 0x80 || patchlen > size - i ||
++                patch[0x0D] >= 31 || (1u << patch[0x0D]) > size - i)
++                return;
+             ApplyDLDIPatchAt(binary, i, patch, patchlen, readonly);
+             i += patchlen;
+         }
+--- a/src/Utils.cpp
++++ b/src/Utils.cpp
+@@ -22,7 +22,7 @@
+ 
+ namespace melonDS
+ {
+-std::pair<std::unique_ptr<u8[]>, u32> PadToPowerOf2(std::unique_ptr<u8[]>&& data, u32 len) noexcept
++std::pair<std::unique_ptr<u8[]>, u32> PadToPowerOf2(std::unique_ptr<u8[]>&& data, u32 len)
+ {
+     if (data == nullptr || len == 0)
+         return {nullptr, 0};
+@@ -40,7 +40,7 @@
+     return {std::move(newdata), newlen};
+ }
+ 
+-std::pair<std::unique_ptr<u8[]>, u32> PadToPowerOf2(const u8* data, u32 len) noexcept
++std::pair<std::unique_ptr<u8[]>, u32> PadToPowerOf2(const u8* data, u32 len)
+ {
+     if (len == 0)
+         return {nullptr, 0};
+@@ -54,7 +54,7 @@
+     return {std::move(newdata), newlen};
+ }
+ 
+-std::unique_ptr<u8[]> CopyToUnique(const u8* data, u32 len) noexcept
++std::unique_ptr<u8[]> CopyToUnique(const u8* data, u32 len)
+ {
+     if (data == nullptr || len == 0)
+         return nullptr;
+--- a/src/Utils.h
++++ b/src/Utils.h
+@@ -32,11 +32,11 @@
+ /// If \c data is \c nullptr, returns <tt>{nullptr, 0}</tt>.
+ /// Otherwise, return a copy of \c data with zero-padding to the next power of 2.
+ /// @post \c data is \c nullptr, even if it doesn't need to be copied.
+-std::pair<std::unique_ptr<u8[]>, u32> PadToPowerOf2(std::unique_ptr<u8[]>&& data, u32 len) noexcept;
++std::pair<std::unique_ptr<u8[]>, u32> PadToPowerOf2(std::unique_ptr<u8[]>&& data, u32 len);
+ 
+-std::pair<std::unique_ptr<u8[]>, u32> PadToPowerOf2(const u8* data, u32 len) noexcept;
++std::pair<std::unique_ptr<u8[]>, u32> PadToPowerOf2(const u8* data, u32 len);
+ 
+-std::unique_ptr<u8[]> CopyToUnique(const u8* data, u32 len) noexcept;
++std::unique_ptr<u8[]> CopyToUnique(const u8* data, u32 len);
+ 
+ template <typename T>
+ T GetMSBit(T val)

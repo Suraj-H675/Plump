@@ -528,6 +528,28 @@ public final class EmulatorSessionOwnerTest {
         assertTrue(open(owner, token, GAME_B).opened);
     }
 
+    @Test public void allocationFailureRetiresPartialLoadWithoutNewSessionReceipt() throws Exception {
+        Path root = temporary.newFolder().toPath();
+        EmulatorSessionOwner owner = new EmulatorSessionOwner();
+        FakeHost host = new FakeHost();
+        var token = attach(owner, root, EmulatorSessionOwner.Console.DS, host);
+        assertTrue(owner.initialize(token));
+        assertTrue(open(owner, token, GAME_A).opened);
+        assertTrue(owner.resume(token));
+        AtomicInteger discarded = new AtomicInteger();
+        var result=owner.open(token,GAME_B,new EmulatorSessionOwner.GameLoader() {
+            public String loadAndRestore() {throw new OutOfMemoryError("injected JNI allocation");}
+            public void discardFailedLoad(){discarded.incrementAndGet();}
+        });
+        assertFalse(result.opened);
+        assertEquals(1,discarded.get());
+        assertFalse(owner.hasLoadedGame(token));
+        assertEquals(SessionReceiptStore.State.CLOSED,owner.readReceipt(EmulatorSessionOwner.Console.DS,GAME_A).state);
+        assertEquals(SessionReceiptStore.State.UNKNOWN,owner.readReceipt(EmulatorSessionOwner.Console.DS,GAME_B).state);
+        assertFalse(owner.resume(token));
+        assertTrue(open(owner,token,GAME_A).opened);
+    }
+
     @Test public void failedPartialRomCleanupMustBlockFurtherGamesAndOtherConsole() throws Exception {
         Path root = temporary.newFolder().toPath();
         EmulatorSessionOwner owner = new EmulatorSessionOwner();

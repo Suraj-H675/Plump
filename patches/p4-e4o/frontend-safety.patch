@@ -1,0 +1,69 @@
+--- a/src/libretro/retro/info.hpp
++++ b/src/libretro/retro/info.hpp
+@@ -30,7 +30,7 @@
+ 
+     class GameInfo {
+     public:
+-        GameInfo(const retro_game_info& info) noexcept;
++        GameInfo(const retro_game_info& info);
+ 
+         std::string_view GetPath() const noexcept { return _path; }
+         std::span<const std::byte> GetData() const noexcept {
+--- a/src/libretro/retro/info.cpp
++++ b/src/libretro/retro/info.cpp
+@@ -19,7 +19,7 @@
+ #include <cstring>
+ #include <libretro.h>
+ 
+-retro::GameInfo::GameInfo(const retro_game_info& info) noexcept :
++retro::GameInfo::GameInfo(const retro_game_info& info) :
+     _path(info.path ? info.path : ""),
+     _data(info.data && info.size ? std::make_unique<std::byte[]>(info.size) : nullptr),
+     _size(info.size),
+--- a/src/libretro/core/core.cpp
++++ b/src/libretro/core/core.cpp
+@@ -698,6 +698,9 @@
+ 
+     return true;
+ }
++catch (const std::bad_alloc&) {
++    return false;
++}
+ catch (const config_exception& e) {
+     retro::error("{}", e.what());
+ 
+--- a/src/libretro/libretro.cpp
++++ b/src/libretro/libretro.cpp
+@@ -81,7 +81,7 @@
+     retro_assert(MelonDsDs::Core.IsInitialized());
+ }
+ 
+-PUBLIC_SYMBOL bool retro_load_game(const struct retro_game_info *info) {
++PUBLIC_SYMBOL bool retro_load_game(const struct retro_game_info *info) try {
+     ZoneScopedN(TracyFunction);
+     if (info) {
+         ZoneText(info->path, strlen(info->path));
+@@ -94,7 +94,7 @@
+     std::span<const retro_game_info> content = info ? std::span(info, 1) : std::span<const retro_game_info>();
+ 
+     return MelonDsDs::Core.LoadGame(MelonDsDs::MELONDSDS_GAME_TYPE_NDS, content);
+-}
++} catch (...) { return false; }
+ 
+ PUBLIC_SYMBOL void retro_get_system_av_info(struct retro_system_av_info *info) {
+     ZoneScopedN(TracyFunction);
+@@ -138,12 +138,12 @@
+     return RETRO_REGION_NTSC;
+ }
+ 
+-PUBLIC_SYMBOL bool retro_load_game_special(unsigned type, const struct retro_game_info *info, size_t num) {
++PUBLIC_SYMBOL bool retro_load_game_special(unsigned type, const struct retro_game_info *info, size_t num) try {
+     ZoneScopedN(TracyFunction);
+     retro::debug("retro_load_game_special({}, {}, {})", MelonDsDs::get_game_type_name(type), fmt::ptr(info), num);
+ 
+     return MelonDsDs::Core.LoadGame(type, std::span(info, num));
+-}
++} catch (...) { return false; }
+ 
+ // We deinitialize all these variables just in case the frontend doesn't unload the dynamic library.
+ // It might be keeping the library around for debugging purposes,

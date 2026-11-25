@@ -16,15 +16,21 @@ import java.util.concurrent.TimeUnit;
 /** Real-core host integration for the generalized close/provision path. */
 public final class E4LStorageHostProbe {
     private static final long MIB=1024*1024,SIZE=128*MIB,FLOOR=2816*MIB,BUDGET=640*MIB;
-    private static final String CORE="55035f7f0e471e6816264eac2481c493682da2812fa724623a3b0c8a77b3373d";
+    private static String CORE="55035f7f0e471e6816264eac2481c493682da2812fa724623a3b0c8a77b3373d";
+    private static boolean E4O;
     private static Path SCOPE=Path.of("app/build/p4-e4l").toAbsolutePath().normalize();
     private static final Path SEED=Path.of("app/build/p4-e3a/baseline/dldi_sd_card.bin").toAbsolutePath();
     private static final VirtualSdGenerationStore.TransactionControl NORMAL=VirtualSdGenerationStore.NO_CANCELLATION;
 
     public static void main(String[] args)throws Exception {
+        E4O=args.length==4 && args[0].equals("e4o-nested");
+        if(E4O) {
+            args[0]="nested";
+            CORE="497e0a0f898f96b6458699c20f4f77eda9a42235e6e450a6fef037f59997ee40";
+        }
         boolean e4n=args.length==4 && (args[0].equals("directory")||args[0].equals("nested"));
         boolean runtime=args.length==4 && (args[0].equals("paint")||e4n);
-        if(runtime) SCOPE=Path.of(e4n?"app/build/p4-e4n":"app/build/p4-e4m").toAbsolutePath().normalize();
+        if(runtime) SCOPE=Path.of(E4O?"app/build/p4-e4o":e4n?"app/build/p4-e4n":"app/build/p4-e4m").toAbsolutePath().normalize();
         if(args.length!=4 || !(args[0].equals("example")||args[0].equals("multi")||runtime))
             throw new IllegalArgumentException("example|multi FRESH_ROOT LICENSED_ROM ORACLE_PATCHED_ROM");
         String fixture=args[0];Path root=owned(args[1]);
@@ -34,7 +40,7 @@ public final class E4LStorageHostProbe {
             if(!raw.equals(SCOPE.resolve(e4n?"roms/"+(fixture.equals("directory")?"directory.nds":"nested-64m.nds"):"roms/paint/plump_e4m_paint.nds")))
                 throw new IOException("Host workload must be locally built CC0 painter");
             long start=System.nanoTime();
-            String result=command(SCOPE.resolve(e4n?"runtime-probe-final":"runtime-probe").toString(),raw.toString(),patched.toString());
+            String result=command(SCOPE.resolve(E4O?"runtime-probe":e4n?"runtime-probe-final":"runtime-probe").toString(),raw.toString(),patched.toString());
             if(!result.contains("ADMITTED mode=3 sram=0"))throw new IOException("Runtime admission rejected");
             System.out.println("RUNTIME_ORACLE "+ms(start)+"ms "+result);
         }
@@ -169,7 +175,7 @@ public final class E4LStorageHostProbe {
     private static long[] run(Path root,String fixture,Path save,String mode,int frames,String action,String label)
             throws IOException {
         Path result=Files.createDirectory(root.resolve(label)),system=Files.createDirectory(result.resolve("system"));
-        Process process=new ProcessBuilder("python3",(fixture.equals("directory")||fixture.equals("nested")?"tests/roms/verify-p4-e4n-native.py":fixture.equals("paint")?"tests/roms/verify-p4-e4m-native.py":"tests/roms/verify-p4-e4l-native.py"),fixture,
+        Process process=new ProcessBuilder("python3",(E4O?"tests/roms/verify-p4-e4o-native.py":fixture.equals("directory")||fixture.equals("nested")?"tests/roms/verify-p4-e4n-native.py":fixture.equals("paint")?"tests/roms/verify-p4-e4m-native.py":"tests/roms/verify-p4-e4l-native.py"),fixture,
                 save.toString(),system.toString(),result.toString(),mode,Integer.toString(frames),action)
                 .redirectErrorStream(true).redirectOutput(result.resolve("native.log").toFile()).start();
         try {

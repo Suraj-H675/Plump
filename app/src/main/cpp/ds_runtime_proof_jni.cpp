@@ -22,7 +22,7 @@ Java_dev_plump_emulator_E4MAdmission_nativeInspect(JNIEnv* env,jclass,jbyteArray
         auto result=env->NewIntArray(3);
         if(result)env->SetIntArrayRegion(result,0,3,values);
         return result;
-    } catch(const std::exception& e){fail(env,e.what());return nullptr;}
+    } catch(const std::exception& e){fail(env,e.what());return nullptr;} catch(...){fail(env,"Unknown native admission failure");return nullptr;}
 }
 extern "C" JNIEXPORT jstring JNICALL
 Java_dev_plump_emulator_E4MAdmission_nativePatchedSha(JNIEnv* env,jclass cls,jbyteArray raw) {
@@ -34,5 +34,5 @@ Java_dev_plump_emulator_E4MAdmission_nativePatchedSha(JNIEnv* env,jclass cls,jby
         if(!buffer || env->ExceptionCheck())return nullptr;
         // Synchronous digest only; the view cannot escape this call.
         return static_cast<jstring>(env->CallStaticObjectMethod(cls,hash,buffer));
-    } catch(const std::exception& e){fail(env,e.what());return nullptr;}
+    } catch(const std::exception& e){fail(env,e.what());return nullptr;} catch(...){fail(env,"Unknown native admission failure");return nullptr;}
 }

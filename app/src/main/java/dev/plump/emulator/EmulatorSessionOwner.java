@@ -462,6 +462,7 @@ final class EmulatorSessionOwner {
             }
             String failure;
             try { failure = loader.loadAndRestore(); }
+            catch (OutOfMemoryError exhausted) { failure = "Insufficient memory during native load"; }
             catch (RuntimeException exception) {
                 failure = exception.getMessage() == null
                         ? "ROM load or native-save restore failed unexpectedly"
@@ -469,7 +470,7 @@ final class EmulatorSessionOwner {
             }
             if (failure != null) {
                 try { loader.discardFailedLoad(); }
-                catch (RuntimeException cleanupFailure) {
+                catch (RuntimeException | OutOfMemoryError cleanupFailure) {
                     synchronized (this) {
                         entry.failedLoadCleanup = true;
                         exclusiveConsole = token.console;

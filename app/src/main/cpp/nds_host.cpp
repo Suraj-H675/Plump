@@ -257,7 +257,8 @@ bool symbol(Function& output, const char* name) {
     output = reinterpret_cast<Function>(dlsym(api.handle, name));
     return output != nullptr;
 }
-jstring problem(JNIEnv* env, const std::string& message) { return env->NewStringUTF(message.c_str()); }
+jstring problem(JNIEnv* env, const std::string& message) { return env->ExceptionCheck()?nullptr:env->NewStringUTF(message.c_str()); }
+jstring problem(JNIEnv* env,const char* message) { return env->ExceptionCheck()?nullptr:env->NewStringUTF(message); }
 void unload() {
     if (loaded) api.unload();
     loaded = false;
@@ -441,7 +442,7 @@ static jstring loadCoreLocked(JNIEnv* env, jbyteArray bytes) {
     rom.resize(size);
 #endif
     env->GetByteArrayRegion(bytes, 0, size, reinterpret_cast<jbyte*>(rom.data()));
-    if (env->ExceptionCheck()) { rom.clear(); return problem(env, "Could not read DS ROM"); }
+    if (env->ExceptionCheck()) { rom.clear(); return nullptr; }
     // Reset *after* validating/copying input so an invalid picker result does
     // not needlessly cycle the core. Do not reuse the prior renderer state.
     resetBeforeNextLoad();

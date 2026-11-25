@@ -10,7 +10,7 @@ import java.security.NoSuchAlgorithmException;
 /** No ROM catalog, no persistent admission authority. Exact import bytes are
  * kept by the caller and independently rebound to the result before load. */
 final class E4MAdmission {
-    static final String PACKAGE="dev.plump.emulator.e4runtime";
+    static final String PACKAGE="dev.plump.emulator.e4safety";
     static final int CARTRIDGE=1, PLAIN=2, DLDI=3;
     static final int MAX=64*1024*1024;
     private static native int[] nativeInspect(byte[] bytes) throws IOException;
