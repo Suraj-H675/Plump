@@ -5,6 +5,7 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -43,6 +44,19 @@ jobs:
             "$RUNNER_TEMP/plump-gradle" "$RUNNER_TEMP/plump-source-cache" >> "$GITHUB_ENV"
           printf '%s\n' "$JAVA_HOME/bin" >> "$GITHUB_PATH"
 
+      # Public Gradle modules only: no credentials, build outputs, wrapper
+      # installs, or project-local files. Manual runs stay cold for validation.
+      - name: Restore pinned Gradle dependencies
+        id: gradle-modules
+        continue-on-error: true
+        if: github.event_name != 'workflow_dispatch'
+        uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: |
+            ${{ env.GRADLE_USER_HOME }}/caches/modules-2/files-2.1
+            ${{ env.GRADLE_USER_HOME }}/caches/modules-2/metadata-2.107
+          key: plump-gradle-modules-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('gradle/wrapper/gradle-wrapper.properties', 'gradle.properties', 'settings.gradle', 'build.gradle', 'app/build.gradle') }}
+
       - name: Build the exact native inputs
         shell: bash
         run: |
@@ -61,3 +75,13 @@ jobs:
         run: |
           python3 scripts/test-p4-c-packaged-core-identity.py --negative-test
           python3 -m unittest discover -s tests/host -p 'test_*.py'
+
+      - name: Save public Gradle dependencies after all checks pass
+        continue-on-error: true
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.gradle-modules.outputs.cache-primary-key != '' && steps.gradle-modules.outputs.cache-hit != 'true'
+        uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: |
+            ${{ env.GRADLE_USER_HOME }}/caches/modules-2/files-2.1
+            ${{ env.GRADLE_USER_HOME }}/caches/modules-2/metadata-2.107
+          key: ${{ steps.gradle-modules.outputs.cache-primary-key }}
