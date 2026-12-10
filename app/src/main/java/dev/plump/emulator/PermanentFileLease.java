@@ -29,15 +29,26 @@ final class PermanentFileLease implements AutoCloseable {
         }
         @Override public int hashCode() { return Long.hashCode(dev)*31+Long.hashCode(ino); }
     }
-    private static final Map<Path,Identity> LOCAL = new HashMap<>();
+    /** A reservation owns the live descriptor, not just its inode number. Otherwise a
+     * forgotten recovery lease can be cleaned by the JVM while our registry still
+     * rejects future locks using a recycled inode. Keep real ownership until close. */
+    private static final class Reservation {
+        final Identity identity;
+        final FileChannel channel;
+        PermanentFileLease lease;
+        Reservation(Identity identity, FileChannel channel) {
+            this.identity = identity;
+            this.channel = channel;
+        }
+    }
+    private static final Map<Path,Reservation> LOCAL = new HashMap<>();
     private final Path path;
-    private final Identity identity;
-    private final FileChannel channel;
+    private final Reservation reservation;
     private final FileLock lock;
     private boolean closed;
 
-    private PermanentFileLease(Path path, Identity identity, FileChannel channel, FileLock lock) {
-        this.path=path; this.identity=identity; this.channel=channel; this.lock=lock;
+    private PermanentFileLease(Path path, Reservation reservation, FileLock lock) {
+        this.path=path; this.reservation=reservation; this.lock=lock;
     }
 
     private static Identity identity(Path path) throws IOException {
@@ -74,7 +85,7 @@ final class PermanentFileLease implements AutoCloseable {
         Path absolute=requested.toAbsolutePath().normalize();
         Path path=absolute.getParent().toRealPath().resolve(absolute.getFileName());
         Identity id;
-        FileChannel channel;
+        Reservation reservation;
         synchronized (LOCAL) {
             // Check canonical name BEFORE creating/opening any descriptor.
             if (LOCAL.containsKey(path)) throw new Busy();
@@ -83,25 +94,25 @@ final class PermanentFileLease implements AutoCloseable {
                 catch (FileAlreadyExistsException raced) { /* Another process created it. */ }
             }
             id=identity(path);
-            if (LOCAL.containsValue(id)) throw new Busy();
-            LOCAL.put(path,id);
-            try {
-                channel=FileChannel.open(path,StandardOpenOption.READ,StandardOpenOption.WRITE,
-                        LinkOption.NOFOLLOW_LINKS);
-            } catch (IOException | RuntimeException failure) {
-                LOCAL.remove(path);
-                throw failure;
-            }
+            for (Reservation owned : LOCAL.values())
+                if (id.equals(owned.identity)) throw new Busy();
+            FileChannel channel=FileChannel.open(path,StandardOpenOption.READ,StandardOpenOption.WRITE,
+                    LinkOption.NOFOLLOW_LINKS);
+            reservation=new Reservation(id,channel);
+            LOCAL.put(path,reservation);
         }
+        FileChannel channel=reservation.channel;
         try {
             if (!id.equals(identity(path))) throw new IOException("Lock inode changed during acquisition");
             FileLock lock=wait ? channel.lock() : channel.tryLock();
             if (lock==null) throw new Busy();
             if (!id.equals(identity(path))) throw new IOException("Lock inode changed during acquisition");
-            return new PermanentFileLease(path,id,channel,lock);
+            PermanentFileLease lease=new PermanentFileLease(path,reservation,lock);
+            synchronized (LOCAL) { reservation.lease=lease; }
+            return lease;
         } catch (IOException | RuntimeException failure) {
             try { channel.close(); } catch (IOException close) { failure.addSuppressed(close); }
-            finally { synchronized (LOCAL) { if (!channel.isOpen()) LOCAL.remove(path,id); } }
+            finally { synchronized (LOCAL) { if (!channel.isOpen()) LOCAL.remove(path,reservation); } }
             if (failure instanceof OverlappingFileLockException) throw new Busy();
             throw failure;
         }
@@ -109,8 +120,8 @@ final class PermanentFileLease implements AutoCloseable {
 
     void requireValid() throws IOException {
         synchronized (LOCAL) {
-            if (closed || !identity.equals(LOCAL.get(path)) || !lock.isValid() ||
-                    !identity.equals(identity(path)))
+            if (closed || LOCAL.get(path)!=reservation || reservation.lease!=this || !lock.isValid() ||
+                    !reservation.identity.equals(identity(path)))
                 throw new IOException("Storage lock identity or ownership changed");
         }
     }
@@ -120,11 +131,12 @@ final class PermanentFileLease implements AutoCloseable {
             if (closed) return;
             closed=true;
             // Keep the registry entry until the descriptor is actually closed.
+            FileChannel channel=reservation.channel;
             IOException failure=null;
             try { lock.release(); } catch (IOException e) { failure=e; }
             try { channel.close(); } catch (IOException e) {
                 if (failure==null) failure=e; else failure.addSuppressed(e);
-            } finally { if (!channel.isOpen()) LOCAL.remove(path,identity); }
+            } finally { if (!channel.isOpen()) LOCAL.remove(path,reservation); }
             if (failure!=null) throw failure;
         }
     }

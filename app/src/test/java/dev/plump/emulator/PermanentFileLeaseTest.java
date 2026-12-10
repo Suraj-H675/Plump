@@ -3,9 +3,11 @@ package dev.plump.emulator;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
+import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import static org.junit.Assert.*;
 
@@ -40,6 +42,37 @@ public final class PermanentFileLeaseTest {
             owner.requireValid();
         }
         try(var next=PermanentFileLease.acquire(lock,false,false)){next.requireValid();}
+    }
+
+    @Test public void abandonedRecoveryRetainsRealLockUntilProcessExit() throws Exception {
+        Path directory = temp.newFolder().toPath();
+        Path lock = directory.resolve("ACTIVE.lock");
+        Path log = directory.resolve("probe.log");
+        // Gradle's test worker may place app classes in a separate class loader rather
+        // than on java.class.path. Bind the probe to these two exact compiled roots.
+        String classpath = classRoot(LeaseReachabilityProbe.class) + File.pathSeparator
+                + classRoot(PermanentFileLease.class);
+        Process child = new ProcessBuilder(
+                Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                "-Xint", "-XX:+UseSerialGC", "-Xmx64m", "-cp", classpath,
+                LeaseReachabilityProbe.class.getName(), lock.toString())
+                .redirectErrorStream(true).redirectOutput(log.toFile()).start();
+        try {
+            assertTrue("Lease GC subprocess did not finish", child.waitFor(20, TimeUnit.SECONDS));
+            assertEquals(Files.readString(log), 0, child.exitValue());
+        } finally {
+            if (child.isAlive()) {
+                child.destroyForcibly();
+                assertTrue("Could not clean up the test VM", child.waitFor(5, TimeUnit.SECONDS));
+            }
+        }
+        try (PermanentFileLease next = PermanentFileLease.acquire(lock, false, false)) {
+            next.requireValid();
+        }
+    }
+
+    private static String classRoot(Class<?> type) throws Exception {
+        return Path.of(type.getProtectionDomain().getCodeSource().getLocation().toURI()).toString();
     }
 
     @Test public void replacementAndExceptionFailClosed()throws Exception {
