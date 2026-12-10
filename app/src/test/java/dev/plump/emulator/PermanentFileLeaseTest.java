@@ -5,6 +5,7 @@ import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 import java.io.File;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.concurrent.TimeUnit;
@@ -59,7 +60,7 @@ public final class PermanentFileLeaseTest {
                 .redirectErrorStream(true).redirectOutput(log.toFile()).start();
         try {
             assertTrue("Lease GC subprocess did not finish", child.waitFor(20, TimeUnit.SECONDS));
-            assertEquals(Files.readString(log), 0, child.exitValue());
+            assertEquals(new String(Files.readAllBytes(log), StandardCharsets.UTF_8), 0, child.exitValue());
         } finally {
             if (child.isAlive()) {
                 child.destroyForcibly();
