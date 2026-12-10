@@ -1,0 +1,61 @@
+name: Android production checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-production-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      GIT_TERMINAL_PROMPT: '0'
+
+    steps:
+      - name: Check out the exact source
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+
+      - name: Select JDK 17 and the pinned Android tools
+        shell: bash
+        run: |
+          : "${JAVA_HOME_17_X64:?The Linux runner must provide a JDK 17}"
+          : "${ANDROID_HOME:?The Linux runner must provide an Android SDK}"
+          export JAVA_HOME="$JAVA_HOME_17_X64"
+          export PATH="$JAVA_HOME/bin:$PATH"
+          java -version
+          sdkmanager --sdk_root="$ANDROID_HOME" 'platforms;android-35' 'build-tools;35.0.0' 'ndk;28.2.13676358' 'cmake;3.22.1' </dev/null
+          printf 'JAVA_HOME=%s\nANDROID_SDK_ROOT=%s\nANDROID_NDK_ROOT=%s\n' \
+            "$JAVA_HOME" "$ANDROID_HOME" "$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
+          printf 'GRADLE_USER_HOME=%s\nXDG_CACHE_HOME=%s\n' \
+            "$RUNNER_TEMP/plump-gradle" "$RUNNER_TEMP/plump-source-cache" >> "$GITHUB_ENV"
+          printf '%s\n' "$JAVA_HOME/bin" >> "$GITHUB_PATH"
+
+      - name: Build the exact native inputs
+        shell: bash
+        run: |
+          ./scripts/build-mgba-arm64.sh
+          ./scripts/build-melonds-ds-arm64.sh
+
+      - name: Assemble and check both production variants
+        shell: bash
+        run: |
+          ./gradlew --no-daemon --no-build-cache --console=plain --max-workers=2 \
+            :app:assembleProductionDebug :app:assembleProductionRelease \
+            :app:testProductionDebugUnitTest :app:testProductionReleaseUnitTest :app:lintProductionDebug
+
+      - name: Verify exact packaged native identities and rejection cases
+        shell: bash
+        run: |
+          python3 scripts/test-p4-c-packaged-core-identity.py --negative-test
+          python3 -m unittest discover -s tests/host -p 'test_*.py'
