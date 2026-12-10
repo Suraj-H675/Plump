@@ -19,13 +19,18 @@ final class NativeCore {
     private NativeCore() {}
 
     static native String initialize();
+    /** Exact pinned mGBA recognition: 0 unknown/ambiguous, 1 GBA, 2 GB, 3 GBC. */
+    static native int classifyRom(byte[] rom);
+
     static native String loadGame(byte[] rom);
+    static native String loadClassifiedGame(byte[] rom, int expectedKind);
     static native void runFrame();
     static native int serializerCapabilities();
     static native int serializerApiVersion();
     static native byte[][] captureCheckpoint();
     static native String restoreCheckpoint(byte[] machineState, byte[] nativeSave);
     static native byte[] snapshotSaveRam();
+    static native boolean hasNoBattery();
     static String restoreSaveRam(byte[] bytes) {
         if (bytes == null) return "No saved SRAM data";
         int coreSize = saveRamSize();

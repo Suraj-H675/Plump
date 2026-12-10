@@ -7,8 +7,11 @@ Plump is an offline Android handheld emulator in development. Its native cores r
 | System | Verified | Still open |
 | --- | --- | --- |
 | Game Boy Advance | Real mGBA gameplay, on-screen controls and audio on a bounded test set; a synthetic game’s 32 KiB cartridge save survives a cold restart. | Broader game, controller, sustained performance and upgrade coverage. |
-| Nintendo DS | Dual-screen rendering, stylus, simultaneous buttons, audio and an 8 KiB synthetic cartridge save have worked on a specific Android/core combination. | A fresh-install ARM64 build under an x86 Android emulator stopped during DS ROM load. That emulator route is not verified. |
-| GB/GBC, DSi and 3DS/New 3DS | Product targets, not supported gameplay claims. | Verified native integration, appropriate layouts, controls, persistence and acceptance for each. |
+| Nintendo DS | The ordinary DS activity posted frames to both screens, and an original 8 KiB EEPROM save reopened and advanced after a process restart on an Android 15 virtual device with ARM64 translation. | Broader compatibility, current touch and audio coverage, and physical-device performance. The earlier Android 11 emulator load crash is a separate, unresolved result. |
+| Game Boy and Game Boy Color | Two original GBX fixtures rendered at 160×144 in a virtual Android install and reopened their 8 KiB saves after a cold restart. | Raw GB/GBC files, other mappers or RTC, broader compatibility, and Android input/audio validation. |
+| DSi and 3DS/New 3DS | Product targets, not supported gameplay claims. | Native integration, appropriate layouts, controls and persistence. |
+
+The current GB/GBC path recognizes only GBX v1 ROM-only cartridges and GBX v1 MBC1 cartridges with an 8 KiB battery and no clock. A file rejected by the format or save-ownership check leaves the running game intact. A later native load failure is not guaranteed to restore that game. Save ownership includes the exact console and core build: a prior file labeled GBA cannot silently become a GB or GBC save.
 
 A passing build or a passing save test does not establish whole-app compatibility. See [scope](docs/OVERVIEW.md), [milestone evidence](docs/STATUS.md) and [upstream sources and licenses](docs/UPSTREAM_SOURCES.md).
 
@@ -29,6 +32,8 @@ Set `JAVA_HOME` to the JDK and `ANDROID_HOME` to your SDK; put `$JAVA_HOME/bin` 
   :app:lintProductionDebug
 python3 scripts/test-p4-c-packaged-core-identity.py --negative-test
 ```
+
+After running a Gradle clean, rerun the pinned core setup above before building. The app host compiles against the verified mGBA headers copied by that setup; copying a prebuilt core alone is insufficient.
 
 The two APKs are under `app/build/outputs/apk/production/{debug,release}/`. The supported target of this build is Android ARM64, API 26 or later. Use the **production** Gradle tasks: aggregate `assembleDebug` also builds disposable engineering flavors that require extra test-only inputs. Private planning files, game images and release keys are not build inputs. Android's normal debug signing is for local development; the release variant is unsigned unless you explicitly configure otherwise. Do not install a debug build over the only copy of an existing game library.
 

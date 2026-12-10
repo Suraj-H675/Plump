@@ -290,9 +290,9 @@ final class ActiveTimelineStore {
         return replacementBlocker(identity, canonical, branches, checkpoints, receipts);
     }
 
-    synchronized String gbaReplacementBlocker(CheckpointStore.Identity identity, GameSaveStore canonical,
+    synchronized String mgbaReplacementBlocker(CheckpointStore.Identity identity, GameSaveStore canonical,
             HistoricalBranchStore branches, CheckpointStore checkpoints, SessionReceiptStore receipts) {
-        if (identity == null || !gbaCartridge(identity)) return "Incoming GBA cartridge identity unavailable";
+        if (identity == null || !mgbaCartridge(identity)) return "Incoming Game Boy-family cartridge identity unavailable";
         return replacementBlocker(identity, canonical, branches, checkpoints, receipts);
     }
 
@@ -608,8 +608,8 @@ final class ActiveTimelineStore {
                 // lifecycle receipt proves an earlier run, never ownership of a save.
                 if (!v1Reader) {
                     if (coldReceipts == null) throw new UnattributedBattery();
-                    coldReceipts.requireNoHistoryForBootstrap(dsCartridge(identity)
-                            ? SessionReceiptStore.Console.DS : SessionReceiptStore.Console.GBA, identity.romSha256);
+                    coldReceipts.requireNoHistoryForBootstrap(
+                            SessionReceiptStore.Console.forStorage(identity.console), identity.romSha256);
                 }
                 promotions.requireNoHistoryForBootstrap(identity);
                 coldBranches.requireNoHistoryForBootstrap(identity.romSha256);
@@ -727,8 +727,13 @@ final class ActiveTimelineStore {
         return "gba".equals(id.console) && "mgba-libretro".equals(id.coreId);
     }
 
+    private static boolean mgbaCartridge(CheckpointStore.Identity id) {
+        return "mgba-libretro".equals(id.coreId)
+                && SessionReceiptStore.Console.forStorage(id.console).isGameBoyFamily();
+    }
+
     private static boolean knownSaveCore(CheckpointStore.Identity id) {
-        return dsCartridge(id) || gbaCartridge(id);
+        return dsCartridge(id) || mgbaCartridge(id);
     }
 
     private static boolean originalBatteryReader(CheckpointStore.Identity id) {

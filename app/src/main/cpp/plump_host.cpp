@@ -4,13 +4,19 @@
 #include <android/log.h>
 #include <dlfcn.h>
 #include "rgb565_blit.hpp"
+#include <mgba/gb/interface.h>
+#include <mgba/gba/interface.h>
+#include <mgba-util/vfs.h>
+#include <mgba-util/crc32.h>
 
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <mutex>
+#include <new>
 #include <string>
 #include <vector>
 
@@ -53,6 +59,11 @@ struct CoreApi {
     Serialize serialize = nullptr;
     Unserialize unserialize = nullptr;
     ApiVersion apiVersion = nullptr;
+    decltype(&doCrc32) checksum = nullptr;
+    decltype(&GBOverrideFind) findGbOverride = nullptr;
+    decltype(&GBIsROM) isGbRom = nullptr;
+    decltype(&GBAIsROM) isGbaRom = nullptr;
+    decltype(&VFileFromConstMemory) readOnlyRom = nullptr;
 };
 
 CoreApi core;
@@ -62,6 +73,12 @@ std::mutex audioMutex;
 ANativeWindow* window = nullptr;
 std::vector<uint8_t> romBytes;
 std::atomic<uint32_t> heldButtons{0};
+enum class Cartridge : jint { Unknown=0, Gba=1, Gb=2, Gbc=3 };
+Cartridge loadedCartridge = Cartridge::Unknown; // protected by coreMutex
+Cartridge windowCartridge = Cartridge::Unknown; // protected by windowMutex
+bool geometryReady = false;                       // protected by windowMutex
+unsigned frameWidth(Cartridge c) { return c == Cartridge::Gba ? 240 : 160; }
+unsigned frameHeight(Cartridge c) { return c == Cartridge::Gba ? 160 : 144; }
 bool gameLoaded = false;
 bool hasRunFrame = false;
 double targetFps = 59.7275;
@@ -111,9 +128,22 @@ bool environment(unsigned command, void* data) {
     return false; // Unsupported optional frontend extension, not silently emulated.
 }
 
+void configureWindow() { // windowMutex held; no surface is a legitimate paused/background state.
+    geometryReady = false;
+    if (!window || windowCartridge == Cartridge::Unknown) return;
+    const auto result = ANativeWindow_setBuffersGeometry(window, frameWidth(windowCartridge),
+            frameHeight(windowCartridge), WINDOW_FORMAT_RGBA_8888);
+    lastWindowError.store(result);
+    geometryReady = result == 0;
+    if (result) __android_log_print(ANDROID_LOG_ERROR, "Plump", "Game surface setup failed: %d", result);
+}
+
 void video(const void* pixels, unsigned w, unsigned h, size_t pitch) {
     const uint64_t frame = ++receivedVideo;
-    if (!pixels || w != 240 || h != 160 || pitch < w * 2) {
+    std::lock_guard<std::mutex> lock(windowMutex);
+    if (!pixels || windowCartridge == Cartridge::Unknown ||
+        w != frameWidth(windowCartridge) || h != frameHeight(windowCartridge) ||
+        pitch < w * 2 || pitch > 256 * sizeof(uint16_t) || (pitch % sizeof(uint16_t)) != 0) {
         ++rejectedBuffers;
         return;
     }
@@ -129,8 +159,7 @@ void video(const void* pixels, unsigned w, unsigned h, size_t pitch) {
         }
         lastNonBlackPixels.store(nonBlack);
     }
-    std::lock_guard<std::mutex> lock(windowMutex);
-    if (!window) {
+    if (!window || !geometryReady) {
         ++rejectedBuffers;
         return;
     }
@@ -145,8 +174,9 @@ void video(const void* pixels, unsigned w, unsigned h, size_t pitch) {
     lastBufferWidth.store(buffer.width);
     lastBufferHeight.store(buffer.height);
     bool populated = false;
-    if (buffer.format == WINDOW_FORMAT_RGBA_8888 && buffer.width >= static_cast<int>(w) &&
-        buffer.height >= static_cast<int>(h) && buffer.bits) {
+    if (buffer.format == WINDOW_FORMAT_RGBA_8888 && buffer.width == static_cast<int>(w) &&
+        buffer.height == static_cast<int>(h) && buffer.stride >= buffer.width &&
+        static_cast<size_t>(buffer.stride) <= std::numeric_limits<size_t>::max() / (4 * h) && buffer.bits) {
         blitRgb565ToRgba8888(pixels, pitch, static_cast<uint8_t*>(buffer.bits),
                             static_cast<size_t>(buffer.stride), w, h);
         populated = true;
@@ -181,13 +211,82 @@ bool resolve(T& target, const char* name) {
     return target != nullptr;
 }
 
-jstring error(JNIEnv* env, const std::string& message) {
-    return env->NewStringUTF(message.c_str());
+constexpr jsize MIN_ROM_BYTES = 192;
+constexpr jsize MAX_ROM_BYTES = 32 * 1024 * 1024;
+
+bool validRomSize(jsize count) {
+    return count >= MIN_ROM_BYTES && count <= MAX_ROM_BYTES;
+}
+
+// The first GB route admits only two verified cartridge layouts. A later, separate
+// mapper/RTC implementation must not silently borrow MBC1's save contract.
+static int expectedGbSaveBytes(const uint8_t* bytes, size_t size) {
+    // Without an explicit GBX mapper, mGBA may prefer an embedded, multicart
+    // or unlicensed mapper to the normal header. No raw GB/GBC admission yet.
+    if (size < 32768 + 64 || std::memcmp(bytes + size - 4, "GBX!", 4)) return -1;
+    const bool plain = bytes[0x147] == 0 && bytes[0x149] == 0;
+    const bool mbc1 = bytes[0x147] == 3 && bytes[0x149] == 2;
+    if (!plain && !mbc1) return -1;
+    // MBC1 addresses at most 2 MiB; without a mapper only 32 KiB is bankable.
+    if (bytes[0x148] > (mbc1 ? 6 : 0) || (size_t{32768} << bytes[0x148]) != size - 64)
+        return -1;
+    uint8_t headerCheck = 0;
+    for (size_t i = 0x134; i <= 0x14c; ++i)
+        headerCheck = static_cast<uint8_t>(headerCheck - bytes[i] - 1);
+    if (headerCheck != bytes[0x14d]) return -1;
+    const unsigned ram = mbc1 ? 8 * 1024 : 0;
+    const auto be32 = [](const uint8_t* p) -> uint32_t {
+        return (uint32_t{p[0]} << 24) | (uint32_t{p[1]} << 16) |
+               (uint32_t{p[2]} << 8) | p[3];
+    };
+    const auto* f = bytes + size - 64;
+    if (be32(f + 48) != 64 || be32(f + 52) != 1 || be32(f + 56) != 0 ||
+        std::memcmp(f, plain ? "ROM\0" : "MBC1", 4) ||
+        f[4] != static_cast<unsigned>(mbc1) || f[5] || f[6] || f[7] ||
+        be32(f + 8) != size - 64 || be32(f + 12) != ram ||
+        !std::all_of(f + 16, f + 48, [](uint8_t byte) { return byte == 0; })) return -1;
+    // _GBCoreReset looks up model/controller exceptions against the complete
+    // 80-byte cartridge header. Do not assume header fields beat these overrides.
+    GBCartridgeOverride override{};
+    override.headerCrc32 = static_cast<int>(core.checksum(bytes + 0x100, 0x50));
+    if (core.findGbOverride(nullptr, &override) &&
+        (override.mbc != GB_MBC_AUTODETECT || override.model != GB_MODEL_AUTODETECT)) return -1;
+    return static_cast<int>(ram);
+}
+
+// Both upstream matchers are needed: the Libretro load chooses the first match.
+// Each recognizer starts at byte zero in its own read-only VFile.
+Cartridge classify(const uint8_t* bytes, size_t size) {
+    auto probe = [&](auto recognizer, bool& matches) {
+        VFile* input = core.readOnlyRom(bytes, size);
+        if (!input) return false;
+        matches = recognizer(input);
+        return input->close(input);
+    };
+    bool gb = false, gba = false;
+    if (!probe(core.isGbRom, gb) || !probe(core.isGbaRom, gba) || gb == gba) return Cartridge::Unknown;
+    if (gba) return Cartridge::Gba;
+    if (expectedGbSaveBytes(bytes,size) < 0) return Cartridge::Unknown;
+    // mGBA GBDetectModel: color-capable cartridges take the CGB path ahead of SGB.
+    // A monochrome Super Game Boy configuration (with borders) is outside this handheld route.
+    if (bytes[0x143] & 0x80) return Cartridge::Gbc;
+    if (bytes[0x146] == 3 && bytes[0x14b] == 0x33) return Cartridge::Unknown;
+    return Cartridge::Gb;
+}
+
+jstring error(JNIEnv* env, const char* message) {
+    return env->NewStringUTF(message);
 }
 
 void releaseGame() {
     if (gameLoaded) core.unload();
     gameLoaded = false;
+    loadedCartridge = Cartridge::Unknown;
+    {
+        std::lock_guard<std::mutex> lock(windowMutex);
+        windowCartridge = Cartridge::Unknown;
+        geometryReady = false;
+    }
     hasRunFrame = false;
     romBytes.clear();
     heldButtons.store(0);
@@ -198,6 +297,8 @@ void releaseGame() {
     rejectedBuffers = 0;
     lastWindowError = 0;
     lastBufferFormat = 0;
+    lastBufferWidth = 0;
+    lastBufferHeight = 0;
     lastNonBlackPixels = 0;
 }
 } // namespace
@@ -222,11 +323,14 @@ Java_dev_plump_emulator_NativeCore_initialize(JNIEnv* env, jclass) {
               resolve(core.run, "retro_run") && resolve(core.reset, "retro_reset") &&
               resolve(core.avInfo, "retro_get_system_av_info") &&
               resolve(core.memoryData, "retro_get_memory_data") &&
-              resolve(core.memorySize, "retro_get_memory_size");
+              resolve(core.memorySize, "retro_get_memory_size") &&
+              resolve(core.readOnlyRom, "VFileFromConstMemory") &&
+              resolve(core.checksum, "doCrc32") && resolve(core.findGbOverride, "GBOverrideFind") &&
+              resolve(core.isGbRom, "GBIsROM") && resolve(core.isGbaRom, "GBAIsROM");
     if (!ok) {
         dlclose(core.handle);
         core = {};
-        return error(env, "Missing required Libretro API symbol");
+        return error(env, "Missing required mGBA Libretro or cartridge recognition API symbol");
     }
     resolve(core.serializeSize, "retro_serialize_size");
     resolve(core.serialize, "retro_serialize");
@@ -242,25 +346,72 @@ Java_dev_plump_emulator_NativeCore_initialize(JNIEnv* env, jclass) {
     return nullptr;
 }
 
-extern "C" JNIEXPORT jstring JNICALL
-Java_dev_plump_emulator_NativeCore_loadGame(JNIEnv* env, jclass, jbyteArray bytes) {
+extern "C" JNIEXPORT jint JNICALL
+Java_dev_plump_emulator_NativeCore_classifyRom(JNIEnv* env, jclass, jbyteArray bytes) {
+    std::lock_guard<std::mutex> lock(coreMutex);
+    if (!core.handle || !bytes || !validRomSize(env->GetArrayLength(bytes))) return 0;
+    auto* data = env->GetByteArrayElements(bytes, nullptr);
+    if (!data) return 0;
+    const auto kind = classify(reinterpret_cast<const uint8_t*>(data), env->GetArrayLength(bytes));
+    env->ReleaseByteArrayElements(bytes, data, JNI_ABORT);
+    return static_cast<jint>(kind);
+}
+
+static jstring loadCartridge(JNIEnv* env, jbyteArray bytes, jint expected) {
     std::lock_guard<std::mutex> lock(coreMutex);
     if (!core.handle || !bytes) return error(env, "Core not initialized or ROM missing");
-    releaseGame();
     const jsize count = env->GetArrayLength(bytes);
-    if (count < 192 || count > 32 * 1024 * 1024) return error(env, "Invalid ROM size");
-    romBytes.resize(static_cast<size_t>(count));
-    env->GetByteArrayRegion(bytes, 0, count, reinterpret_cast<jbyte*>(romBytes.data()));
-    if (env->ExceptionCheck()) { romBytes.clear(); return error(env, "Unable to read ROM"); }
+    if (!validRomSize(count)) return error(env, "Invalid ROM size");
+    std::vector<uint8_t> candidate;
+    try { candidate.resize(static_cast<size_t>(count)); }
+    catch (const std::bad_alloc&) { return error(env, "Not enough memory to read ROM"); }
+    env->GetByteArrayRegion(bytes, 0, count, reinterpret_cast<jbyte*>(candidate.data()));
+    if (env->ExceptionCheck()) return nullptr;
+    const Cartridge kind = classify(candidate.data(), candidate.size());
+    if (kind == Cartridge::Unknown || static_cast<jint>(kind) != expected)
+        return error(env, "Unrecognized or mismatched cartridge; current game kept");
+    releaseGame();
+    romBytes.swap(candidate);
     const GameInfo game{nullptr, romBytes.data(), romBytes.size(), nullptr};
     if (!core.load(&game)) { romBytes.clear(); return error(env, "mGBA rejected the ROM"); }
     AvInfo av{};
     core.avInfo(&av);
+    if (av.geometry.baseWidth != frameWidth(kind) || av.geometry.baseHeight != frameHeight(kind) ||
+        (kind != Cartridge::Gba && (core.memorySize(1) != 0 ||
+         core.memorySize(0) != static_cast<size_t>(expectedGbSaveBytes(romBytes.data(), romBytes.size()))))) {
+        core.unload();
+        romBytes.clear();
+        return error(env, "Unsupported cartridge video mode or save hardware");
+    }
+    loadedCartridge = kind;
+    {
+        std::lock_guard<std::mutex> windowLock(windowMutex);
+        windowCartridge = kind;
+        configureWindow();
+    }
     targetFps = av.timing.fps > 1 && av.timing.fps < 200 ? av.timing.fps : 59.7275;
     sampleRate = av.timing.sampleRate > 8000 && av.timing.sampleRate < 192000 ? av.timing.sampleRate : 32768.0;
     gameLoaded = true;
     hasRunFrame = false;
     return nullptr;
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_dev_plump_emulator_NativeCore_loadGame(JNIEnv* env, jclass, jbyteArray bytes) {
+    return loadCartridge(env, bytes, static_cast<jint>(Cartridge::Gba));
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_dev_plump_emulator_NativeCore_loadClassifiedGame(JNIEnv* env, jclass, jbyteArray bytes, jint kind) {
+    return loadCartridge(env, bytes, kind);
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_dev_plump_emulator_NativeCore_hasNoBattery(JNIEnv*, jclass) {
+    std::lock_guard<std::mutex> lock(coreMutex);
+    if (!gameLoaded || (loadedCartridge != Cartridge::Gb && loadedCartridge != Cartridge::Gbc) ||
+        expectedGbSaveBytes(romBytes.data(), romBytes.size()) != 0) return JNI_FALSE;
+    return core.memorySize(0) == 0 && core.memorySize(1) == 0 ? JNI_TRUE : JNI_FALSE;
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -425,7 +576,7 @@ Java_dev_plump_emulator_NativeCore_restoreSaveRamChecked(JNIEnv* env, jclass, jb
     // 32 KiB PLSV v1 SRAM into its still-undetected 128 KiB save buffer.
     // The game then identifies SRAM32K when it starts. Reject all other
     // length mismatches, especially after the emulator has run any frames.
-    const bool legacySram = !hasRunFrame && size == 32 * 1024 && capacity == 128 * 1024;
+    const bool legacySram = loadedCartridge == Cartridge::Gba && !hasRunFrame && size == 32 * 1024 && capacity == 128 * 1024;
     if (!ptr || capacity == 0 || capacity > 1024 * 1024 || size <= 0 ||
             (static_cast<size_t>(size) != capacity && !legacySram))
         return error(env, "Native save size does not match the loaded core");
@@ -445,15 +596,8 @@ extern "C" JNIEXPORT void JNICALL
 Java_dev_plump_emulator_NativeCore_setSurface(JNIEnv* env, jclass, jobject surface) {
     std::lock_guard<std::mutex> lock(windowMutex);
     if (window) { ANativeWindow_release(window); window = nullptr; }
-    if (surface) {
-        window = ANativeWindow_fromSurface(env, surface);
-        if (window) {
-            int32_t result = ANativeWindow_setBuffersGeometry(window, 240, 160, WINDOW_FORMAT_RGBA_8888);
-            lastWindowError.store(result);
-            if (result != 0) __android_log_print(ANDROID_LOG_ERROR, "Plump",
-                 "RGBA8888 native window configuration failed: %d", result);
-        }
-    }
+    if (surface) window = ANativeWindow_fromSurface(env, surface);
+    configureWindow();
 }
 
 extern "C" JNIEXPORT jstring JNICALL

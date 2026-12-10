@@ -26,6 +26,32 @@ public final class EmulatorSessionOwnerTest {
 
     @Rule public final TemporaryFolder temporary = new TemporaryFolder();
 
+    @Test public void sharedGameBoyHostKeepsPerConsoleReceiptsAndChecksBeforeRetiring() throws Exception {
+        SessionReceiptStore receipts = new SessionReceiptStore(temporary.newFolder().toPath());
+        EmulatorSessionOwner owner = new EmulatorSessionOwner();
+        FakeHost host = new FakeHost();
+        var token = owner.attach(EmulatorSessionOwner.Console.GBA, host, receipts);
+        assertTrue(owner.initialize(token));
+        AtomicInteger loads = new AtomicInteger();
+        var loader = new EmulatorSessionOwner.GameLoader() {
+            @Override public String loadAndRestore() { loads.incrementAndGet(); return null; }
+            @Override public void discardFailedLoad() { fail("no core reached the failure path"); }
+        };
+        assertTrue(owner.open(token, SessionReceiptStore.Console.GB, GAME_A, loader).opened);
+        assertTrue(owner.resume(token));
+        assertFalse(owner.open(token, SessionReceiptStore.Console.DS, GAME_B, loader).opened);
+        assertEquals(0, host.stops.get());
+        assertEquals(1, loads.get());
+        assertEquals(SessionReceiptStore.State.RUNNING, receipts.read(SessionReceiptStore.Console.GB, GAME_A).state);
+        assertEquals(SessionReceiptStore.State.UNKNOWN, receipts.read(SessionReceiptStore.Console.GBA, GAME_A).state);
+        assertTrue(owner.open(token, SessionReceiptStore.Console.GBC, GAME_B, loader).opened);
+        assertEquals(SessionReceiptStore.State.CLOSED, receipts.read(SessionReceiptStore.Console.GB, GAME_A).state);
+        assertTrue(owner.resume(token));
+        assertEquals(SessionReceiptStore.State.RUNNING, receipts.read(SessionReceiptStore.Console.GBC, GAME_B).state);
+        assertEquals(SessionReceiptStore.State.UNKNOWN, receipts.read(SessionReceiptStore.Console.GB, GAME_B).state);
+        assertTrue(owner.closeHost(token));
+    }
+
     @Test public void dsVirtualSdCommitsOnlyAtRetirementNotAtPauseOrResume() throws Exception {
         EmulatorSessionOwner owner = new EmulatorSessionOwner();
         TerminalHost host = new TerminalHost();

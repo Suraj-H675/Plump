@@ -19,7 +19,17 @@ import java.util.concurrent.atomic.AtomicLong;
 
 /** Small durable indication of the last lifecycle boundary for one console and ROM. */
 final class SessionReceiptStore {
-    enum Console { GBA, DS }
+    enum Console {
+        GBA, DS, GB, GBC;
+
+        String storageName() { return name().toLowerCase(Locale.ROOT); }
+        boolean isGameBoyFamily() { return this != DS; }
+
+        static Console forStorage(String label) {
+            for (Console value : values()) if (value.storageName().equals(label)) return value;
+            throw new IllegalArgumentException("Unsupported cartridge console");
+        }
+    }
     enum State { UNKNOWN, RUNNING, PAUSED, CLOSED }
 
     enum Failpoint {
@@ -125,7 +135,7 @@ final class SessionReceiptStore {
     synchronized void requireNoHistoryForBootstrap(Console console, String gameId) throws IOException {
         validateIdentity(console, gameId);
         requireLibraryDirectory();
-        CartridgeHistoryEvidence.requireNoSession(directory, console.name().toLowerCase(Locale.ROOT), gameId);
+        CartridgeHistoryEvidence.requireNoSession(directory, console.storageName(), gameId);
     }
 
     synchronized ReadResult read(Console console, String gameId) {
@@ -258,7 +268,7 @@ final class SessionReceiptStore {
     }
 
     private Path slotPath(Console console, String gameId, int index) {
-        return directory.resolve(console.name().toLowerCase(Locale.ROOT) + "-" + gameId + "." + index);
+        return directory.resolve(console.storageName() + "-" + gameId + "." + index);
     }
 
     private static byte[] encode(Receipt receipt) {

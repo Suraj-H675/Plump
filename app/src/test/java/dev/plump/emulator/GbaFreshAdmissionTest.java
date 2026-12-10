@@ -25,6 +25,61 @@ public final class GbaFreshAdmissionTest {
     private static CheckpointStore.Identity game(String rom, String core) {
         return new CheckpointStore.Identity("gba", rom, "mgba-libretro", REV, "none", core, "arm64-v8a", 1);
     }
+    private static CheckpointStore.Identity game(String system, String rom, String core) {
+        return new CheckpointStore.Identity(system, rom, "mgba-libretro", REV, "none", core, "arm64-v8a", 1);
+    }
+
+    @Test public void newGameBoySystemsRequireExactDurableBatteryOwnership() throws Exception {
+        for (String system : new String[]{"gb", "gbc"}) {
+            Fixture f = new Fixture(temporary.newFolder().toPath());
+            var id = game(system, A, REBUILT);
+            assertTrue(f.cold(id).mayLoad());
+            assertNull(f.timelines.verifiedCanonical(id, f.battery).bytes);
+            f.battery.write(A, BATTERY);
+            assertTrue(f.timelines.recordDurableSave(id, null, f.battery, BATTERY).committed);
+            var before = contents(f.root);
+            // New objects have no cache of the prior run. Unmatched identities are refused.
+            Fixture freshOwner = new Fixture(f.root);
+            assertArrayEquals(BATTERY, freshOwner.cold(id).nativeSave);
+            assertFalse(freshOwner.cold(game(system, A, PRIOR)).mayLoad());
+            assertFalse(freshOwner.cold(game("gba", A, REBUILT)).mayLoad());
+            assertFalse(freshOwner.cold(game(system.equals("gb") ? "gbc" : "gb", A, REBUILT)).mayLoad());
+            assertEquals(before, contents(f.root));
+        }
+    }
+
+    @Test public void olderGbaLabelsCannotConferGameBoyOrColorOwnership() throws Exception {
+        for (String system : new String[]{"gb", "gbc"}) {
+            Fixture f = new Fixture(temporary.newFolder().toPath());
+            var id = game(system, A, PRIOR);
+            f.receipts.publish(SessionReceiptStore.Console.GBA, A, SessionReceiptStore.State.CLOSED);
+            var before = contents(f.root);
+            assertNotNull(f.timelines.mgbaReplacementBlocker(id, f.battery, f.branches, f.checkpoints, f.receipts));
+            assertFalse(f.cold(id).mayLoad());
+            assertEquals(before, contents(f.root));
+            Fixture anonymous = new Fixture(temporary.newFolder().toPath());
+            anonymous.battery.write(A, BATTERY);
+            before = contents(anonymous.root);
+            assertFalse(anonymous.cold(id).mayLoad());
+            assertEquals(before, contents(anonymous.root));
+        }
+    }
+
+    @Test public void batterylessGameCanReopenItsOwnEmptySelectorButNeverAdoptAnOrphan() throws Exception {
+        Fixture f = new Fixture(temporary.newFolder().toPath());
+        var id = game("gb", A, REBUILT);
+        assertTrue(f.cold(id).mayLoad());
+        f.receipts.publish(SessionReceiptStore.Console.GB, A, SessionReceiptStore.State.CLOSED);
+        Fixture reopen = new Fixture(f.root);
+        assertEquals(0, reopen.timelines.verifiedCanonical(id, f.battery).generation);
+        assertTrue(reopen.cold(id).mayLoad());
+        f.battery.write(A, BATTERY);
+        var before = contents(f.root);
+        assertThrows(IOException.class, () -> reopen.timelines.verifiedCanonical(id, f.battery));
+        assertFalse(reopen.cold(id).mayLoad());
+        assertEquals(before, contents(f.root));
+    }
+
     private static Map<String,String> contents(Path root) throws IOException {
         Map<String,String> result = new TreeMap<>();
         try (var paths = Files.walk(root)) {
@@ -136,7 +191,7 @@ public final class GbaFreshAdmissionTest {
                 default: throw new AssertionError();
             }
             var before = contents(f.root);
-            assertNotNull(remnant, f.timelines.gbaReplacementBlocker(id, f.battery, f.branches, f.checkpoints, f.receipts));
+            assertNotNull(remnant, f.timelines.mgbaReplacementBlocker(id, f.battery, f.branches, f.checkpoints, f.receipts));
             assertFalse(remnant, f.cold(id).mayLoad());
             assertThrows(remnant, IOException.class, () -> f.timelines.recoverCanonical(id, f.battery));
             assertEquals(remnant, 0, f.prepares);
@@ -149,7 +204,7 @@ public final class GbaFreshAdmissionTest {
         f.receipts.publish(SessionReceiptStore.Console.DS, A, SessionReceiptStore.State.PAUSED);
         var before = contents(f.root);
         assertFalse(f.timelines.resolveCold(true, id, f.battery, f.branches).mayLoad());
-        assertNull(f.timelines.gbaReplacementBlocker(id, f.battery, f.branches, f.checkpoints, f.receipts));
+        assertNull(f.timelines.mgbaReplacementBlocker(id, f.battery, f.branches, f.checkpoints, f.receipts));
         assertEquals(before, contents(f.root));
         assertTrue(f.cold(id).mayLoad());
         f.battery.write(A, BATTERY);
@@ -202,7 +257,7 @@ public final class GbaFreshAdmissionTest {
             var id = game(rom, REBUILT);
             return owner.open(token, rom, new EmulatorSessionOwner.GameLoader() {
                 @Override public String replacementBlocker() {
-                    return fixture.timelines.gbaReplacementBlocker(id, fixture.battery, fixture.branches,
+                    return fixture.timelines.mgbaReplacementBlocker(id, fixture.battery, fixture.branches,
                             fixture.checkpoints, fixture.receipts);
                 }
                 @Override public String loadAndRestore() {

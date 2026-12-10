@@ -1,5 +1,42 @@
 # Plump development status
 
+## Current source milestone: bounded Game Boy and Color support
+
+The ordinary Android app posted 160×144 frames for two original, no-clock
+GBX v1 MBC1 fixtures in an offline Android emulator. After explicitly
+creating a fresh save library, an invalid choice left the running Game
+Boy fixture active. Both 8 KiB journals reopened in a fresh app process
+and their counters advanced from 1 to 2. The virtual device was x86-64
+with ARM64 native translation; this is not equivalent to native handset
+acceptance. The exact same build was not distributed.
+
+Host-native mGBA checks separately verified button-driven pixel changes,
+a zero-battery ROM-only fixture, both native surface sizes, and the GBA
+checkpoint round-trip. Each Android production build variant passed 333
+unit tests in the combined source qualification. Raw GB/GBC files, other cartridge mappers and RTC remain
+unsupported here. On-device sound, system picker interaction, broader
+game coverage, and physical performance were not tested for this milestone.
+Prior GBA-labeled records are not migrated into the GB/GBC save identities.
+
+## Current DS milestone: Android 15 virtual-device save and reopen
+
+The ordinary DS activity handled a supplied file-picker result on a fresh
+offline Android 15 x86-64 virtual device with ARM64 native translation.
+Both native display surfaces successfully posted more than 110 frames with
+zero rejected posts in each run. An input sent through JNI advanced an
+original homebrew fixture's 8 KiB EEPROM counter to 1. Pausing committed the
+exact native bytes. A second app process reopened the same save, observed
+counter 1, and committed counter 2.
+
+The private test package added instrumentation but carried byte-identical
+app code and native libraries from the qualified production build. The
+system picker, touch and on-screen controls, audio, physical-device
+performance and general DS title compatibility were not tested. The earlier
+Android 11 translated-emulator load crash was not diagnosed or fixed by
+this Android 15 result.
+
+## Historical P2 and P3 records
+
 Last documented: 2026-11-13 (P2 accepted; P3 phone dual-screen/input/audio/save verified at fixture level; local version-6 layout/performance preparation and state-safety proof; mastermind acceptance pending).
 
 | Area | Status |

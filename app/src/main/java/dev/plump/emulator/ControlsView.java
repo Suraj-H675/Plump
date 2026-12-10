@@ -7,7 +7,7 @@ import android.graphics.Paint;
 import android.view.MotionEvent;
 import android.view.View;
 
-/** One-screen GBA touch controls. Pointer IDs are independent and always released on CANCEL. */
+/** One-screen Game Boy-family touch controls. Pointer IDs are independent and always released on CANCEL. */
 final class ControlsView extends View {
     interface Listener { void buttonsChanged(int mask); }
     private static final int B = 0, SELECT = 2, START = 3, UP = 4, DOWN = 5;
@@ -16,13 +16,28 @@ final class ControlsView extends View {
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Listener listener;
     private int mask;
+    private boolean shoulderButtons = true;
 
     ControlsView(Context context, Listener listener) {
         super(context);
         this.listener = listener;
         setBackgroundColor(Color.rgb(28, 30, 34));
         setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_YES);
-        setContentDescription("Virtual GBA D-pad, A, B, L, R, Start and Select");
+        updateDescription();
+    }
+
+    void setShoulderButtons(boolean enabled) {
+        if (enabled == shoulderButtons) return;
+        releaseAll();
+        shoulderButtons = enabled;
+        updateDescription();
+        invalidate();
+    }
+
+    private void updateDescription() {
+        setContentDescription(shoulderButtons
+                ? "Virtual Game Boy Advance controls: D-pad, A, B, L, R, Start and Select"
+                : "Virtual Game Boy controls: D-pad, A, B, Start and Select");
     }
 
     void releaseAll() {
@@ -49,8 +64,8 @@ final class ControlsView extends View {
         }
         if (near(x, y, w * .80f, h * .43f, r * 1.4f)) return bit(A);
         if (near(x, y, w * .67f, h * .60f, r * 1.4f)) return bit(B);
-        if (near(x, y, w * .16f, h * .14f, r * 1.4f)) return bit(L);
-        if (near(x, y, w * .84f, h * .14f, r * 1.4f)) return bit(R);
+        if (shoulderButtons && near(x, y, w * .16f, h * .14f, r * 1.4f)) return bit(L);
+        if (shoulderButtons && near(x, y, w * .84f, h * .14f, r * 1.4f)) return bit(R);
         if (near(x, y, w * .40f, h * .84f, r * 1.2f)) return bit(SELECT);
         if (near(x, y, w * .60f, h * .84f, r * 1.2f)) return bit(START);
         return 0;
@@ -113,8 +128,10 @@ final class ControlsView extends View {
         circle(canvas, w * .36f, h * .47f, r, "→", RIGHT);
         circle(canvas, w * .80f, h * .43f, r, "A", A);
         circle(canvas, w * .67f, h * .60f, r, "B", B);
-        circle(canvas, w * .16f, h * .14f, r * .90f, "L", L);
-        circle(canvas, w * .84f, h * .14f, r * .90f, "R", R);
+        if (shoulderButtons) {
+            circle(canvas, w * .16f, h * .14f, r * .90f, "L", L);
+            circle(canvas, w * .84f, h * .14f, r * .90f, "R", R);
+        }
         circle(canvas, w * .40f, h * .84f, r * .75f, "SEL", SELECT);
         circle(canvas, w * .60f, h * .84f, r * .75f, "START", START);
     }

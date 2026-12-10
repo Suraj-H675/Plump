@@ -19,15 +19,21 @@ final class CartridgeHistoryEvidence {
     private static final Pattern BATTERY_FILE = Pattern.compile(
             "([0-9a-f]{64})[.]([01][.]sav|history|[^.]{1,128}[.]pending)");
     private static final Pattern SESSION_FILE = Pattern.compile(
-            "(ds|gba)-([0-9a-f]{64})[.][01](?:[.]tmp-[0-9]{1,20})?");
+            "(ds|gba|gb|gbc)-([0-9a-f]{64})[.][01](?:[.]tmp-[0-9]{1,20})?");
     private static final Pattern SELECTOR_ENTRY = Pattern.compile(
-            "(?:(ds|gba)-([0-9a-f]{64})[.](?:[01][.]timeline|recovery|canonical-owner)"
+            "(?:(ds|gba|gb|gbc)-([0-9a-f]{64})[.](?:[01][.]timeline|recovery|canonical-owner)"
                     + "(?:[.]tmp-" + UUID + ")?|(native-save-promotions|recovery-evidence))");
-    private static final Pattern PROMOTION_GAME = Pattern.compile("(ds|gba)-([0-9a-f]{64})");
+    private static final Pattern PROMOTION_GAME = Pattern.compile("(ds|gba|gb|gbc)-([0-9a-f]{64})");
     // Cold bootstrap only. Never perform an unbounded listing to infer absence.
     private static final int MAX_JOURNAL_ENTRIES = 65536;
 
     private CartridgeHistoryEvidence() { }
+
+    private static boolean matchingHistory(String requested, String found) {
+        // Prior builds could mislabel a GB/GBC ROM as GBA. A prior receipt or
+        // selector for the same ROM can veto first admission, never assign ownership.
+        return requested.equals(found) || "gb".equals(requested) || "gbc".equals(requested);
+    }
 
     static void requireSettledBatteryJournal(Path root, String rom) throws IOException {
         inspectJournalNames(root, BATTERY_FILE, file ->
@@ -36,18 +42,18 @@ final class CartridgeHistoryEvidence {
 
     static void requireNoSession(Path root, String console, String rom) throws IOException {
         inspectJournalNames(root, SESSION_FILE, file ->
-                console.equals(file.group(1)) && rom.equals(file.group(2)), file -> false);
+                matchingHistory(console, file.group(1)) && rom.equals(file.group(2)), file -> false);
     }
 
     static void requireNoSelectorEntry(Path root, CheckpointStore.Identity game) throws IOException {
         inspectJournalNames(root, SELECTOR_ENTRY,
-                file -> game.console.equals(file.group(1)) && game.romSha256.equals(file.group(2)),
+                file -> matchingHistory(game.console, file.group(1)) && game.romSha256.equals(file.group(2)),
                 file -> file.group(3) != null);
     }
 
     static void requireNoPromotion(Path root, CheckpointStore.Identity game) throws IOException {
         inspectJournalNames(root, PROMOTION_GAME,
-                file -> game.console.equals(file.group(1)) && game.romSha256.equals(file.group(2)),
+                file -> matchingHistory(game.console, file.group(1)) && game.romSha256.equals(file.group(2)),
                 file -> true);
     }
 

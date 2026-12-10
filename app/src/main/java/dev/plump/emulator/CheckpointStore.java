@@ -56,9 +56,7 @@ final class CheckpointStore {
 
         Identity(String console, String romSha256, String coreId, String coreRevision,
                  String coreFrontendRevision, String coreBinarySha256, String abi, int libretroApi) {
-            this.console = require(console, "console", "gba|ds");
-            if (!console.equals("gba") && !console.equals("ds"))
-                throw new IllegalArgumentException("Unsupported checkpoint console");
+            this.console = SessionReceiptStore.Console.forStorage(console).storageName();
             this.romSha256 = requireHex(romSha256, 64, "ROM SHA-256");
             this.coreId = require(coreId, "core ID", "[a-z0-9][a-z0-9._-]{0,63}");
             this.coreRevision = requireHex(coreRevision, 40, "core Git revision");
@@ -537,10 +535,10 @@ final class CheckpointStore {
 
     private void pruneAutos(Identity identity) throws IOException {
         List<Record> autos = new ArrayList<>();
-        // This legacy GBA-only policy must never retire DS checkpoint history.
+        // This legacy Game Boy-family policy must never retire DS checkpoint history.
         // A coherent slot may share the root with legacy records, but only the
         // dependency-closed retirement protocol may ever retire coherent data.
-        if (!"gba".equals(identity.console)) return;
+        if (!SessionReceiptStore.Console.forStorage(identity.console).isGameBoyFamily()) return;
         for (Record record : listValid(identity))
             if (!record.coherent() && record.kind == Kind.AUTO) autos.add(record);
         if (autos.size() <= AUTO_RECENT + 1) return;

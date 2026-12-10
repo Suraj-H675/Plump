@@ -1,3 +1,6 @@
+#ifdef PLUMP_TEST_MGBA_CLASSIFIER
+#include "mgba_classifier_stub.hpp"
+#endif
 #include <cstddef>
 #include <cstdint>
 

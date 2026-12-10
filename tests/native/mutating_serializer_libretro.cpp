@@ -1,3 +1,6 @@
+#ifdef PLUMP_TEST_MGBA_CLASSIFIER
+#include "mgba_classifier_stub.hpp"
+#endif
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -31,7 +34,11 @@ extern "C" void retro_run() { }
 extern "C" void retro_reset() { }
 extern "C" unsigned retro_api_version() { return 1; }
 extern "C" void retro_get_system_av_info(AvInfo* info) {
+#ifdef PLUMP_TEST_MGBA_CLASSIFIER
+    info->geometry = {240, 160, 240, 160, 1.5f};
+#else
     info->geometry = {256, 384, 256, 384, 2.0f / 3.0f};
+#endif
     info->timing = {60.0, 32768.0};
 }
 extern "C" void* retro_get_memory_data(unsigned type) { return type == 0 ? saveRam : nullptr; }

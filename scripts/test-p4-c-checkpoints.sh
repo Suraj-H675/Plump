@@ -14,34 +14,33 @@ mkdir -p "$work/mgba-host" "$work/mgba-unsupported" "$work/mgba-mutating"
 ln -sfn "$core" "$work/mgba-host/libmgba_libretro.so"
 probe_classes="$work/probe-classes"
 mkdir -p "$probe_classes"
-javac --release 17 -d "$probe_classes" \
-  "$root/app/src/main/java/dev/plump/emulator/CheckpointStore.java" \
-  "$root/app/src/main/java/dev/plump/emulator/GameSaveStore.java" \
-  "$root/app/src/main/java/dev/plump/emulator/HistoricalBranchStore.java" \
-  "$root/app/src/main/java/dev/plump/emulator/ActiveTimelineStore.java" \
-    "$root/app/src/main/java/dev/plump/emulator/NativeSavePromotionStore.java" \
-  "$root/app/src/main/java/dev/plump/emulator/SessionReceiptStore.java" \
-  "$root/app/src/main/java/dev/plump/emulator/StorageCapacity.java" \
-  "$root/app/src/main/java/dev/plump/emulator/VirtualSdGenerationStore.java" \
-  "$root/app/src/main/java/dev/plump/emulator/EmulatorSessionOwner.java" \
+sdk="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/Android/Sdk}}"
+android_jar="$sdk/platforms/android-35/android.jar"
+test -f "$android_jar" || { echo "Android SDK Platform 35 is required for the host checkpoint probe." >&2; exit 1; }
+javac --release 17 -cp "$android_jar" \
+  -sourcepath "$root/app/src/main/java:$root/app/src/test/java" -d "$probe_classes" \
   "$root/app/src/test/java/dev/plump/emulator/HostCheckpointProbe.java"
 export PLUMP_JVM_ERROR_FILE="$work/mgba-hs_err_pid%p.log"
-compiler=(g++ -std=c++17 -O2 -Wall -Wextra -Werror \
+mgba_include="${PLUMP_MGBA_INCLUDE:-$root/app/build/upstream/mgba-source/include}"
+cmake_host="${PLUMP_CMAKE:-$sdk/cmake/3.22.1/bin/cmake}"
+"$cmake_host" "-DPLUMP_MGBA_INCLUDE=$mgba_include" -P \
+  "$root/app/src/main/cpp/verify_mgba_rom_headers.cmake"
+compiler=(g++ -std=c++17 -O2 -Wall -Wextra -Werror -isystem "$mgba_include" \
   -I"$root/tests/native/android-host-stubs" \
   -I"$root/app/src/main/cpp" \
   -I"$java_home/include" -I"$java_home/include/linux")
 libs=(-L"$java_home/lib/server" -Wl,-rpath,"$java_home/lib/server" -Wl,--export-dynamic -ldl -pthread -ljvm)
 "${compiler[@]}" "$root/tests/native/mgba_checkpoint_test.cpp" \
   "${libs[@]}" -o "$work/mgba_checkpoint_test"
-"${compiler[@]}" -shared -fPIC "$root/tests/native/unsupported_serializer_libretro.cpp" \
+"${compiler[@]}" -DPLUMP_TEST_MGBA_CLASSIFIER -shared -fPIC "$root/tests/native/unsupported_serializer_libretro.cpp" \
   -o "$work/mgba-unsupported/libmgba_libretro.so"
-"${compiler[@]}" -shared -fPIC "$root/tests/native/mutating_serializer_libretro.cpp" \
+"${compiler[@]}" -DPLUMP_TEST_MGBA_CLASSIFIER -shared -fPIC "$root/tests/native/mutating_serializer_libretro.cpp" \
   -o "$work/mgba-mutating/libmgba_libretro.so"
 session_work="$work/session-owner-gba-$(date +%s%N)"
 rom_sha="$(sha256sum "$rom" | awk '{print $1}')"
 host_sha="$(sha256sum "$core" | awk '{print $1}')"
 LD_LIBRARY_PATH="$work/mgba-host${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
-  "$work/mgba_checkpoint_test" "$rom" "$session_work" "$probe_classes" "$rom_sha" "$host_sha"
+  "$work/mgba_checkpoint_test" "$rom" "$session_work" "$probe_classes:$android_jar" "$rom_sha" "$host_sha"
 LD_LIBRARY_PATH="$work/mgba-unsupported${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
   "$work/mgba_checkpoint_test" --unsupported-serializer
 LD_LIBRARY_PATH="$work/mgba-mutating${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \

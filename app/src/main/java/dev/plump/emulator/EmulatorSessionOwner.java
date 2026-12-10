@@ -200,6 +200,7 @@ final class EmulatorSessionOwner {
         final long id;
         String captureSessionId=java.util.UUID.randomUUID().toString();
         final Console console;
+        final SessionReceiptStore.Console storageConsole;
         final String gameId;
         Phase phase;
         long runToken;
@@ -209,9 +210,10 @@ final class EmulatorSessionOwner {
         StopResult finalizationResult;
         boolean gameUnloaded;
 
-        Session(Console console, String gameId, Phase phase) {
+        Session(Console console, SessionReceiptStore.Console storageConsole, String gameId, Phase phase) {
             this.id = IDS.incrementAndGet();
             this.console = console;
+            this.storageConsole = storageConsole;
             this.gameId = gameId;
             this.phase = phase;
         }
@@ -311,11 +313,15 @@ final class EmulatorSessionOwner {
     }
 
     SessionReceiptStore.ReadResult readReceipt(Console console, String gameId) {
+        return readReceipt(toReceiptConsole(console), gameId);
+    }
+
+    private SessionReceiptStore.ReadResult readReceipt(SessionReceiptStore.Console console, String gameId) {
         SessionReceiptStore store;
         synchronized (this) { store = receipts; }
         return store == null
                 ? new SessionReceiptStore.ReadResult(SessionReceiptStore.State.UNKNOWN, null, false)
-                : store.read(toReceiptConsole(console), gameId);
+                : store.read(console, gameId);
     }
 
     NativeSavePromotionStore.Proposal proposeNativeSavePromotion(HostToken token) throws IOException {
@@ -422,7 +428,7 @@ final class EmulatorSessionOwner {
             if (identity == null || !identity.romSha256.equals(session.gameId) || timelines == null ||
                     branches == null || canonical == null || mode == null)
                 throw new IOException("Promotion host identity or native storage is incomplete");
-            String expectedConsole = session.console == Console.GBA ? "gba" : "ds";
+            String expectedConsole = session.storageConsole.storageName();
             if (!expectedConsole.equals(identity.console))
                 throw new IOException("Promotion console does not match the owned game session");
             HistoricalBranchStore.Branch branch = branches.open(session.branchId, identity);
@@ -460,15 +466,23 @@ final class EmulatorSessionOwner {
     }
 
     OpenResult open(HostToken token, String gameId, GameLoader loader) {
+        return open(token, token == null ? null : toReceiptConsole(token.console), gameId, loader);
+    }
+
+    OpenResult open(HostToken token, SessionReceiptStore.Console storageConsole,
+                    String gameId, GameLoader loader) {
         if (gameId == null || !gameId.matches("[0-9a-f]{64}") || loader == null)
             return new OpenResult(false, "Invalid ROM identity", null);
+        if (token == null) return new OpenResult(false, "Core is unavailable", null);
+        if (storageConsole == null || (token.console == Console.GBA) != storageConsole.isGameBoyFamily())
+            return new OpenResult(false, "ROM console does not match the active native host", null);
         transitions.lock();
         try {
             HostEntry entry = currentHost(token);
             if (entry == null || !entry.initialized) return new OpenResult(false, "Core is unavailable", null);
             if (entry.failedLoadCleanup || entry.failedShutdown)
                 return new OpenResult(false, "A native core transition remains unresolved", null);
-            SessionReceiptStore.ReadResult prior = readReceipt(token.console, gameId);
+            SessionReceiptStore.ReadResult prior = readReceipt(storageConsole, gameId);
             synchronized (this) {
                 if (exclusiveConsole != null && exclusiveConsole != token.console)
                     return new OpenResult(false, "Another console has an unresolved session", prior);
@@ -524,7 +538,7 @@ final class EmulatorSessionOwner {
                 }
                 return new OpenResult(false, failure, prior);
             }
-            Session session = new Session(token.console, gameId, Phase.PAUSED);
+            Session session = new Session(token.console, storageConsole, gameId, Phase.PAUSED);
             session.branchId = loader.selectedBranchId();
             synchronized (this) { sessions.put(token.console, session); }
             try {
@@ -1189,7 +1203,7 @@ final class EmulatorSessionOwner {
                 return new RestoreResult(RestoreDisposition.FAILED, null,
                         "Pinned branch storage or identity is unavailable");
             }
-            String expectedConsole = session.console == Console.GBA ? "gba" : "ds";
+            String expectedConsole = session.storageConsole.storageName();
             if (branches == null || checkpoints == null || timelines == null || identity == null ||
                     !expectedConsole.equals(identity.console) || !session.gameId.equals(identity.romSha256)) {
                 synchronized (this) { if (exclusiveConsole == token.console) exclusiveConsole = null; }
@@ -1348,7 +1362,7 @@ final class EmulatorSessionOwner {
         }
         if (identity == null || store == null)
             throw new IOException("Checkpoint storage identity is unavailable");
-        String expectedConsole = session.console == Console.GBA ? "gba" : "ds";
+        String expectedConsole = session.storageConsole.storageName();
         if (!expectedConsole.equals(identity.console) || !session.gameId.equals(identity.romSha256))
             throw new IOException("Checkpoint identity does not match the owned game session");
         try { capture = entry.host.captureCheckpoint(); }
@@ -1361,7 +1375,7 @@ final class EmulatorSessionOwner {
         synchronized (this) { store = receipts; }
         if (store == null) throw new IOException("Session receipt storage unavailable");
         long start=System.nanoTime();
-        store.publish(toReceiptConsole(session.console), session.gameId, state);
+        store.publish(session.storageConsole, session.gameId, state);
         HostEntry entry;
         synchronized(this){entry=hosts.get(session.console);}
         if(entry!=null)entry.host.checkpointProfile("receipt-"+state,microsSince(start));

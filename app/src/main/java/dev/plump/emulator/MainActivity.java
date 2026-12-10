@@ -52,6 +52,16 @@ public final class MainActivity extends Activity {
     private SessionReceiptStore sessionReceipts;
     private HistoricalBranchStore.Branch activeBranch;
     private CheckpointStore.Identity activeIdentity;
+    private SessionReceiptStore.Console displayedCartridge = SessionReceiptStore.Console.GBA;
+
+    private static SessionReceiptStore.Console cartridgeFor(int nativeFormat) {
+        switch (nativeFormat) {
+            case 1: return SessionReceiptStore.Console.GBA;
+            case 2: return SessionReceiptStore.Console.GB;
+            case 3: return SessionReceiptStore.Console.GBC;
+            default: return null;
+        }
+    }
     private byte[] activeRom;
     private String gameId;
     private volatile long framesRun;
@@ -63,6 +73,15 @@ public final class MainActivity extends Activity {
     private boolean userPaused;
     private boolean activityResumed;
     private volatile long runToken;
+
+    private static int nativeFormatFor(SessionReceiptStore.Console cartridge) {
+        switch (cartridge) {
+            case GBA: return 1;
+            case GB: return 2;
+            case GBC: return 3;
+            default: throw new IllegalArgumentException("Not an mGBA cartridge");
+        }
+    }
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
@@ -80,7 +99,7 @@ public final class MainActivity extends Activity {
         status = new TextView(this);
         status.setTextColor(Color.WHITE);
         status.setTextSize(13);
-        status.setText("Plump P2 — Select a local GBA test ROM");
+        status.setText("Select a Game Boy, Game Boy Color, or Game Boy Advance ROM");
         status.setPadding(dp(8), dp(10), dp(4), dp(10));
         bar.addView(status, new LinearLayout.LayoutParams(0, dp(62), 1f));
         Button open = new Button(this);
@@ -100,7 +119,8 @@ public final class MainActivity extends Activity {
         SurfaceView screen = new SurfaceView(this) {
             @Override protected void onMeasure(int widthSpec, int heightSpec) {
                 int width = View.MeasureSpec.getSize(widthSpec);
-                setMeasuredDimension(width, width * 2 / 3); // Exact GBA 240x160 ratio.
+                boolean gba = displayedCartridge == SessionReceiptStore.Console.GBA;
+                setMeasuredDimension(width, width * (gba ? 160 : 144) / (gba ? 240 : 160));
             }
         };
         screenView = screen;
@@ -190,10 +210,7 @@ public final class MainActivity extends Activity {
                         HistoricalBranchStore.Branch branch) { return restoreBranch(branch); }
                 @Override public CheckpointStore.Identity checkpointIdentity() {
                     if (gameId == null) return null;
-                    try {
-                        return PinnedCheckpointIdentity.gba(MainActivity.this, gameId,
-                                NativeCore.serializerApiVersion());
-                    } catch (IOException failure) { throw new IllegalStateException(failure); }
+                    return activeIdentity;
                 }
                 @Override public CheckpointStore.Capture captureCheckpoint() {
                     int capabilities = NativeCore.serializerCapabilities();
@@ -240,7 +257,7 @@ public final class MainActivity extends Activity {
         }
         if (screen.getHolder().getSurface().isValid())
             NativeCore.setSurface(screen.getHolder().getSurface());
-        message("Select a GBA ROM. After Activity or process recreation, native SRAM is the fallback; exact-frame resume is unavailable.");
+        message("Select a Game Boy-family ROM. After Activity or process recreation, native SRAM is the fallback; exact-frame resume is unavailable.");
     }
 
     private int dp(int pixels) { return (int) (pixels * getResources().getDisplayMetrics().density + .5f); }
@@ -278,30 +295,37 @@ public final class MainActivity extends Activity {
             message("Could not read ROM: " + exception.getMessage());
             return;
         }
+        int nativeFormat = NativeCore.classifyRom(rom);
+        SessionReceiptStore.Console cartridge = cartridgeFor(nativeFormat);
+        if (cartridge == null || (!"production".equals(BuildConfig.FLAVOR)
+                && cartridge != SessionReceiptStore.Console.GBA)) {
+            message("Unsupported or ambiguous cartridge. The current game was kept.");
+            return;
+        }
         String identity = contentSha256(rom);
         final GameSaveStore.Recovery[] recovery = new GameSaveStore.Recovery[1];
         final ActiveTimelineStore.Resolution[] timeline = new ActiveTimelineStore.Resolution[1];
         final CheckpointStore.Identity[] pinnedIdentity = new CheckpointStore.Identity[1];
-        EmulatorSessionOwner.OpenResult opened = sessionOwner.open(hostToken, identity,
+        EmulatorSessionOwner.OpenResult opened = sessionOwner.open(hostToken, cartridge, identity,
                 new EmulatorSessionOwner.GameLoader() {
                     @Override public String replacementBlocker() {
                         if (activeIdentity == null || !activeIdentity.romSha256.equals(gameId))
-                            return "Current GBA core identity is unavailable; current game kept";
+                            return "Current Game Boy core identity is unavailable; current game kept";
                         try {
-                            CheckpointStore.Identity incoming = PinnedCheckpointIdentity.gba(
-                                    MainActivity.this, identity, activeIdentity.libretroApi);
-                            return timelineStore.gbaReplacementBlocker(incoming, saveStore, branchStore,
+                            CheckpointStore.Identity incoming = PinnedCheckpointIdentity.mgba(
+                                    MainActivity.this, cartridge, identity, activeIdentity.libretroApi);
+                            return timelineStore.mgbaReplacementBlocker(incoming, saveStore, branchStore,
                                     checkpointStore, sessionReceipts);
                         } catch (IOException unavailable) {
-                            return "Installed GBA core identity is unavailable; current game kept";
+                            return "Installed Game Boy core identity is unavailable; current game kept";
                         }
                     }
                     @Override public String loadAndRestore() {
                         try {
-                            pinnedIdentity[0] = PinnedCheckpointIdentity.gba(MainActivity.this, identity,
+                            pinnedIdentity[0] = PinnedCheckpointIdentity.mgba(MainActivity.this, cartridge, identity,
                                     NativeCore.serializerApiVersion());
                         } catch (IOException failure) {
-                            return "Pinned GBA identity is unavailable; saved histories were preserved";
+                            return "Pinned Game Boy core identity is unavailable; saved histories were preserved";
                         }
                         timeline[0] = timelineStore.resolveCold(true, pinnedIdentity[0], saveStore, branchStore,
                                 checkpointStore, sessionReceipts);
@@ -313,7 +337,7 @@ public final class MainActivity extends Activity {
                         activeIdentity = pinnedIdentity[0];
                         activeBranch = timeline[0].branch;
                         activeSaveStore = activeBranch == null ? saveStore : activeBranch.saves;
-                        String error = NativeCore.loadGame(rom);
+                        String error = NativeCore.loadClassifiedGame(rom, nativeFormat);
                         if (error != null) return "ROM rejected: " + error;
                         nativeGameLoaded = true;
                         recovery[0] = new GameSaveStore.Recovery(timeline[0].nativeSave,
@@ -324,8 +348,9 @@ public final class MainActivity extends Activity {
                             if (restoreError != null)
                                 return "Native save preserved; restore rejected: " + restoreError;
                             byte[] readback = NativeCore.snapshotSaveRam();
-                            if (readback == null || !SaveRamSizeValidator.supportsRestore(
-                                    timeline[0].nativeSave.length, readback.length) ||
+                            if (readback == null || !(cartridge == SessionReceiptStore.Console.GBA
+                                    ? SaveRamSizeValidator.supportsRestore(timeline[0].nativeSave.length, readback.length)
+                                    : timeline[0].nativeSave.length == readback.length) ||
                                     !MessageDigest.isEqual(timeline[0].nativeSave,
                                             Arrays.copyOf(readback, timeline[0].nativeSave.length)))
                                 return "Native save preserved; SRAM restore readback mismatch.";
@@ -359,11 +384,14 @@ public final class MainActivity extends Activity {
             message("ROM was not opened: " + opened.error);
             return;
         }
+        displayedCartridge = cartridge;
+        controls.setShoulderButtons(cartridge == SessionReceiptStore.Console.GBA);
+        screenView.requestLayout();
         pauseButton.setText("Pause");
         GameSaveStore.Recovery recovered = recovery[0];
         String ready = recovered == null || recovered.warning == null
-                ? (recovered == null || recovered.bytes == null ? "GBA ready — game loaded"
-                        : "GBA ready — cartridge SRAM restored and verified")
+                ? (recovered == null || recovered.bytes == null ? cartridge.name() + " ready — game loaded"
+                        : cartridge.name() + " ready — cartridge save restored and verified")
                 : recovered.warning;
         if (timeline[0].classification == ActiveTimelineStore.Classification.BRANCH_NATIVE_ONLY)
             ready = "Historical branch native save restored and verified — exact machine resume unavailable";
@@ -377,7 +405,7 @@ public final class MainActivity extends Activity {
             ready += " — reselect ROM after Activity or process recreation; exact-frame resume unavailable";
         message(ready);
         if (activityResumed && !sessionOwner.resume(hostToken))
-            message("GBA loaded, but run start is blocked by an unresolved session transition");
+            message(cartridge.name() + " loaded, but run start is blocked by an unresolved session transition");
     }
 
     private byte[] readLocalRom(Uri uri) throws IOException {
@@ -391,7 +419,7 @@ public final class MainActivity extends Activity {
                 if (total > MAX_ROM) throw new IOException("ROM larger than 32 MiB");
                 bytes.write(buffer, 0, n);
             }
-            if (total < 192) throw new IOException("File is not a valid GBA cartridge image");
+            if (total < 192) throw new IOException("File is too short for a supported Game Boy cartridge");
             return bytes.toByteArray();
         }
     }
@@ -406,7 +434,7 @@ public final class MainActivity extends Activity {
     }
 
     private void togglePause() {
-        if (!gameLoaded) { message("Choose a GBA ROM first"); return; }
+        if (!gameLoaded) { message("Choose a Game Boy-family ROM first"); return; }
         if (!userPaused) {
             userPaused = true;
             pauseButton.setText("Resume");
@@ -442,9 +470,10 @@ public final class MainActivity extends Activity {
                 if (now - lastVideoDiagnosticsMs >= 3000) {
                     lastVideoDiagnosticsMs = now;
                     String diagnostics = NativeCore.videoDiagnostics();
-                    android.util.Log.i("Plump", "GBA video " + diagnostics);
+                    String consoleLabel = displayedCartridge.name();
+                    android.util.Log.i("Plump", consoleLabel + " video " + diagnostics);
                     runOnUiThread(() -> {
-                        if (sessionOwner.isCurrentRun(hostToken, token)) message("GBA " + diagnostics);
+                        if (sessionOwner.isCurrentRun(hostToken, token)) message(consoleLabel + " " + diagnostics);
                     });
                 }
                 if (now - lastSave >= 30000) {
@@ -549,7 +578,13 @@ public final class MainActivity extends Activity {
             String branchId = activeBranch == null ? null : activeBranch.id;
             timelineStore.assertWritable(activeIdentity, branchId, destination);
             byte[] data = NativeCore.snapshotSaveRam();
-            if (data == null) throw new IOException("No native SRAM available");
+            if (data == null) {
+                if (branchId == null && NativeCore.hasNoBattery()) {
+                    GameSaveStore.Recovery verified = timelineStore.verifiedCanonical(activeIdentity, destination);
+                    if (verified.generation == 0 && verified.bytes == null) return true;
+                }
+                throw new IOException("Native cartridge save is unavailable");
+            }
             writeAttempted = true;
             destination.write(gameId, data);
             ActiveTimelineStore.SelectionResult pointer = timelineStore.recordDurableSave(
@@ -577,7 +612,8 @@ public final class MainActivity extends Activity {
 
     private EmulatorSessionOwner.RestoreDisposition restoreBranch(HistoricalBranchStore.Branch branch) {
         byte[] rom = activeRom;
-        if (branch == null || rom == null || gameId == null || !gameId.equals(branch.identity.romSha256))
+        if (branch == null || rom == null || gameId == null || activeIdentity == null
+                || !activeIdentity.sameAs(branch.identity) || !gameId.equals(branch.identity.romSha256))
             return EmulatorSessionOwner.RestoreDisposition.FAILED;
         activeBranch = branch;
         activeSaveStore = branch.saves; // Select the branch before the core can unserialize or flush.
@@ -588,16 +624,17 @@ public final class MainActivity extends Activity {
             coreInitialized = nativeReady = true;
             if (screenView != null && screenView.getHolder().getSurface().isValid())
                 NativeCore.setSurface(screenView.getHolder().getSurface());
-            error = NativeCore.loadGame(rom);
+            error = NativeCore.loadClassifiedGame(rom, nativeFormatFor(
+                    SessionReceiptStore.Console.forStorage(branch.identity.console)));
             if (error != null) throw new IllegalStateException(error);
             nativeGameLoaded = true;
-            // mGBA starts with a provisional 128-KiB SRAM autodetection buffer
-            // and a differently sized serialized machine. One isolated frame
-            // resolves the real cartridge SRAM geometry before matching S_state.
-            // This runs on the branch core only, with no canonical save writer.
-            NativeCore.setButtons(0);
-            NativeCore.runFrame();
-            NativeCore.discardAudio();
+            // Only GBA uses this provisional SRAM/serialized-state layout.
+            // The priming frame runs on the branch, never with a canonical writer.
+            if ("gba".equals(branch.identity.console)) {
+                NativeCore.setButtons(0);
+                NativeCore.runFrame();
+                NativeCore.discardAudio();
+            }
             error = NativeCore.restoreCheckpoint(branch.machineState(), branch.nativeSave());
             if (error != null) throw new IllegalStateException(error);
             gameLoaded = true;

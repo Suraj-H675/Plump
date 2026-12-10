@@ -34,7 +34,14 @@ final class PinnedCheckpointIdentity {
     private PinnedCheckpointIdentity() { }
 
     static CheckpointStore.Identity gba(Context context, String romSha256, int apiVersion) throws IOException {
-        return create(context, "gba", romSha256, "mgba-libretro", MGBA_REVISION,
+        return mgba(context, SessionReceiptStore.Console.GBA, romSha256, apiVersion);
+    }
+
+    static CheckpointStore.Identity mgba(Context context, SessionReceiptStore.Console cartridge,
+                                        String romSha256, int apiVersion) throws IOException {
+        if (cartridge == null || !cartridge.isGameBoyFamily())
+            throw new IOException("Unsupported mGBA cartridge identity");
+        return create(context, cartridge.storageName(), romSha256, "mgba-libretro", MGBA_REVISION,
                 "none", "libmgba_libretro.so", apiVersion);
     }
 
