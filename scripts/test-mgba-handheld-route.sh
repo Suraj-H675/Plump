@@ -4,12 +4,28 @@ set -euo pipefail
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 work="$(mktemp -d "${TMPDIR:-/tmp}/plump-handheld-route.XXXXXXXX")"
 trap 'rm -rf -- "$work"' EXIT
-core="${PLUMP_MGBA_HOST_CORE:-$root/app/build/p4-a-work/mgba-host/mgba_libretro.so}"
-include="${PLUMP_MGBA_INCLUDE:-$root/app/build/upstream/mgba-source/include}"
+source "$root/scripts/pinned-source.sh"
+sdk="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/Android/Sdk}}"
+source_dir="${PLUMP_MGBA_TEST_SOURCE:-$root/app/build/upstream/mgba-source}"
+include="${PLUMP_MGBA_INCLUDE:-$source_dir/include}"
+core="${PLUMP_MGBA_HOST_CORE:-}"
 java="${JAVA_HOME:-$(dirname "$(dirname "$(readlink -f "$(command -v javac)")")")}"
-cmake="${PLUMP_CMAKE:-${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/Android/Sdk}}/cmake/3.22.1/bin/cmake}"
-test -f "$core" || { echo 'Build the pinned Linux mGBA host core first.' >&2; exit 1; }
+cmake="${PLUMP_CMAKE:-$sdk/cmake/3.22.1/bin/cmake}"
 "$cmake" "-DPLUMP_MGBA_INCLUDE=$include" -P "$root/app/src/main/cpp/verify_mgba_rom_headers.cmake"
+if [[ -z "$core" ]]; then
+  # Use the pinned source prepared by the Android build, never the Android .so.
+  # Keep the native test build private and disposable; do not fetch anything here.
+  plump_verify_checkout 'mGBA host test source' "$source_dir" "$plump_pinned_mgba"
+  ninja="${PLUMP_NINJA:-$sdk/cmake/3.22.1/bin/ninja}"
+  "$cmake" -S "$source_dir" -B "$work/host" -G Ninja -DCMAKE_MAKE_PROGRAM="$ninja" \
+    -DCMAKE_BUILD_TYPE=Release -DBUILD_LIBRETRO=ON -DSKIP_LIBRARY=ON \
+    -DDISABLE_DEPS=ON -DBUILD_SDL=OFF -DBUILD_QT=OFF -DBUILD_TEST=OFF \
+    -DBUILD_SUITE=OFF -DBUILD_CINEMA=OFF -DBUILD_GL=OFF -DBUILD_GLES2=OFF \
+    -DBUILD_GLES3=OFF -DBUILD_PERF=OFF -DBUILD_PYTHON=OFF -DBUILD_EXAMPLE=OFF
+  "$cmake" --build "$work/host" --target mgba_libretro --parallel "${PLUMP_HOST_JOBS:-2}"
+  core="$work/host/mgba_libretro.so"
+fi
+test -f "$core" || { echo 'Linux mGBA host core is missing.' >&2; exit 1; }
 ln -s "$(realpath -- "$core")" "$work/libmgba_libretro.so"
 python3 "$root/tests/roms/make-gbx-route-fixtures.py" "$work/roms"
 "${CXX:-g++}" -std=c++17 -O2 -Wall -Wextra -Werror -isystem "$include" \

@@ -6,7 +6,7 @@ root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$root/scripts/pinned-source.sh"
 sdk="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/Android/Sdk}}"
 ndk="${ANDROID_NDK_ROOT:-$sdk/ndk/$plump_pinned_ndk}"
-sha=d58ea8a86f30598fbf3958585de3d33028535072
+sha="$plump_pinned_mgba"
 source_dir="${PLUMP_MGBA_SOURCE:-${XDG_CACHE_HOME:-$HOME/.cache}/plump/upstream/mgba}"
 # Do not retarget an older CMake cache which points at the donor's checkout.
 output="$root/app/build/upstream/mgba-repro-arm64"

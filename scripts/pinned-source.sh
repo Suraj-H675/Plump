@@ -1,6 +1,7 @@
 # Helpers for the Linux core-build scripts. A supplied checkout is an input,
 # never somewhere to repair the user's Git state. Only a new cache is populated.
 plump_pinned_ndk=28.2.13676358
+plump_pinned_mgba=d58ea8a86f30598fbf3958585de3d33028535072
 
 plump_verify_android_ndk() {
     local dir=$1 revision

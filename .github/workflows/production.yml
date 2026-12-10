@@ -76,6 +76,10 @@ jobs:
           python3 scripts/test-p4-c-packaged-core-identity.py --negative-test
           python3 -m unittest discover -s tests/host -p 'test_*.py'
 
+      - name: Run original Game Boy and Color fixtures on the pinned Linux core
+        shell: bash
+        run: ./scripts/test-mgba-handheld-route.sh
+
       - name: Save public Gradle dependencies after all checks pass
         continue-on-error: true
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.gradle-modules.outputs.cache-primary-key != '' && steps.gradle-modules.outputs.cache-hit != 'true'
