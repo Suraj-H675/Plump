@@ -170,7 +170,9 @@ final class HistoricalBranchStore {
     synchronized Branch open(String id, CheckpointStore.Identity expected) throws IOException {
         if (id == null || !id.matches("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}") || expected == null)
             throw new IOException("Invalid historical branch identity");
-        ensureRoot();
+        rejectPathSymlinks(root);
+        if (!Files.isDirectory(root, LinkOption.NOFOLLOW_LINKS))
+            throw new IOException("Historical branch root is unavailable");
         return openPublished(root.resolve("branch-" + id), id, expected);
     }
 
@@ -225,6 +227,10 @@ final class HistoricalBranchStore {
             throw new IOException("Branch quarantine requires atomic directory rename", unsupported);
         }
         directorySync.sync(root);
+    }
+
+    void requireNoHistoryForBootstrap(String rom) throws IOException {
+        CartridgeHistoryEvidence.requireAbsent(root, rom, false);
     }
 
     /** Scans published/quarantined branch metadata for a missing-selector recovery decision. */
@@ -296,7 +302,7 @@ final class HistoricalBranchStore {
         // substituted link, even when a different generation remains recoverable.
         for (String suffix : new String[] {".0.sav", ".1.sav", ".history"})
             rejectSymlink(journal.resolve(actual.romSha256 + suffix));
-        GameSaveStore saves = new GameSaveStore(journal.toFile(), journalSync);
+        GameSaveStore saves = GameSaveStore.openExisting(journal.toFile(), journalSync);
         GameSaveStore.Recovery recovery = saves.load(actual.romSha256);
         if (recovery.bytes == null || recovery.warning != null || recovery.bytes.length != nativeSave.length)
             throw new IOException("Historical branch journal has no valid recoverable generation");

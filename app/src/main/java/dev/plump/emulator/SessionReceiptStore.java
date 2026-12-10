@@ -84,6 +84,7 @@ final class SessionReceiptStore {
     private final Path directory;
     private final FaultInjector faults;
     private final StorageOwnership ownership;
+    private final Path libraryRoot; // Non-null only for a verified ordinary production cohort.
 
     SessionReceiptStore(Path directory) {
         this(directory, NO_FAULTS);
@@ -94,18 +95,47 @@ final class SessionReceiptStore {
     }
 
     SessionReceiptStore(Path directory, FaultInjector faults, StorageOwnership ownership) {
+        this(directory,faults,ownership,null);
+    }
+
+    SessionReceiptStore(Path directory, FaultInjector faults, StorageOwnership ownership, Path libraryRoot) {
+        this.libraryRoot=libraryRoot;
         this.directory = directory.toAbsolutePath().normalize();
         this.faults = faults == null ? NO_FAULTS : faults;
         this.ownership=ownership;
         if(ownership!=null) ownership.requirePath(this.directory);
     }
 
+    private void requireLibraryDirectory() throws IOException {
+        if (libraryRoot==null) return;
+        if (!directory.equals(libraryRoot.resolve("session-receipts")))
+            throw new IOException("Unexpected session receipt directory.");
+        NativeStorePaths.requireAnchor(libraryRoot);
+        if (!Files.notExists(directory,java.nio.file.LinkOption.NOFOLLOW_LINKS) &&
+                !Files.isDirectory(directory,java.nio.file.LinkOption.NOFOLLOW_LINKS))
+            throw new IOException("Unverified session receipt directory.");
+    }
+
+    private void requireOrdinarySlot(Path path) throws IOException {
+        if(libraryRoot!=null && !Files.notExists(path,java.nio.file.LinkOption.NOFOLLOW_LINKS) &&
+                !Files.isRegularFile(path,java.nio.file.LinkOption.NOFOLLOW_LINKS))
+            throw new IOException("Unsupported session receipt entry.");
+    }
+
+    synchronized void requireNoHistoryForBootstrap(Console console, String gameId) throws IOException {
+        validateIdentity(console, gameId);
+        requireLibraryDirectory();
+        CartridgeHistoryEvidence.requireNoSession(directory, console.name().toLowerCase(Locale.ROOT), gameId);
+    }
+
     synchronized ReadResult read(Console console, String gameId) {
         validateIdentity(console, gameId);
+        try { requireLibraryDirectory(); } catch(IOException failure) { return new ReadResult(State.UNKNOWN,null,true); }
         List<Slot> valid = new ArrayList<>();
         boolean corrupt = false;
         for (int index = 0; index < 2; index++) {
             Path path = slotPath(console, gameId, index);
+            try { requireOrdinarySlot(path); } catch(IOException failure) { return new ReadResult(State.UNKNOWN,null,true); }
             if (!Files.exists(path)) continue;
             try {
                 if (Files.size(path) > MAX_RECORD_BYTES)
@@ -138,6 +168,7 @@ final class SessionReceiptStore {
     private ReadResult publishOwned(Console console,String gameId,State state) throws IOException {
         if (state == null || state == State.UNKNOWN) throw new IllegalArgumentException("Receipt state must be durable");
         validateIdentity(console, gameId);
+        requireLibraryDirectory();
         boolean directoryExisted = Files.isDirectory(directory);
         Files.createDirectories(directory);
         if (!directoryExisted && directory.getParent() != null) fsyncDirectory(directory.getParent());
@@ -145,6 +176,7 @@ final class SessionReceiptStore {
         List<Slot> valid = new ArrayList<>();
         for (int index = 0; index < 2; index++) {
             Path target = slotPath(console, gameId, index);
+            requireOrdinarySlot(target);
             if (!Files.exists(target)) continue;
             try {
                 if (Files.size(target) > MAX_RECORD_BYTES)

@@ -647,7 +647,8 @@ public final class VirtualSdGenerationStoreTest {
                 }).distinct().collect(java.util.stream.Collectors.joining(java.io.File.pathSeparator));
         return new ProcessBuilder(Path.of(System.getProperty("java.home"),"bin","java").toString(),
                 "-cp",cp,BranchLeaseProcessProbe.class.getName(),root.toString(),hold?"hold":"once")
-                .redirectErrorStream(true).start();
+                // Stdout carries the lease result; JVM diagnostics belong on stderr.
+                .redirectError(ProcessBuilder.Redirect.INHERIT).start();
     }
     private static String childResult(Path root)throws Exception {
         Process child=branchChild(root,false);

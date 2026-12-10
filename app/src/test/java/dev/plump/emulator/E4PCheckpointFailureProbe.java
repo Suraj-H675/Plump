@@ -149,7 +149,7 @@ public final class E4PCheckpointFailureProbe {
                 check(before.equals(digestTree(cold.files.resolve("nds-native-saves"))),"Canonical PLSV changed after death");
                 check(cold.checkpoints.readPair(a,ID).record.nativeSha256.equals(A),"Prior A lost");
                 check(cold.checkpoints.readPair(b,ID).record.nativeSha256.equals(B),"Prior B lost");
-                var r=cold.timelines.resolveCold(true,ID,cold.canonical,cold.branches);
+                var r=cold.timelines.resolveCold(true,ID,cold.canonical,cold.branches,cold.checkpoints,cold.receipts);
                 if(mode.equals("timeline-AFTER_PREPARE")){
                     check(!r.mayLoad(),"Prepared pointer auto-loaded");
                     cold.timelines.recoverCanonical(ID,cold.canonical);

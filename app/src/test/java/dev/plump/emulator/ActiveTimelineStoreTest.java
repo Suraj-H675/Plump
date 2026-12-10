@@ -10,6 +10,9 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.Arrays;
+import java.util.Map;
+import java.util.TreeMap;
+import java.util.stream.Stream;
 
 import static org.junit.Assert.*;
 
@@ -17,11 +20,614 @@ public final class ActiveTimelineStoreTest {
     private static final String ROM = repeat('a');
     private static final CheckpointStore.Identity ID = new CheckpointStore.Identity("gba", ROM,
             "mgba-libretro", "d58ea8a86f30598fbf3958585de3d33028535072", "none",
-            repeat('b'), "arm64-v8a", 1);
+            // Fixtures below which import a pre-selector battery must use its historical reader.
+            "10353b6c5eb8ace7a7ed1205173554b597b9b76738a2363b69e1de12c40991b6", "arm64-v8a", 1);
     private static final byte[] MACHINE = bytes(8192, 17);
     private static final byte[] NATIVE = bytes(256, 29);
 
     @Rule public final TemporaryFolder temporary = new TemporaryFolder();
+
+    private static CheckpointStore.Identity gbaBuild(String digest) {
+        return new CheckpointStore.Identity(ID.console, ID.romSha256, ID.coreId, ID.coreRevision,
+                ID.coreFrontendRevision, digest, ID.abi, ID.libretroApi);
+    }
+
+    private static Map<String, String> contents(Path root) throws IOException {
+        Map<String, String> evidence = new TreeMap<>();
+        try (Stream<Path> paths = Files.walk(root)) {
+            for (Path path : (Iterable<Path>) paths::iterator)
+                evidence.put(root.relativize(path).toString(), Files.isDirectory(path) ? "dir" :
+                        ActiveTimelineStore.sha256(Files.readAllBytes(path)));
+        }
+        return evidence;
+    }
+
+    // Synthetic storage only. These candidate digests do not authorize a runtime change.
+    private static final String DS_PRIOR = "83e7b9389083576d70c05466911f4796a8099bc1b43f5d56381c493c0d950c30";
+    private static final String DS_CANDIDATE = "cb98ff868f469a2c6c0637446f0ab4f0b221154ddad949a26250ad4938fb0990";
+
+    private static CheckpointStore.Identity dsBuild(String digest) {
+        return new CheckpointStore.Identity("ds", ROM, "melonds-libretro-ds", DsCheckpointPair.REVISION,
+                DsCheckpointPair.FRONTEND, digest, "arm64-v8a", 1);
+    }
+
+    @Test public void differentCoreNeverLoadsOrRebindsCanonicalOrBranchHistory() throws Exception {
+        checkPriorBuild(ID, gbaBuild(repeat('c')));
+    }
+
+    @Test public void producerDomainNeverReassignsSavedBatteryOrMachineState() throws Exception {
+        String[] abis = {"x86_64", "arm64-v8a"};
+        String[] domains = {
+                PinnedCheckpointIdentity.producerAbi(true, "aarch64", 183, abis),
+                PinnedCheckpointIdentity.producerAbi(true, "x86_64", 62, abis),
+                "x86_64"  // Old preference-based label: never grant it an alias.
+        };
+        for (CheckpointStore.Identity core : new CheckpointStore.Identity[]{ID, dsBuild(DS_PRIOR)}) {
+            for (String own : domains) {
+                Path root = temporary.newFolder().toPath();
+                GameSaveStore saves = saves(root.resolve("native"));
+                HistoricalBranchStore branches = branches(root.resolve("branches"));
+                ActiveTimelineStore timelines = timelines(root.resolve("timelines"));
+                CheckpointStore checkpoints = new CheckpointStore(root.resolve("checkpoints"));
+                CheckpointStore.Identity owner = withAbi(core, own);
+                assertTrue(coldWithInventory(timelines, owner, saves, branches, root).mayLoad());
+                saves.write(ROM, NATIVE);
+                timelines.recordDurableSave(owner, null, saves, NATIVE);
+                CheckpointStore.Record point = checkpoints.create(owner,
+                        CheckpointStore.Capture.supported(1, MACHINE, NATIVE), CheckpointStore.Kind.MANUAL);
+                Map<String, String> initial = contents(root);
+                for (String other : domains) {
+                    if (own.equals(other)) continue;
+                    CheckpointStore.Identity foreign = withAbi(core, other);
+                    ActiveTimelineStore.Resolution boot = coldWithInventory(timelines, foreign, saves, branches, root);
+                    assertFalse(boot.mayLoad());
+                    assertFalse(boot.potentialExactStateAvailable());
+                    assertNull(boot.nativeSave);
+                    assertTrue(checkpoints.listValid(foreign).isEmpty());
+                    assertThrows(IOException.class, () -> checkpoints.readPair(point.id, foreign));
+                    assertThrows(IOException.class, () -> timelines.assertWritable(foreign, null, saves));
+                    assertThrows(IOException.class, () -> timelines.recoverCanonical(foreign, saves));
+                    assertEquals(initial, contents(root));
+                }
+                assertArrayEquals(NATIVE, coldWithInventory(timelines, owner, saves, branches, root).nativeSave);
+                assertArrayEquals(MACHINE, checkpoints.readPair(point.id, owner).machineState);
+                assertEquals(initial, contents(root));
+            }
+        }
+    }
+
+    private static CheckpointStore.Identity withAbi(CheckpointStore.Identity source, String abi) {
+        return new CheckpointStore.Identity(source.console, source.romSha256, source.coreId,
+                source.coreRevision, source.coreFrontendRevision, source.coreBinarySha256, abi, source.libretroApi);
+    }
+
+    @Test public void historicalDsCanonicalAndBranchStayWithTheirExactBuild() throws Exception {
+        checkPriorBuild(dsBuild(DS_PRIOR), dsBuild(DS_CANDIDATE));
+    }
+
+    private void checkPriorBuild(CheckpointStore.Identity original, CheckpointStore.Identity later) throws Exception {
+        for (String fixture : new String[]{"canonical", "branch", "branch-only"}) {
+            boolean selectBranch = !fixture.equals("canonical");
+            Path root = temporary.newFolder().toPath();
+            GameSaveStore canonical = saves(root.resolve("canonical"));
+            if (!fixture.equals("branch-only")) canonical.write(ROM, bytes(256, 3));
+            HistoricalBranchStore branches = branches(root.resolve("branches"));
+            CheckpointStore checkpoints = new CheckpointStore(root.resolve("checkpoints"));
+            ActiveTimelineStore before = timelines(root.resolve("timelines"));
+            if (!selectBranch) assertTrue(before.resolveCold(true, original, canonical, branches, checkpoints).mayLoad());
+            CheckpointStore.Record machine = checkpoints.create(original,
+                    CheckpointStore.Capture.supported(1, MACHINE, NATIVE), CheckpointStore.Kind.MANUAL);
+            HistoricalBranchStore.Branch branch = branches.create(checkpoints, machine.id, original);
+            if (selectBranch) before.selectBranch(original, branches, branch);
+            Map<String, String> untouched = contents(root);
+            assertTrue(checkpoints.listValid(later).isEmpty());
+            assertThrows(IOException.class, () -> checkpoints.readPair(machine.id, later));
+            assertThrows(IOException.class, () -> branches.open(branch.id, later));
+            assertArrayEquals(MACHINE, checkpoints.readPair(machine.id, original).machineState);
+
+            ActiveTimelineStore cold = timelines(root.resolve("timelines"));
+            ActiveTimelineStore.Resolution stopped = cold.resolveCold(true, later, canonical, branches);
+            assertFalse(stopped.mayLoad());
+            assertFalse(stopped.potentialExactStateAvailable());
+            assertNull(stopped.nativeSave);
+            assertNull(stopped.branch);
+            assertNull(stopped.timeline);
+            assertEquals(ActiveTimelineStore.Classification.CORE_BUILD_REVIEW_REQUIRED, stopped.classification);
+            assertThrows(IOException.class, () -> cold.assertWritable(later, null, canonical));
+            assertThrows(IOException.class, () -> cold.recoverCanonical(later, canonical));
+            assertThrows(IOException.class, () -> cold.recoverBranch(later, branches, branch));
+            assertEquals(untouched, contents(root));
+            ActiveTimelineStore.Resolution restored = cold.resolveCold(true, original, canonical, branches);
+            assertArrayEquals(selectBranch ? NATIVE : bytes(256, 3), restored.nativeSave);
+            assertEquals(selectBranch, restored.potentialExactStateAvailable());
+            assertEquals(untouched, contents(root));
+        }
+    }
+
+    @Test public void explicitDsRecoveryRefusesToRebindAValidOldCanonicalSelector() throws Exception {
+        Path root = temporary.newFolder().toPath();
+        GameSaveStore saves = saves(root.resolve("native"));
+        ActiveTimelineStore store = timelines(root.resolve("timelines"));
+        saves.write(ROM, NATIVE);
+        assertTrue(store.resolveCold(true, dsBuild(DS_PRIOR), saves, branches(root.resolve("branches")),
+                new CheckpointStore(root.resolve("checkpoints"))).mayLoad());
+        Map<String, String> before = contents(root);
+        assertThrows(IOException.class, () -> store.inspectCanonicalRecovery(dsBuild(DS_CANDIDATE), saves));
+        assertThrows(IOException.class, () -> store.recoverCanonical(dsBuild(DS_CANDIDATE), saves));
+        assertEquals(before, contents(root));
+    }
+
+    @Test public void selectorlessDsBatteryIsNotEvidenceForANewBuild() throws Exception {
+        Path root = temporary.newFolder().toPath();
+        GameSaveStore saves = saves(root.resolve("native"));
+        HistoricalBranchStore branches = branches(root.resolve("branches"));
+        ActiveTimelineStore store = timelines(root.resolve("timelines"));
+        saves.write(ROM, NATIVE);
+        Map<String, String> before = contents(root);
+        CheckpointStore.Identity candidate = dsBuild(DS_CANDIDATE);
+        ActiveTimelineStore.Resolution r = coldWithInventory(store, candidate, saves, branches, root);
+        assertFalse(r.mayLoad());
+        assertEquals(ActiveTimelineStore.Classification.CORE_BUILD_REVIEW_REQUIRED, r.classification);
+        assertFalse(r.potentialExactStateAvailable());
+        assertNull(r.nativeSave);
+        assertThrows(IOException.class, () -> store.selectCanonical(candidate, saves));
+        assertThrows(IOException.class, () -> store.prepareCanonical(candidate, saves));
+        assertThrows(IOException.class, () -> store.recoverCanonical(candidate, saves));
+        assertEquals(before, contents(root));
+        // Preserve the originally documented v1 canonical bootstrap on the original build.
+        assertArrayEquals(NATIVE, store.resolveCold(true, dsBuild(DS_PRIOR), saves, branches, new CheckpointStore(root.resolve("checkpoints"))).nativeSave);
+    }
+
+    @Test public void freshDsCandidateCanSelectEmptyThenKeepItsOwnNativeGenerations() throws Exception {
+        Path root = temporary.newFolder().toPath();
+        GameSaveStore saves = saves(root.resolve("native"));
+        HistoricalBranchStore branches = branches(root.resolve("branches"));
+        ActiveTimelineStore store = timelines(root.resolve("timelines"));
+        CheckpointStore.Identity candidate = dsBuild(DS_CANDIDATE);
+        ActiveTimelineStore.Resolution fresh = coldWithInventory(store, candidate, saves, branches, root);
+        assertTrue(fresh.mayLoad());
+        assertNull(fresh.nativeSave);
+        store.assertWritable(candidate, null, saves);
+        saves.write(ROM, NATIVE);
+        store.recordDurableSave(candidate, null, saves, NATIVE);
+        assertArrayEquals(NATIVE, coldWithInventory(store, candidate, saves, branches, root).nativeSave);
+        assertArrayEquals(NATIVE, store.inspectCanonicalRecovery(candidate, saves).bytes);
+        assertTrue(store.recoverCanonical(candidate, saves).committed);
+
+        // A new journal generation not bound by that selector is not automatically its own.
+        byte[] different = bytes(NATIVE.length, 97);
+        saves.write(ROM, different);
+        Map<String, String> drifted = contents(root);
+        assertFalse(coldWithInventory(store, candidate, saves, branches, root).mayLoad());
+        assertThrows(IOException.class, () -> store.inspectCanonicalRecovery(candidate, saves));
+        assertThrows(IOException.class, () -> store.recoverCanonical(candidate, saves));
+        assertEquals(drifted, contents(root));
+    }
+
+    @Test public void dsCandidateRecognizesItsCommittedCanonicalRecordAfterArchiving() throws Exception {
+        Path root = temporary.newFolder().toPath(), selectors = root.resolve("timelines");
+        GameSaveStore canonical = saves(root.resolve("canonical"));
+        HistoricalBranchStore branches = branches(root.resolve("branches"));
+        CheckpointStore.Identity candidate = dsBuild(DS_CANDIDATE);
+        ActiveTimelineStore store = timelines(selectors);
+        assertTrue(coldWithInventory(store, candidate, canonical, branches, root).mayLoad());
+        canonical.write(ROM, NATIVE);
+        store.recordDurableSave(candidate, null, canonical, NATIVE);
+        ActiveTimelineStore cut = new ActiveTimelineStore(selectors, ActiveTimelineStoreTest::sync,
+                point -> { if (point == ActiveTimelineStore.FaultPoint.BEFORE_PREPARE) throw new IOException("cut"); });
+        assertThrows(IOException.class, () -> cut.recoverCanonical(candidate, canonical));
+        assertTrue(Files.exists(selectors.resolve("ds-" + ROM + ".recovery")));
+        ActiveTimelineStore restarted = timelines(selectors);
+        Map<String, String> preserved = contents(root);
+        assertThrows(IOException.class, () -> restarted.inspectCanonicalRecovery(dsBuild(DS_PRIOR), canonical));
+        assertArrayEquals(NATIVE, restarted.inspectCanonicalRecovery(candidate, canonical).bytes);
+        assertEquals(preserved, contents(root)); // Both host preflight paths were read-only.
+        assertTrue(restarted.recoverCanonical(candidate, canonical).committed);
+        assertArrayEquals(NATIVE, coldWithInventory(restarted, candidate, canonical, branches, root).nativeSave);
+    }
+
+    @Test public void matchingDsBranchCannotVouchForUnboundCanonicalBattery() throws Exception {
+        Path root = temporary.newFolder().toPath();
+        GameSaveStore canonical = saves(root.resolve("canonical"));
+        canonical.write(ROM, NATIVE);
+        HistoricalBranchStore branches = branches(root.resolve("branches"));
+        CheckpointStore checkpoints = new CheckpointStore(root.resolve("checkpoints"));
+        CheckpointStore.Identity candidate = dsBuild(DS_CANDIDATE);
+        // Deliberately the same battery bytes and generation: a branch is still not canonical proof.
+        CheckpointStore.Record record = checkpoints.create(candidate,
+                CheckpointStore.Capture.supported(1, MACHINE, NATIVE), CheckpointStore.Kind.MANUAL);
+        HistoricalBranchStore.Branch branch = branches.create(checkpoints, record.id, candidate);
+        ActiveTimelineStore store = timelines(root.resolve("timelines"));
+        store.selectBranch(candidate, branches, branch);
+        Map<String, String> before = contents(root);
+        assertThrows(IOException.class, () -> store.inspectCanonicalRecovery(candidate, canonical));
+        assertThrows(IOException.class, () -> store.recoverCanonical(candidate, canonical));
+        assertThrows(IOException.class, () -> store.selectCanonical(candidate, canonical));
+        assertTrue(coldWithInventory(store, candidate, canonical, branches, root).potentialExactStateAvailable());
+        assertEquals(before, contents(root));
+    }
+
+    @Test public void tornDsSlotsDoNotTurnAForeignBatteryIntoSelectorlessLegacyData() throws Exception {
+        Path root = temporary.newFolder().toPath(), dir = root.resolve("timelines");
+        var canonical = saves(root.resolve("native"));
+        var branches = branches(root.resolve("branches"));
+        var candidate = dsBuild(DS_CANDIDATE);
+        var store = timelines(dir);
+        assertTrue(coldWithInventory(store, candidate, canonical, branches, root).mayLoad());
+        canonical.write(ROM, NATIVE);
+        store.recordDurableSave(candidate, null, canonical, NATIVE);
+        for (int i = 0; i < 2; i++) Files.write(dir.resolve("ds-" + ROM + "." + i + ".timeline"), new byte[]{(byte)i});
+
+        var legacy = dsBuild(DS_PRIOR);
+        Map<String, String> untouched = contents(root);
+        assertFalse(store.resolveCold(true, legacy, canonical, branches, new CheckpointStore(root.resolve("checkpoints"))).mayLoad());
+        for (var reader : new CheckpointStore.Identity[]{legacy, candidate}) {
+            assertThrows(IOException.class, () -> store.inspectCanonicalRecovery(reader, canonical));
+            assertThrows(IOException.class, () -> store.recoverCanonical(reader, canonical));
+        }
+        assertArrayEquals(NATIVE, canonical.load(ROM).bytes);
+        assertEquals(untouched, contents(root));
+    }
+
+    @Test public void tornArchivedBranchIsNotCanonicalEvidenceEvenForTheLegacyReader() throws Exception {
+        for (boolean tearBoth : new boolean[]{false, true}) {
+            Path root = temporary.newFolder().toPath(), dir = root.resolve("timelines");
+            var legacy = dsBuild(DS_PRIOR);
+            var canonical = saves(root.resolve("native"));
+            canonical.write(ROM, NATIVE);
+            var branches = branches(root.resolve("branches"));
+            var checkpoints = new CheckpointStore(root.resolve("checkpoints"));
+            var checkpoint = checkpoints.create(legacy, CheckpointStore.Capture.supported(1, MACHINE, NATIVE),
+                    CheckpointStore.Kind.MANUAL);
+            var branch = branches.create(checkpoints, checkpoint.id, legacy);
+            assertTrue(timelines(dir).selectBranch(legacy, branches, branch).committed);
+            var cut = new ActiveTimelineStore(dir, ActiveTimelineStoreTest::sync,
+                    p -> { if (p == ActiveTimelineStore.FaultPoint.BEFORE_PREPARE) throw new IOException("cut"); });
+            assertThrows(IOException.class, () -> cut.recoverBranch(legacy, branches, branch));
+            assertTrue(Files.exists(dir.resolve("ds-" + ROM + ".recovery")));
+            try (Stream<Path> files = Files.walk(dir.resolve("recovery-evidence"))) {
+                Path[] archived = files.filter(path -> path.getFileName().toString().endsWith(".timeline.evidence"))
+                        .toArray(Path[]::new);
+                assertEquals(2, archived.length);
+                Files.write(archived[0], new byte[]{7});
+                if (tearBoth) Files.write(archived[1], new byte[]{8});
+            }
+            var restarted = timelines(dir);
+            Map<String, String> untouched = contents(root);
+            assertThrows(IOException.class, () -> restarted.inspectCanonicalRecovery(legacy, canonical));
+            assertThrows(IOException.class, () -> restarted.recoverCanonical(legacy, canonical));
+            assertArrayEquals(NATIVE, branch.saves.load(ROM).bytes);
+            assertEquals(untouched, contents(root));
+        }
+    }
+
+    @Test public void independentCanonicalProofSurvivesTornLiveOrArchivedDsSelectors() throws Exception {
+        for (boolean archived : new boolean[]{false, true}) {
+            Path root = temporary.newFolder().toPath(), dir = root.resolve("timelines");
+            var candidate = dsBuild(DS_CANDIDATE);
+            var store = timelines(dir);
+            var canonical = saves(root.resolve("native"));
+            var branches = branches(root.resolve("branches"));
+            assertTrue(coldWithInventory(store, candidate, canonical, branches, root).mayLoad());
+            canonical.write(ROM, NATIVE);
+            store.recordDurableSave(candidate, null, canonical, NATIVE);
+            var checkpoints = new CheckpointStore(root.resolve("checkpoints"));
+            var record = checkpoints.create(candidate, CheckpointStore.Capture.supported(1, MACHINE, NATIVE),
+                    CheckpointStore.Kind.MANUAL);
+            var branch = branches.create(checkpoints, record.id, candidate);
+            assertTrue(store.selectBranch(candidate, branches, branch).committed); // authentic canonical-owner witness
+            if (archived) {
+                var cut = new ActiveTimelineStore(dir, ActiveTimelineStoreTest::sync,
+                        p -> { if (p == ActiveTimelineStore.FaultPoint.BEFORE_PREPARE) throw new IOException("cut"); });
+                assertThrows(IOException.class, () -> cut.recoverCanonical(candidate, canonical));
+            }
+            try (Stream<Path> files = Files.walk(dir)) {
+                String suffix = archived ? ".timeline.evidence" : ".timeline";
+                Path[] selectors = files.filter(p -> p.getFileName().toString().endsWith(suffix)).toArray(Path[]::new);
+                assertEquals(2, selectors.length);
+                for (Path path : selectors) Files.write(path, new byte[]{5});
+            }
+            var restarted = timelines(dir);
+            var legacy = dsBuild(DS_PRIOR);
+            Map<String, String> before = contents(root);
+            assertThrows(IOException.class, () -> restarted.inspectCanonicalRecovery(legacy, canonical));
+            assertArrayEquals(NATIVE, restarted.inspectCanonicalRecovery(candidate, canonical).bytes);
+            assertEquals(before, contents(root));
+            assertTrue(restarted.recoverCanonical(candidate, canonical).committed);
+            assertArrayEquals(NATIVE, coldWithInventory(restarted, candidate, canonical, branches, root).nativeSave);
+            assertArrayEquals(NATIVE, branch.saves.load(ROM).bytes);
+        }
+    }
+
+    @Test public void explicitRecoveryCannotUseTheColdLegacyException() throws Exception {
+        Path root=temporary.newFolder().toPath();
+        var store=timelines(root.resolve("timelines")); var canonical=saves(root.resolve("native"));
+        var legacy=dsBuild(DS_PRIOR);
+        canonical.write(ROM,NATIVE);
+        Map<String,String> before=contents(root);
+        assertThrows(IOException.class,()->store.inspectCanonicalRecovery(legacy,canonical));
+        assertThrows(IOException.class,()->store.prepareCanonical(legacy,canonical));
+        assertThrows(IOException.class,()->store.selectCanonical(legacy,canonical));
+        assertThrows(IOException.class,()->store.recoverCanonical(legacy,canonical));
+        assertEquals(before,contents(root));
+    }
+
+    @Test public void incompleteRestoreWithPublishedBranchCannotReachAnyRecoveryRoute() throws Exception {
+        Path root=temporary.newFolder().toPath(), dir=root.resolve("timelines");
+        var store=timelines(dir); var canonical=saves(root.resolve("native")); var branches=branches(root.resolve("branches"));
+        var checkpoints=new CheckpointStore(root.resolve("checkpoints"));
+        var candidate=dsBuild(DS_CANDIDATE); var legacy=dsBuild(DS_PRIOR);
+        assertTrue(coldWithInventory(store, candidate, canonical, branches, root).mayLoad());
+        canonical.write(ROM,NATIVE); store.recordDurableSave(candidate,null,canonical,NATIVE);
+        var checkpoint=checkpoints.create(candidate, CheckpointStore.Capture.supported(1,MACHINE,NATIVE), CheckpointStore.Kind.MANUAL);
+        var branch=branches.create(checkpoints,checkpoint.id,candidate);
+        for(int i=0;i<2;i++) Files.delete(dir.resolve("ds-"+ROM+"."+i+".timeline"));
+        Map<String,String> before=contents(root);
+        assertFalse(store.resolveCold(true,legacy,canonical,branches, new CheckpointStore(root.resolve("checkpoints"))).mayLoad());
+        assertThrows(IOException.class,()->store.inspectCanonicalRecovery(legacy,canonical));
+        assertThrows(IOException.class,()->store.recoverCanonical(legacy,canonical));
+        assertArrayEquals(NATIVE,branches.open(branch.id,candidate).saves.load(ROM).bytes);
+        assertEquals(before,contents(root));
+    }
+
+    @Test public void coldDsWontAdoptInterruptedOrUnidentifiedBatteryJournal() throws Exception {
+        for (String kind : new String[]{"target-pending", "target-unknown", "unidentified", "other-title"}) {
+            Path root = temporary.newFolder().toPath();
+            GameSaveStore canonical = saves(root.resolve("battery"));
+            HistoricalBranchStore branches = branches(root.resolve("branches"));
+            CheckpointStore checkpoints = new CheckpointStore(root.resolve("checkpoints"));
+            ActiveTimelineStore store = timelines(root.resolve("selectors"));
+            String name;
+            switch (kind) {
+                case "target-pending": name = ROM + ".12345.pending"; break;
+                case "target-unknown": name = ROM + ".future"; break;
+                case "unidentified": name = "unidentified"; break;
+                case "other-title": name = repeat('c') + ".0.sav"; break;
+                default: throw new AssertionError();
+            }
+            GameSaveStore author = saves(root.resolve("source"));
+            String sourceRom = kind.equals("other-title") ? repeat('c') : ROM;
+            author.write(sourceRom, NATIVE);
+            Files.copy(root.resolve("source").resolve(sourceRom + ".1.sav"), root.resolve("battery").resolve(name));
+            Map<String, String> before = contents(root);
+            var result = store.resolveCold(true, dsBuild(DS_CANDIDATE), canonical, branches,
+                    checkpoints, new SessionReceiptStore(root.resolve("receipts")));
+            if (kind.equals("other-title")) {
+                assertTrue(result.mayLoad());
+                assertNull(result.nativeSave);
+            } else {
+                assertFalse(kind, result.mayLoad());
+                assertEquals(kind, before, contents(root));
+            }
+        }
+    }
+
+    @Test public void dsReceiptAloneIsNotProofOfAnEmptyGame() throws Exception {
+        for (String kind : new String[]{"older", "cut", "unknown", "other-ds", "same-rom-gba"}) {
+            Path root = temporary.newFolder().toPath();
+            GameSaveStore canonical = saves(root.resolve("battery"));
+            HistoricalBranchStore branches = branches(root.resolve("branches"));
+            CheckpointStore checkpoints = new CheckpointStore(root.resolve("checkpoints"));
+            Path journal = Files.createDirectory(root.resolve("receipts"));
+            SessionReceiptStore receipts = new SessionReceiptStore(journal);
+            switch (kind) {
+                case "older": receipts.publish(SessionReceiptStore.Console.DS, ROM, SessionReceiptStore.State.CLOSED); break;
+                case "cut": Files.write(journal.resolve("ds-" + ROM + ".1.tmp-13"), new byte[]{7}); break;
+                case "unknown": Files.write(journal.resolve("unattributed"), new byte[]{7}); break;
+                case "other-ds": receipts.publish(SessionReceiptStore.Console.DS, repeat('c'), SessionReceiptStore.State.CLOSED); break;
+                case "same-rom-gba": receipts.publish(SessionReceiptStore.Console.GBA, ROM, SessionReceiptStore.State.CLOSED); break;
+                default: throw new AssertionError();
+            }
+            var store = timelines(root.resolve("selectors"));
+            Map<String, String> before = contents(root);
+            assertFalse("absence cannot be verified without the receipt store",
+                    store.resolveCold(true, dsBuild(DS_CANDIDATE), canonical, branches, checkpoints).mayLoad());
+            var first = store.resolveCold(true, dsBuild(DS_CANDIDATE), canonical, branches, checkpoints, receipts);
+            if (kind.equals("other-ds") || kind.equals("same-rom-gba")) {
+                assertTrue(kind, first.mayLoad());
+                canonical.write(ROM, NATIVE);
+                assertTrue(store.recordDurableSave(dsBuild(DS_CANDIDATE), null, canonical, NATIVE).committed);
+                receipts.publish(SessionReceiptStore.Console.DS, ROM, SessionReceiptStore.State.CLOSED);
+                assertArrayEquals(NATIVE, store.resolveCold(true, dsBuild(DS_CANDIDATE), canonical,
+                        branches, checkpoints, receipts).nativeSave);
+            } else {
+                assertFalse(kind, first.mayLoad());
+                assertEquals(kind, before, contents(root));
+            }
+        }
+    }
+
+    @Test public void malformedSelectorOrPromotionNamespaceIsNeverAFirstRun() throws Exception {
+        for (String kind : new String[]{"selector", "promotion", "other-game"}) {
+            Path root = temporary.newFolder().toPath();
+            Path metadata = Files.createDirectory(root.resolve("selectors"));
+            GameSaveStore canonical = saves(root.resolve("battery"));
+            HistoricalBranchStore branches = branches(root.resolve("branches"));
+            CheckpointStore checkpoints = new CheckpointStore(root.resolve("checkpoints"));
+            SessionReceiptStore receipts = new SessionReceiptStore(root.resolve("receipts"));
+            var store = timelines(metadata);
+            if (kind.equals("selector"))
+                Files.write(metadata.resolve("unattributed.timeline"), new byte[]{1});
+            else
+                Files.createDirectories(metadata.resolve("native-save-promotions")
+                        .resolve(kind.equals("promotion") ? "old-unnamed" : "ds-" + repeat('c')));
+            Map<String, String> before = contents(root);
+            var opened = store.resolveCold(true, dsBuild(DS_CANDIDATE), canonical, branches, checkpoints, receipts);
+            if (kind.equals("other-game")) assertTrue(opened.mayLoad());
+            else {
+                assertFalse(kind, opened.mayLoad());
+                assertEquals(kind, before, contents(root));
+            }
+        }
+    }
+
+    @Test public void coldBootstrapRequiresDefinitiveHistoryInventory() throws Exception {
+        for (String kind : new String[]{"unrelated", "checkpoint", "torn-checkpoint", "pending-checkpoint",
+                "pending-branch", "linked-checkpoints", "unknown", "promotion"}) {
+            Path root = temporary.newFolder().toPath(), slots = root.resolve("checkpoints");
+            Path journals = root.resolve("branches"), selectors = root.resolve("timelines");
+            GameSaveStore canonical = saves(root.resolve("native"));
+            HistoricalBranchStore branches = branches(journals);
+            CheckpointStore checkpoints = new CheckpointStore(slots);
+            ActiveTimelineStore store = timelines(selectors);
+            CheckpointStore.Identity legacy = dsBuild(DS_PRIOR);
+            canonical.write(ROM, NATIVE);
+            String pending = ".pending-00000000-0000-0000-0000-000000000011";
+            switch (kind) {
+                case "unrelated":
+                case "checkpoint":
+                case "torn-checkpoint":
+                    CheckpointStore.Identity origin = new CheckpointStore.Identity("ds",
+                            kind.equals("unrelated") ? repeat('e') : ROM, legacy.coreId, legacy.coreRevision,
+                            legacy.coreFrontendRevision, DS_CANDIDATE, legacy.abi, legacy.libretroApi);
+                    CheckpointStore.Record record = checkpoints.create(origin,
+                            CheckpointStore.Capture.supported(1, MACHINE, NATIVE), CheckpointStore.Kind.MANUAL);
+                    if (kind.equals("unrelated")) branches.create(checkpoints, record.id, origin);
+                    if (kind.equals("torn-checkpoint"))
+                        Files.write(slots.resolve("slot-" + record.id).resolve("manifest.pcm"), new byte[]{3});
+                    break;
+                case "pending-checkpoint": Files.createDirectories(slots.resolve(pending)); break;
+                case "pending-branch": Files.createDirectories(journals.resolve(pending)); break;
+                case "linked-checkpoints": Files.createSymbolicLink(slots, Files.createDirectory(root.resolve("other"))); break;
+                case "unknown": Files.createDirectories(slots.resolve("unidentified")); break;
+                case "promotion": Files.createDirectories(selectors.resolve("native-save-promotions/ds-" + ROM)); break;
+                default: throw new AssertionError();
+            }
+            Map<String, String> before = contents(root);
+            assertFalse(kind, store.resolveExisting(legacy, canonical, branches).mayLoad());
+            assertFalse(kind, store.resolveCold(true, legacy, canonical, branches).mayLoad());
+            assertThrows(kind, IOException.class, () -> store.inspectCanonicalRecovery(legacy, canonical));
+            assertThrows(kind, IOException.class, () -> store.recoverCanonical(legacy, canonical));
+            assertEquals(kind, before, contents(root));
+            ActiveTimelineStore.Resolution boot = store.resolveCold(true, legacy, canonical, branches, checkpoints);
+            if (kind.equals("unrelated")) {
+                assertArrayEquals(NATIVE, boot.nativeSave);
+                assertArrayEquals(NATIVE, store.inspectCanonicalRecovery(legacy, canonical).bytes);
+            } else {
+                assertFalse(kind, boot.mayLoad());
+                assertFalse(kind, boot.potentialExactStateAvailable());
+                assertEquals(kind, before, contents(root));
+            }
+        }
+    }
+
+    @Test public void orphanRecoveryArchiveDisprovesPreSelectorBattery() throws Exception {
+        Path root = temporary.newFolder().toPath(), dir = root.resolve("timelines");
+        var store = timelines(dir);
+        var canonical = saves(root.resolve("native"));
+        var branches = branches(root.resolve("branches"));
+        var checkpoints = new CheckpointStore(root.resolve("checkpoints"));
+        var candidate = dsBuild(DS_CANDIDATE);
+        var legacy = dsBuild(DS_PRIOR);
+        assertFalse(store.resolveExisting(candidate, canonical, branches).mayLoad());
+        assertFalse(store.resolveCold(true, candidate, canonical, branches).mayLoad());
+        assertTrue(store.resolveCold(true, candidate, canonical, branches, checkpoints,
+                new SessionReceiptStore(root.resolve("receipts"))).mayLoad());
+        canonical.write(ROM, NATIVE);
+        store.recordDurableSave(candidate, null, canonical, NATIVE);
+        assertTrue(store.recoverCanonical(candidate, canonical).committed);
+        assertTrue(Files.isDirectory(dir.resolve("recovery-evidence")));
+        for (int i = 0; i < 2; i++) Files.delete(dir.resolve("ds-" + ROM + "." + i + ".timeline"));
+        // If an independent same-core canonical witness exists it must not be mistaken
+        // for this test's orphan-only case.
+        Files.deleteIfExists(dir.resolve("ds-" + ROM + ".canonical-owner"));
+        Map<String, String> before = contents(root);
+        assertFalse(store.resolveCold(true, legacy, canonical, branches, checkpoints).mayLoad());
+        assertThrows(IOException.class, () -> store.inspectCanonicalRecovery(legacy, canonical));
+        assertThrows(IOException.class, () -> store.inspectCanonicalRecovery(candidate, canonical));
+        assertEquals(before, contents(root));
+    }
+
+    @Test public void corruptSlotAmongPreviousBuildEvidenceStillReportsCorruption() throws Exception {
+        Path root = temporary.newFolder().toPath();
+        Path selector = root.resolve("timelines");
+        GameSaveStore canonical = saves(root.resolve("canonical"));
+        HistoricalBranchStore branches = branches(root.resolve("branches"));
+        canonical.write(ROM, NATIVE);
+        ActiveTimelineStore store = timelines(selector);
+        assertTrue(coldWithInventory(store, ID, canonical, branches(root.resolve("branches")), root).mayLoad());
+        Files.write(selector.resolve("gba-" + ROM + ".0.timeline"), new byte[]{9});
+        Map<String, String> untouched = contents(root);
+        CheckpointStore.Identity later = gbaBuild(repeat('c'));
+        ActiveTimelineStore.Resolution blocked = store.resolveCold(true, later, canonical, branches);
+        assertEquals(ActiveTimelineStore.Classification.CORRUPT_POINTER, blocked.classification);
+        assertFalse(blocked.mayLoad());
+        assertThrows(IOException.class, () -> store.recoverCanonical(later, canonical));
+        assertEquals(untouched, contents(root));
+    }
+
+    @Test public void mixedHealthyRecordsAreNotProofOfACompletedForeignTransaction() throws Exception {
+        Path root = temporary.newFolder().toPath(), selectors = root.resolve("timelines");
+        GameSaveStore canonical = saves(root.resolve("canonical"));
+        canonical.write(ROM, NATIVE);
+        HistoricalBranchStore branches = branches(root.resolve("branches"));
+        ActiveTimelineStore store = timelines(selectors);
+        assertTrue(coldWithInventory(store, ID, canonical, branches(root.resolve("branches")), root).mayLoad());
+        CheckpointStore.Identity later = gbaBuild(repeat('c'));
+        Path second = root.resolve("other-selectors");
+        // Produce a real transaction owned by the later build in a separate empty namespace.
+        GameSaveStore otherBattery = saves(root.resolve("other-battery"));
+        ActiveTimelineStore otherTimeline = timelines(second);
+        assertTrue(coldWithInventory(otherTimeline, later, otherBattery, branches, root).mayLoad());
+        otherBattery.write(ROM, NATIVE);
+        assertTrue(otherTimeline.recordDurableSave(later, null, otherBattery, NATIVE).committed);
+        String olderSlot = "gba-" + ROM + ".0.timeline";
+        Files.copy(second.resolve(olderSlot), selectors.resolve(olderSlot),
+                java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        Map<String, String> untouched = contents(root);
+        for (CheckpointStore.Identity identity : new CheckpointStore.Identity[]{ID, later}) {
+            ActiveTimelineStore.Resolution mixed = store.resolveCold(true, identity, canonical, branches);
+            assertEquals(ActiveTimelineStore.Classification.CORRUPT_POINTER, mixed.classification);
+            assertFalse(mixed.mayLoad());
+            assertThrows(IOException.class, () -> store.recoverCanonical(identity, canonical));
+        }
+        assertEquals(untouched, contents(root));
+    }
+
+    @Test public void interruptedRecoveryCannotRebindAlreadyArchivedPriorBuildSelectors() throws Exception {
+        checkInterruptedRecovery(ID, gbaBuild(repeat('c')));
+    }
+
+    @Test public void priorDsRecoveryEvidenceCannotBeReboundAfterInterruption() throws Exception {
+        checkInterruptedRecovery(dsBuild(DS_PRIOR), dsBuild(DS_CANDIDATE));
+    }
+
+    private void checkInterruptedRecovery(CheckpointStore.Identity original, CheckpointStore.Identity later) throws Exception {
+        Path root = temporary.newFolder().toPath(), selectors = root.resolve("timelines");
+        GameSaveStore canonical = saves(root.resolve("canonical"));
+        canonical.write(ROM, NATIVE);
+        assertTrue(timelines(selectors).resolveCold(true, original, canonical, branches(root.resolve("branches")),
+                new CheckpointStore(root.resolve("checkpoints"))).mayLoad());
+        ActiveTimelineStore cut = new ActiveTimelineStore(selectors, ActiveTimelineStoreTest::sync,
+                point -> { if (point == ActiveTimelineStore.FaultPoint.BEFORE_PREPARE) throw new IOException("cut"); });
+        assertThrows(IOException.class, () -> cut.recoverCanonical(original, canonical));
+        assertFalse(Files.exists(selectors.resolve(original.console + "-" + ROM + ".0.timeline")));
+        assertFalse(Files.exists(selectors.resolve(original.console + "-" + ROM + ".1.timeline")));
+        assertTrue(Files.exists(selectors.resolve(original.console + "-" + ROM + ".recovery")));
+        Map<String, String> untouched = contents(root);
+        ActiveTimelineStore restarted = timelines(selectors);
+        assertThrows(IOException.class, () -> restarted.inspectCanonicalRecovery(later, canonical));
+        assertThrows(IOException.class, () -> restarted.recoverCanonical(later, canonical));
+        assertEquals(untouched, contents(root));
+        // Same-core interrupted recovery is not disabled. If the only intact
+        // evidence becomes unreadable too, however, neither identity can claim it.
+        Path archived;
+        try (Stream<Path> files = Files.walk(selectors.resolve("recovery-evidence"))) {
+            archived = files.filter(path -> path.getFileName().toString().endsWith(".timeline.evidence"))
+                    .findFirst().orElseThrow(AssertionError::new).getParent();
+        }
+        Path hidden = root.resolve("temporarily-unavailable-evidence");
+        Files.move(archived, hidden);
+        Files.createDirectory(archived);
+        Map<String, String> unverifiable = contents(root);
+        assertThrows(IOException.class, () -> restarted.recoverCanonical(original, canonical));
+        assertEquals(unverifiable, contents(root));
+        Files.delete(archived);
+        Files.move(hidden, archived);
+        assertTrue(restarted.recoverCanonical(original, canonical).committed);
+        assertArrayEquals(NATIVE, restarted.resolveCold(true, original, canonical,
+                branches(root.resolve("branches"))).nativeSave);
+    }
 
     @Test public void firstEmptyGameGetsCanonicalSelectorAndValidPointersReloadCold() throws Exception {
         Path root = temporary.newFolder().toPath();
@@ -29,7 +635,7 @@ public final class ActiveTimelineStoreTest {
         HistoricalBranchStore branches = branches(root.resolve("branches"));
         ActiveTimelineStore store = timelines(root.resolve("timelines"));
 
-        ActiveTimelineStore.Resolution first = store.resolveCold(true, ID, canonical, branches);
+        ActiveTimelineStore.Resolution first = coldWithInventory(store, ID, canonical, branches, root);
         assertEquals(ActiveTimelineStore.Classification.CANONICAL, first.classification);
         assertNull(first.nativeSave);
         ActiveTimelineStore.Resolution reopened = timelines(root.resolve("timelines"))
@@ -54,7 +660,7 @@ public final class ActiveTimelineStoreTest {
         GameSaveStore canonical=saves(root.resolve("canonical"));
         HistoricalBranchStore branches=branches(root.resolve("branches"));
         ActiveTimelineStore store=timelines(root.resolve("timelines"));
-        assertTrue(store.resolveCold(true,ID,canonical,branches).mayLoad());
+        assertTrue(coldWithInventory(store, ID, canonical, branches, root).mayLoad());
         assertFalse(store.matchesVerifiedNative(ID,null,canonical,NATIVE));
         canonical.write(ROM,NATIVE);
         assertTrue(store.recordDurableSave(ID,null,canonical,NATIVE).committed);
@@ -75,7 +681,7 @@ public final class ActiveTimelineStoreTest {
         ActiveTimelineStore store = timelines(root.resolve("timelines"));
         HistoricalBranchStore branches = branches(root.resolve("branches"));
 
-        ActiveTimelineStore.Resolution legacy = store.resolveCold(true, ID, canonical, branches);
+        ActiveTimelineStore.Resolution legacy = coldWithInventory(store, ID, canonical, branches, root);
         assertEquals(ActiveTimelineStore.Classification.CANONICAL, legacy.classification);
         assertArrayEquals(NATIVE, legacy.nativeSave);
         ActiveTimelineStore.Resolution selected = timelines(root.resolve("timelines"))
@@ -96,8 +702,8 @@ public final class ActiveTimelineStoreTest {
         HistoricalBranchStore branches = branches(root.resolve("branches"));
         branches.create(checkpoints, checkpoint.id, other);
 
-        ActiveTimelineStore.Resolution result = timelines(root.resolve("timelines"))
-                .resolveCold(true, ID, canonical, branches);
+        ActiveTimelineStore.Resolution result = coldWithInventory(timelines(root.resolve("timelines")),
+                ID, canonical, branches, root);
         assertEquals(ActiveTimelineStore.Classification.CANONICAL, result.classification);
         assertArrayEquals(NATIVE, result.nativeSave);
     }
@@ -149,10 +755,11 @@ public final class ActiveTimelineStoreTest {
         canonical.write(ROM, NATIVE);
         HistoricalBranchStore branches = branches(root.resolve("branches"));
         CheckpointStore checkpoints = new CheckpointStore(root.resolve("checkpoints"));
+        Path timelinePath = root.resolve("timelines");
+        assertTrue(coldWithInventory(timelines(timelinePath), ID, canonical, branches, root).mayLoad());
         CheckpointStore.Record checkpoint = checkpoints.create(ID,
                 CheckpointStore.Capture.supported(1, MACHINE, NATIVE), CheckpointStore.Kind.MANUAL);
         HistoricalBranchStore.Branch branch = branches.create(checkpoints, checkpoint.id, ID);
-        Path timelinePath = root.resolve("timelines");
         ActiveTimelineStore store = new ActiveTimelineStore(timelinePath, ActiveTimelineStoreTest::sync,
                 point -> { if (point == ActiveTimelineStore.FaultPoint.AFTER_PREPARE) throw new IOException("halt point"); });
         try { store.selectBranch(ID, branches, branch); fail("prepare failpoint must interrupt before commit"); }
@@ -184,7 +791,7 @@ public final class ActiveTimelineStoreTest {
         GameSaveStore canonical = saves(root.resolve("canonical"));
         canonical.write(ROM, NATIVE);
         ActiveTimelineStore store = timelines(root.resolve("timelines"));
-        store.selectCanonical(ID, canonical);
+        assertTrue(coldWithInventory(store, ID, canonical, branches(root.resolve("branches")), root).mayLoad());
         byte[] newer = bytes(256, 98);
         canonical.write(ROM, newer); // Simulates a crash after durable PLSV publication but before selector update.
         assertEquals(ActiveTimelineStore.Classification.INVALID_TARGET,
@@ -214,6 +821,35 @@ public final class ActiveTimelineStoreTest {
                 ActiveTimelineStore.Classification.MISSING_POINTER, result.classification);
         assertFalse(Files.exists(root.resolve("timelines/gba-" + ROM + ".0.timeline")));
         assertArrayEquals(NATIVE, canonical.load(ROM).bytes);
+    }
+
+    @Test public void privateFrameworkAliasDoesNotHideOrRedirectTheGameSave() throws Exception {
+        Path root = temporary.newFolder().toPath();
+        Path real = Files.createDirectories(root.resolve("data/app/files")).toRealPath();
+        Path framework = Files.createSymbolicLink(root.resolve("user-zero"), real.getParent().getParent());
+        Path data = framework.resolve("app");
+        Path raw = data.resolve("files");
+        GameSaveStore directSaves = saves(real.resolve("battery"));
+        assertThrows(IOException.class, () -> timelines(raw.resolve("selectors")).promotions().assertUnblocked(ID));
+        Path selected = PrivateFilesRoot.resolve(data, raw);
+        ActiveTimelineStore route = timelines(selected.resolve("selectors"));
+        GameSaveStore appSaves = saves(selected.resolve("battery"));
+        assertTrue(coldWithInventory(route, ID, appSaves, branches(selected.resolve("branches")), selected).mayLoad());
+        route.assertWritable(ID, null, appSaves);
+        appSaves.write(ROM, NATIVE);
+        assertTrue(route.recordDurableSave(ID, null, appSaves, NATIVE).committed);
+        ActiveTimelineStore.Resolution reopen = timelines(real.resolve("selectors")).resolveCold(true, ID,
+                directSaves, branches(real.resolve("branches")));
+        assertTrue(reopen.mayLoad());
+        assertEquals(1, reopen.nativeGeneration);
+        assertArrayEquals(NATIVE, reopen.nativeSave);
+        Path external = Files.createDirectory(root.resolve("external"));
+        Path marker = Files.write(external.resolve("sentinel"), new byte[]{42});
+        Files.createSymbolicLink(selected.resolve("linked-selectors"), external);
+        assertFalse(coldWithInventory(timelines(selected.resolve("linked-selectors")), ID, appSaves,
+                branches(selected.resolve("branches")), selected).mayLoad());
+        assertArrayEquals(new byte[]{42}, Files.readAllBytes(marker));
+        try (var children=Files.list(external)) { assertEquals(1,children.count()); }
     }
 
     @Test public void selectorAndNativeJournalSymlinkRootsFailClosed() throws Exception {
@@ -252,7 +888,7 @@ public final class ActiveTimelineStoreTest {
         GameSaveStore canonical = saves(canonicalRoot);
         canonical.write(ROM, NATIVE);
         ActiveTimelineStore timeline = timelines(root.resolve("timelines"));
-        timeline.selectCanonical(ID, canonical);
+        assertTrue(coldWithInventory(timeline, ID, canonical, branches(root.resolve("branches")), root).mayLoad());
         byte[] advanced = bytes(256, 111);
 
         GameSaveStore beforePublish = new GameSaveStore(canonicalRoot.toFile(), ActiveTimelineStoreTest::syncSave,
@@ -286,7 +922,7 @@ public final class ActiveTimelineStoreTest {
         GameSaveStore canonical = saves(root.resolve("canonical"));
         canonical.write(ROM, NATIVE);
         ActiveTimelineStore timeline = timelines(root.resolve("timelines"));
-        timeline.selectCanonical(ID, canonical);
+        assertTrue(coldWithInventory(timeline, ID, canonical, branches(root.resolve("branches")), root).mayLoad());
         Path external = root.resolve("external");
         byte[] sentinel = bytes(256, 4);
         Files.write(external, sentinel);
@@ -298,6 +934,12 @@ public final class ActiveTimelineStoreTest {
                 timelines(root.resolve("timelines")).resolveCold(true, ID, canonical,
                         branches(root.resolve("branches"))).classification);
         assertArrayEquals(sentinel, Files.readAllBytes(external));
+    }
+
+    private static ActiveTimelineStore.Resolution coldWithInventory(ActiveTimelineStore timelines, CheckpointStore.Identity identity,
+            GameSaveStore saves, HistoricalBranchStore branches, Path root) throws IOException {
+        return timelines.resolveCold(true, identity, saves, branches, new CheckpointStore(root.resolve("checkpoints")),
+                new SessionReceiptStore(root.resolve("receipts")));
     }
 
     private static GameSaveStore saves(Path path) throws IOException {

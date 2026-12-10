@@ -112,6 +112,8 @@ final class EmulatorSessionOwner {
     }
 
     interface GameLoader {
+        /** Read-only veto while the previous session still owns its core. Never a load permit. */
+        default String replacementBlocker() { return null; }
         /** Loads a ROM and fully validates/restores its native save before returning null. */
         String loadAndRestore();
         /** Branch identity selected by a validated cold recovery gate, if any. */
@@ -474,6 +476,14 @@ final class EmulatorSessionOwner {
             Session old;
             synchronized (this) { old = sessions.get(token.console); }
             if (old != null) {
+                // Do not stop, flush, unload, or close a usable game for a known-bad replacement.
+                // The actual loader must still validate the incoming game after retirement.
+                String blocker;
+                try { blocker = loader.replacementBlocker(); }
+                catch (RuntimeException | OutOfMemoryError unavailable) {
+                    return new OpenResult(false, "Incoming game could not be checked; current game kept", prior);
+                }
+                if (blocker != null) return new OpenResult(false, blocker, prior);
                 if (!stopAndPublishPaused(entry, old))
                     return new OpenResult(false, "Previous session did not stop, save and publish safely", prior);
                 if (!finalizeBeforeUnload(entry, old))
@@ -1017,12 +1027,12 @@ final class EmulatorSessionOwner {
         if(action==CoherentAction.RETURN_CANONICAL) {
             // The branch was durably flushed by pause. Keep its selector and
             // journal intact until the canonical ROM is successfully reopened.
-            ActiveTimelineStore.Resolution selected=timelines.resolveCold(true,identity,canonical,branches);
+            ActiveTimelineStore.Resolution selected=timelines.resolveExisting(identity,canonical,branches);
             if(!selected.mayLoad() || selected.branch==null || !session.branchId.equals(selected.branch.id))
                 throw new IOException("Current historical authority is unresolved");
-            GameSaveStore.Recovery current=canonical.load(identity.romSha256);
-            if(current.status!=GameSaveStore.Status.AVAILABLE || current.warning!=null)
-                throw new IOException("Latest canonical save is unavailable");
+            GameSaveStore.Recovery current=timelines.inspectCanonicalRecovery(identity,canonical);
+            if(current.status!=GameSaveStore.Status.AVAILABLE)
+                throw new IOException("Latest verified canonical save is unavailable");
             nativeSave=current.bytes;
         } else if(action==CoherentAction.OPEN_EXISTING_BRANCH) {
             timelines.verifiedCanonical(identity,canonical);
@@ -1087,9 +1097,12 @@ final class EmulatorSessionOwner {
                 return coherentFailed("Failed core retirement; fresh process required");
             }
             try {
-                GameSaveStore.Recovery latest=canonical.load(identity.romSha256);
-                if(latest.status!=GameSaveStore.Status.AVAILABLE || latest.warning!=null ||
-                        canonical.hasUnsafePaths(identity.romSha256) ||
+                // Prove ownership before passing any battery bytes to a native host.
+                // A later selector rejection cannot undo a native load/restore.
+                GameSaveStore.Recovery latest=selectorAttempted
+                        ? timelines.inspectCanonicalRecovery(identity,canonical)
+                        : timelines.verifiedCanonical(identity,canonical);
+                if(latest.status!=GameSaveStore.Status.AVAILABLE ||
                         !host.reopenCoherentTimeline(null,latest.bytes,null))
                     throw new IOException("Verified canonical fallback unavailable");
                 if(selectorAttempted) {

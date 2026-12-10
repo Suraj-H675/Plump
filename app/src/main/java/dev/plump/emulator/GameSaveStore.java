@@ -162,10 +162,22 @@ public final class GameSaveStore {
 
     public GameSaveStore(File directory, DirectorySync directorySync,
                          FailureInjector failureInjector) throws IOException {
+        this(directory, directorySync, failureInjector, true);
+    }
+
+    /** A recovered branch must already own its journal. Inspection must never recreate it. */
+    static GameSaveStore openExisting(File directory, DirectorySync sync) throws IOException {
+        return new GameSaveStore(directory, sync, ignored -> {}, false);
+    }
+
+    private GameSaveStore(File directory, DirectorySync directorySync, FailureInjector failureInjector,
+                          boolean create) throws IOException {
         this.directory = directory;
         this.directorySync = directorySync;
         this.failureInjector = failureInjector;
-        Files.createDirectories(directory.toPath());
+        if (create) Files.createDirectories(directory.toPath());
+        else if (!Files.isDirectory(directory.toPath(), LinkOption.NOFOLLOW_LINKS))
+            throw new IOException("Existing native-save journal is unavailable");
     }
 
     private static void validateGameId(String id) {

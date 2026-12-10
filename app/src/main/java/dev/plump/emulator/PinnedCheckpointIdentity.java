@@ -3,6 +3,8 @@ package dev.plump.emulator;
 import android.content.Context;
 import android.content.pm.ApplicationInfo;
 import android.os.Build;
+import android.os.Process;
+import android.system.Os;
 
 import java.io.File;
 import java.io.FileInputStream;
@@ -19,15 +21,15 @@ final class PinnedCheckpointIdentity {
     static final int REQUIRED_CAPABILITIES = CAP_SIZE | CAP_SERIALIZE | CAP_UNSERIALIZE | CAP_API_VERSION;
     static final String MGBA_REVISION = "d58ea8a86f30598fbf3958585de3d33028535072";
     // Source/build provenance only. Android installs the Gradle-stripped ELF, not this input file.
-    static final String MGBA_UNSTRIPPED_INPUT_SHA256 = "05c9a63ed92b9dee8ac802992d9852c02a03515dd99b42d8b654b03434db4429";
+    static final String MGBA_UNSTRIPPED_INPUT_SHA256 = "1e3b8e0df2ba0d1fe0afae691fdae4e10c97180dd688e4e66b682819e7abbfb2";
     // Pin each packaged variant independently. If future stripping differs, packaging regression fails closed.
-    static final String MGBA_DEBUG_PACKAGED_SHA256 = "10353b6c5eb8ace7a7ed1205173554b597b9b76738a2363b69e1de12c40991b6";
-    static final String MGBA_RELEASE_PACKAGED_SHA256 = "10353b6c5eb8ace7a7ed1205173554b597b9b76738a2363b69e1de12c40991b6";
+    static final String MGBA_DEBUG_PACKAGED_SHA256 = "f5875696c8157adfc2409df0a0859761e42ddf76033a286fca74196e0e838814";
+    static final String MGBA_RELEASE_PACKAGED_SHA256 = "f5875696c8157adfc2409df0a0859761e42ddf76033a286fca74196e0e838814";
     static final String MELONDS_FRONTEND_REVISION = "f394adbacb5722ee97c1b37c8064da9a25818310";
     static final String MELONDS_CORE_REVISION = "16f127dbb587a73371827ce79689c5d237c4b59b";
-    static final String MELONDS_UNSTRIPPED_INPUT_SHA256 = "83e7b9389083576d70c05466911f4796a8099bc1b43f5d56381c493c0d950c30";
-    static final String MELONDS_DEBUG_PACKAGED_SHA256 = "83e7b9389083576d70c05466911f4796a8099bc1b43f5d56381c493c0d950c30";
-    static final String MELONDS_RELEASE_PACKAGED_SHA256 = "83e7b9389083576d70c05466911f4796a8099bc1b43f5d56381c493c0d950c30";
+    static final String MELONDS_UNSTRIPPED_INPUT_SHA256 = "cb98ff868f469a2c6c0637446f0ab4f0b221154ddad949a26250ad4938fb0990";
+    static final String MELONDS_DEBUG_PACKAGED_SHA256 = "cb98ff868f469a2c6c0637446f0ab4f0b221154ddad949a26250ad4938fb0990";
+    static final String MELONDS_RELEASE_PACKAGED_SHA256 = "cb98ff868f469a2c6c0637446f0ab4f0b221154ddad949a26250ad4938fb0990";
 
     private PinnedCheckpointIdentity() { }
 
@@ -45,8 +47,6 @@ final class PinnedCheckpointIdentity {
                                                     String coreId, String revision, String frontendRevision,
                                                     String binaryName, int apiVersion) throws IOException {
         if (context == null) throw new IOException("Checkpoint context is unavailable");
-        if (Build.SUPPORTED_ABIS == null || Build.SUPPORTED_ABIS.length == 0)
-            throw new IOException("Runtime ABI is unavailable");
         ApplicationInfo application = context.getApplicationInfo();
         if (application == null || application.nativeLibraryDir == null)
             throw new IOException("Installed checkpoint core directory is unavailable");
@@ -54,8 +54,58 @@ final class PinnedCheckpointIdentity {
         String expectedBinary = packagedDigestForVariant(coreId, debuggable);
         File binary = new File(application.nativeLibraryDir, binaryName);
         String actualBinary = verifyInstalledBinary(binary, expectedBinary, coreId);
+        if ("production".equals(BuildConfig.FLAVOR)) ProductionSaveRoots.open(context);
         return new CheckpointStore.Identity(console, romSha256, coreId, revision,
-                frontendRevision, actualBinary, Build.SUPPORTED_ABIS[0], apiVersion);
+                frontendRevision, actualBinary, producerAbi(Process.is64Bit(), Os.uname().machine, processMachine(),
+                        Build.SUPPORTED_ABIS), apiVersion);
+    }
+
+    // Both production APKs are built and byte-verified for ARM64 only. Preserve the
+    // historical native identity; never equate a translated machine state with it.
+    // Device capability order is a preference, not the ABI of a loaded library.
+    static String producerAbi(boolean process64Bit, String kernelMachine, int processMachine, String[] supported)
+            throws IOException {
+        boolean supportsArm64 = false;
+        if (supported != null) {
+            for (String abi : supported) supportsArm64 |= "arm64-v8a".equals(abi);
+        }
+        if (process64Bit && supportsArm64) {
+            if ("aarch64".equals(kernelMachine) && processMachine == EM_AARCH64) return "arm64-v8a";
+            if ("x86_64".equals(kernelMachine) && processMachine == EM_X86_64) return "arm64-v8a.on-x86_64";
+        }
+        throw new IOException("Cannot verify the execution environment of the installed ARM64 core");
+    }
+
+    private static final int EM_AARCH64 = 183;
+    private static final int EM_X86_64 = 62;
+
+    static int processMachine() throws IOException {
+        // Read only this process's executable, never any other app or process.
+        try (FileInputStream input = new FileInputStream("/proc/self/exe")) {
+            byte[] header = elfHeader(input);
+            int type = unsigned16(header, 16);
+            if (type != 2 && type != 3) throw new IOException("Unknown Android process executable format");
+            return unsigned16(header, 18);
+        }
+    }
+
+    private static int unsigned16(byte[] bytes, int offset) {
+        return (bytes[offset] & 0xff) | ((bytes[offset + 1] & 0xff) << 8);
+    }
+
+    private static byte[] elfHeader(FileInputStream input) throws IOException {
+        byte[] header = new byte[64];
+        int seen = 0;
+        while (seen < header.length) {
+            int part = input.read(header, seen, header.length - seen);
+            if (part < 0) break;
+            seen += part;
+        }
+        if (seen != header.length || header[0] != 0x7f || header[1] != 'E'
+                || header[2] != 'L' || header[3] != 'F' || header[4] != 2
+                || header[5] != 1 || header[6] != 1)
+            throw new IOException("Installed binary does not match a 64-bit little-endian ELF");
+        return header;
     }
 
     static String packagedDigestForVariant(String coreId, boolean debuggable) throws IOException {
@@ -67,18 +117,24 @@ final class PinnedCheckpointIdentity {
     }
 
     static String verifyInstalledBinary(File binary, String expectedBinary, String coreId) throws IOException {
-        String actualBinary = digest(binary);
+        String actualBinary = digestArm64SharedObject(binary);
         if (!expectedBinary.equals(actualBinary))
             throw new IOException("Installed " + coreId + " binary does not match the checkpoint pin");
         return actualBinary;
     }
 
-    private static String digest(File file) throws IOException {
+    private static String digestArm64SharedObject(File file) throws IOException {
         if (!file.isFile()) throw new IOException("Installed checkpoint core binary is unavailable");
         try {
             MessageDigest digest = MessageDigest.getInstance("SHA-256");
             byte[] buffer = new byte[64 * 1024];
             try (FileInputStream input = new FileInputStream(file)) {
+                // Identify and hash the same open file. Build-time checks also verify
+                // every native archive entry; these checks bind a save to its installed core.
+                byte[] header = elfHeader(input);
+                if (unsigned16(header, 16) != 3 || unsigned16(header, 18) != EM_AARCH64)
+                    throw new IOException("Installed binary does not match an ARM64 shared object");
+                digest.update(header);
                 int count;
                 while ((count = input.read(buffer)) != -1) digest.update(buffer, 0, count);
             }

@@ -120,6 +120,7 @@ public final class E4PCheckpointHostProbe {
         String variant;
         final StorageOwnership storage;
         final GameSaveStore canonical;
+        final SessionReceiptStore receipts;
         final CheckpointStore checkpoints;
         final HistoricalBranchStore branches;
         final ActiveTimelineStore timelines;
@@ -131,6 +132,7 @@ public final class E4PCheckpointHostProbe {
             this.root=root;files=Files.createDirectories(root.resolve("files"));evidence=Files.createDirectories(root.resolve("evidence"));
             storage=new StorageOwnership(files,640*MIB,2816*MIB,p->p.toFile().getUsableSpace(),
                     p->p.toFile().getUsableSpace(),E4PCheckpointHostProbe::allocated);
+            receipts=new SessionReceiptStore(files.resolve("session-receipts"),SessionReceiptStore.NO_FAULTS,storage);
             canonical=new GameSaveStore(files.resolve("nds-native-saves").toFile(),d->sync(d.toPath()));
             checkpoints=new CheckpointStore(files.resolve("checkpoints"),E4PCheckpointHostProbe::sync,
                     p->p.toFile().getUsableSpace(),x->{});
@@ -189,10 +191,13 @@ public final class E4PCheckpointHostProbe {
         }
         EmulatorSessionOwner.GameLoader loader(){
             return new EmulatorSessionOwner.GameLoader(){
+                @Override public String replacementBlocker() {
+                    return timelines.dsReplacementBlocker(identity, canonical, branches, checkpoints, receipts);
+                }
                 @Override public String loadAndRestore() {
                     try{return storage.run(CONTROL,()->{
                         E4MAdmission.requireRoute(files,identity.romSha256,false);
-                        ActiveTimelineStore.Resolution r=timelines.resolveCold(true,identity,canonical,branches);
+                        ActiveTimelineStore.Resolution r=timelines.resolveCold(true,identity,canonical,branches,checkpoints,receipts);
                         if(!r.mayLoad())return r.detail;
                         if(!reopenCoherentTimeline(r.branch,r.nativeSave,null))return "Cold native reopen refused";
                         System.out.println("COLD_NATIVE "+r.classification+" branch="+(active==null?"canonical":active.id)+
@@ -205,8 +210,7 @@ public final class E4PCheckpointHostProbe {
             };
         }
         EmulatorSessionOwner.HostToken attach(EmulatorSessionOwner owner)throws IOException{
-            var token=owner.attach(EmulatorSessionOwner.Console.DS,this,
-                    new SessionReceiptStore(files.resolve("session-receipts"),SessionReceiptStore.NO_FAULTS,storage));
+            var token=owner.attach(EmulatorSessionOwner.Console.DS,this,receipts);
             check(owner.initialize(token),"Owner initialization refused");
             EmulatorSessionOwner.OpenResult r=owner.open(token,identity.romSha256,loader());
             check(r.opened,"Cold open failed: "+r.error);

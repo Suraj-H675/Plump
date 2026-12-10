@@ -54,6 +54,7 @@ public final class DsActivity extends Activity {
     private Button pauseButton, expandButton;
     private TextView status;
     private GameSaveStore saveStore;
+    private SessionReceiptStore sessionReceipts;
     private GameSaveStore activeSaveStore;
     private CheckpointStore checkpointStore;
     private HistoricalBranchStore branchStore;
@@ -250,6 +251,7 @@ public final class DsActivity extends Activity {
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
+        if (!ProductionSaveRoots.ready(this)) return;
         if(BuildConfig.DEBUG && BuildConfig.E4M_RUNTIME) {
             baselineAutomatic=getIntent().getBooleanExtra("dev.plump.emulator.E4R_BASELINE",false);
             testRollingRetention=getIntent().getBooleanExtra("dev.plump.emulator.E4S_ROLL",false);
@@ -476,13 +478,16 @@ public final class DsActivity extends Activity {
             return;
         }
         try {
+            File privateFiles = ProductionSaveRoots.open(this);
             if (BuildConfig.E4_SLICE) e4Bridge = new E4SdBridge(this);
-            File privateFiles=BuildConfig.E4L_GENERAL?getFilesDir().getCanonicalFile():getFilesDir();
             File sys = new File(privateFiles, "nds-system");
             File coreSaves = new File(privateFiles, "nds-core-data");
             systemDirectory = sys;
             canonicalCoreDirectory = coreSaves;
-            if ((!sys.isDirectory() && !sys.mkdirs()) ||
+            if ("production".equals(BuildConfig.FLAVOR)) {
+                NativeStorePaths.prepare(privateFiles.toPath(),sys.toPath());
+                NativeStorePaths.prepare(privateFiles.toPath(),coreSaves.toPath());
+            } else if ((!sys.isDirectory() && !sys.mkdirs()) ||
                 (!coreSaves.isDirectory() && !coreSaves.mkdirs()))
                 throw new IOException("Cannot create private core directories");
             saveStore = new GameSaveStore(new File(privateFiles, "nds-native-saves"), directory -> {
@@ -534,12 +539,17 @@ public final class DsActivity extends Activity {
                     directory -> syncSaveDirectory(directory), point -> { });
             timelineStore = new ActiveTimelineStore(new File(privateFiles, "active-timelines").toPath(),
                     directory -> syncPath(directory));
+            sessionReceipts = new SessionReceiptStore(new File(privateFiles, "session-receipts").toPath(),
+                    SessionReceiptStore.NO_FAULTS, e4Bridge == null ? null : e4Bridge.ownership(),
+                    "production".equals(BuildConfig.FLAVOR) ? privateFiles.toPath() : null);
             hostToken = sessionOwner.attach(EmulatorSessionOwner.Console.DS, new EmulatorSessionOwner.Host() {
                 @Override public boolean initializeCore() {
                     if (NativeDs.LOAD_ERROR != null) {
                         message("DS core library unavailable: " + NativeDs.LOAD_ERROR);
                         return false;
                     }
+                    String route=ordinaryNativeRoute(sys,coreSaves);
+                    if(route!=null) { message(route); return false; }
                     String issue = NativeDs.initialize(sys.getAbsolutePath(), coreSaves.getAbsolutePath());
                     if (issue != null) { message("Cannot initialize melonDS: " + issue); return false; }
                     coreReady = true;
@@ -661,7 +671,7 @@ public final class DsActivity extends Activity {
                     nativeProgressChanged=false;
                     long allocated=0;
                     try {
-                        File slot=new File(new File(getFilesDir(),"checkpoints"),"slot-"+record.id);
+                        File slot=new File(new File(privateFiles,"checkpoints"),"slot-"+record.id);
                         for(String name:new String[]{"machine.bin","native.bin","manifest.pcm"})
                             allocated+=Os.stat(new File(slot,name).getAbsolutePath()).st_blocks*512L;
                     } catch(android.system.ErrnoException e){allocated=-1;}
@@ -706,9 +716,7 @@ public final class DsActivity extends Activity {
                     if (coreReady) NativeDs.shutdown();
                     coreReady = false;
                 }
-            }, new SessionReceiptStore(new File(BuildConfig.E4K_COORDINATED ?
-                    getFilesDir().getCanonicalFile() : getFilesDir(), "session-receipts").toPath(),
-                    SessionReceiptStore.NO_FAULTS, e4Bridge==null?null:e4Bridge.ownership()));
+            }, sessionReceipts);
             if (!sessionOwner.initialize(hostToken)) {
                 message("DS core initialization failed or a previous host is unresolved");
                 return;
@@ -1526,6 +1534,21 @@ public final class DsActivity extends Activity {
         final CheckpointStore.Identity[] pinnedIdentity = new CheckpointStore.Identity[1];
         EmulatorSessionOwner.OpenResult opened = sessionOwner.open(hostToken, identity,
                 new EmulatorSessionOwner.GameLoader() {
+                    @Override public String replacementBlocker() {
+                        // Experimental disk/recovery routes have their own admission contracts.
+                        if (BuildConfig.E4_SLICE) return null;
+                        if (activeIdentity == null || !activeIdentity.romSha256.equals(gameId))
+                            return "Current DS core identity is unavailable; current game kept";
+                        try {
+                            // Use the API actually observed on the running core, not a guessed version.
+                            CheckpointStore.Identity incoming = PinnedCheckpointIdentity.ds(
+                                    DsActivity.this, identity, activeIdentity.libretroApi);
+                            return timelineStore.dsReplacementBlocker(incoming, saveStore, branchStore,
+                                    checkpointStore, sessionReceipts);
+                        } catch (IOException unavailable) {
+                            return "Installed DS core identity is unavailable; current game kept";
+                        }
+                    }
                     @Override public String loadAndRestore() {
                         if (sd) return loadE4Game(bytes, identity,runtime);
                         if (BuildConfig.E4L_GENERAL) {
@@ -1551,14 +1574,24 @@ public final class DsActivity extends Activity {
                         } catch (IOException failure) {
                             return "Pinned DS identity is unavailable; saved histories were preserved";
                         }
-                        timeline[0] = timelineStore.resolveCold(true, pinnedIdentity[0], saveStore, branchStore);
+                        timeline[0] = recoverCanonical
+                                ? timelineStore.resolveExisting(pinnedIdentity[0], saveStore, branchStore)
+                                : timelineStore.resolveCold(true, pinnedIdentity[0], saveStore, branchStore,
+                                        checkpointStore, sessionReceipts);
                         if (!timeline[0].mayLoad()) {
+                            if (timeline[0].classification == ActiveTimelineStore.Classification.CORE_BUILD_REVIEW_REQUIRED)
+                                return timeline[0].detail;
                             if(BuildConfig.E4M_RUNTIME && runtime.mode==E4MAdmission.CARTRIDGE && !recoverCanonical)
                                 runtimeRecoveryOffer=new RuntimeResume(bytes,runtime,true);
                             if(!BuildConfig.E4M_RUNTIME || runtime.mode!=E4MAdmission.CARTRIDGE || !recoverCanonical)
                                 return "Timeline recovery requires an explicit choice: " + timeline[0].detail;
                         }
                         boolean explicitRecovery=BuildConfig.E4M_RUNTIME && recoverCanonical && !timeline[0].mayLoad();
+                        GameSaveStore.Recovery recoveryTarget = null;
+                        if (explicitRecovery) {
+                            try { recoveryTarget = timelineStore.inspectCanonicalRecovery(pinnedIdentity[0], saveStore); }
+                            catch (IOException refused) { return "Canonical recovery refused: " + refused.getMessage(); }
+                        }
                         if(BuildConfig.E4L_GENERAL && timeline[0].branch!=null &&
                                 (!BuildConfig.E4M_RUNTIME || runtime.mode!=E4MAdmission.CARTRIDGE))
                             return "Non-cartridge historical timelines unsupported";
@@ -1573,7 +1606,7 @@ public final class DsActivity extends Activity {
                         if(BuildConfig.E4L_GENERAL && NativeDs.saveSize()!=(BuildConfig.E4M_RUNTIME?runtime.sram:general.sramBytes))
                             return "Native cartridge region differs from verified route";
                         if(explicitRecovery) {
-                            GameSaveStore.Recovery latest=saveStore.load(identity);
+                            GameSaveStore.Recovery latest=recoveryTarget;
                             if(latest.status!=GameSaveStore.Status.AVAILABLE || latest.warning!=null ||
                                     saveStore.hasUnsafePaths(identity) || latest.bytes==null ||
                                     NativeDs.restore(latest.bytes)!=null || !Arrays.equals(latest.bytes,NativeDs.snapshot()))
@@ -1582,7 +1615,7 @@ public final class DsActivity extends Activity {
                                 if(!timelineStore.recoverCanonical(pinnedIdentity[0],saveStore).committed)
                                     return "Canonical recovery publication unresolved";
                             } catch(IOException failure) {return "Canonical recovery publication refused";}
-                            timeline[0]=timelineStore.resolveCold(true,pinnedIdentity[0],saveStore,branchStore);
+                            timeline[0]=timelineStore.resolveExisting(pinnedIdentity[0],saveStore,branchStore);
                             if(!timeline[0].mayLoad() || timeline[0].branch!=null)
                                 return "Canonical recovery readback unresolved";
                             E4JourneyEvidence.record(DsActivity.this,"E4P_EXPLICIT_COLD_CANONICAL_RECOVERY generation="+timeline[0].nativeGeneration);
@@ -2640,7 +2673,7 @@ public final class DsActivity extends Activity {
                     CheckpointStore.Record record=sessionOwner.createManualCheckpoint(hostToken,checkpointControl());
                     lastAutoRecord=record;
                     long elapsed=(SystemClock.elapsedRealtimeNanos()-start)/1000000;
-                    File slot=new File(new File(getFilesDir(),"checkpoints"),"slot-"+record.id);
+                    File slot=new File(new File(ProductionSaveRoots.open(DsActivity.this),"checkpoints"),"slot-"+record.id);
                     long allocated=0;
                     try {
                         for(String f:new String[]{"machine.bin","native.bin","manifest.pcm"})
@@ -2711,6 +2744,8 @@ public final class DsActivity extends Activity {
         byte[] rom = activeRom;
         if (branch == null || rom == null || gameId == null || !gameId.equals(branch.identity.romSha256))
             return EmulatorSessionOwner.RestoreDisposition.FAILED;
+        if(ordinaryNativeRoute(branch.systemDirectory.toFile(),branch.coreDataDirectory.toFile())!=null)
+            return EmulatorSessionOwner.RestoreDisposition.FAILED;
         activeBranch = branch;
         activeSaveStore = branch.saves; // Branch routing is installed before state load can touch EEPROM.
         try {
@@ -2736,10 +2771,22 @@ public final class DsActivity extends Activity {
         return EmulatorSessionOwner.RestoreDisposition.FAILED;
     }
 
+    private String ordinaryNativeRoute(File system,File coreData) {
+        if (!"production".equals(BuildConfig.FLAVOR)) return null;
+        try {
+            java.nio.file.Path root=ProductionSaveRoots.open(this).toPath();
+            NativeStorePaths.require(root,system.toPath());
+            NativeStorePaths.require(root,coreData.toPath());
+            return null;
+        } catch(IOException badRoute) { return "DS save library could not be verified; saved files were kept."; }
+    }
+
     private String initializeForTimeline(HistoricalBranchStore.Branch branch) {
-        retireCoreWithoutSave();
         File system = branch == null ? systemDirectory : branch.systemDirectory.toFile();
         File coreData = branch == null ? canonicalCoreDirectory : branch.coreDataDirectory.toFile();
+        String route=ordinaryNativeRoute(system,coreData);
+        if(route!=null) return route;
+        retireCoreWithoutSave();
         String issue = NativeDs.initialize(system.getAbsolutePath(), coreData.getAbsolutePath());
         if (issue != null) return issue;
         coreReady = true;

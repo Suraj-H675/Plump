@@ -456,6 +456,10 @@ final class CheckpointStore {
         return text.toString().getBytes(StandardCharsets.UTF_8);
     }
 
+    void requireNoHistoryForBootstrap(String rom) throws IOException {
+        CartridgeHistoryEvidence.requireAbsent(root, rom, true);
+    }
+
     /** Metadata-only route guard. This is evidence, not a load authority. */
     static String evidenceRom(Path slot) throws IOException {
         Path manifest=slot.resolve("manifest.pcm");

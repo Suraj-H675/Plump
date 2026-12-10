@@ -36,7 +36,29 @@ final class ActiveTimelineStore {
     enum Timeline { CANONICAL, BRANCH }
     enum Classification {
         CANONICAL, BRANCH_NATIVE_ONLY, POTENTIAL_EXACT_STATE, ROM_UNAVAILABLE,
-        MISSING_POINTER, CORRUPT_POINTER, AMBIGUOUS, INVALID_TARGET, RECOVERY_REQUIRED
+        MISSING_POINTER, CORRUPT_POINTER, AMBIGUOUS, INVALID_TARGET, RECOVERY_REQUIRED,
+        CORE_BUILD_REVIEW_REQUIRED, ELIGIBLE_FOR_BOOTSTRAP
+    }
+
+    private enum Bootstrap { FORBID, INSPECT, PUBLISH }
+
+    private static final String CORE_BUILD_REVIEW =
+            "This game's saved history records a different core build. Nothing was loaded or changed; " +
+            "compatibility must be reviewed before this build can use it.";
+
+    // Historical readers predate selectors. These identities are independent of the
+    // current runtime and its packaging pins; updating a pin grants no legacy access.
+    private static final String GBA_V1_BATTERY_READER =
+            "10353b6c5eb8ace7a7ed1205173554b597b9b76738a2363b69e1de12c40991b6";
+    private static final String GBA_V1_REVISION = "d58ea8a86f30598fbf3958585de3d33028535072";
+    private static final String DS_V1_BATTERY_READER =
+            "83e7b9389083576d70c05466911f4796a8099bc1b43f5d56381c493c0d950c30";
+
+    private static final class UnattributedBattery extends IOException {
+        UnattributedBattery() {
+            super("This native save could not be matched to this core build's canonical history. " +
+                    "It was preserved; compatibility needs review.");
+        }
     }
 
     enum FaultPoint {
@@ -149,12 +171,12 @@ final class ActiveTimelineStore {
     private static final class Read {
         final Entry latest;
         final boolean absent;
-        final boolean corrupt;
+        final Classification failure;
         final String detail;
-        Read(Entry latest, boolean absent, boolean corrupt, String detail) {
+        Read(Entry latest, boolean absent, Classification failure, String detail) {
             this.latest = latest;
             this.absent = absent;
-            this.corrupt = corrupt;
+            this.failure = failure;
             this.detail = detail;
         }
     }
@@ -245,21 +267,69 @@ final class ActiveTimelineStore {
     /** Resolve before any ROM is passed to a native load/restore function. */
     synchronized Resolution resolveCold(boolean romAvailable, CheckpointStore.Identity identity,
                                         GameSaveStore canonical, HistoricalBranchStore branches) {
+        return resolveCold(romAvailable, identity, canonical, branches, null);
+    }
+
+    synchronized Resolution resolveCold(boolean romAvailable, CheckpointStore.Identity identity,
+                                        GameSaveStore canonical, HistoricalBranchStore branches,
+                                        CheckpointStore checkpoints) {
+        return resolveCold(romAvailable, identity, canonical, branches, checkpoints, null);
+    }
+
+    synchronized Resolution resolveCold(boolean romAvailable, CheckpointStore.Identity identity,
+                                        GameSaveStore canonical, HistoricalBranchStore branches,
+                                        CheckpointStore checkpoints, SessionReceiptStore receipts) {
+        return resolve(romAvailable, identity, canonical, branches, checkpoints, receipts, Bootstrap.PUBLISH);
+    }
+
+    /** Side-effect-free preview of the same cartridge rules as resolveCold. A positive
+     * preview is not a reservation: only resolveCold may select or return the actual save. */
+    synchronized String dsReplacementBlocker(CheckpointStore.Identity identity, GameSaveStore canonical,
+            HistoricalBranchStore branches, CheckpointStore checkpoints, SessionReceiptStore receipts) {
+        if (identity == null || !dsCartridge(identity)) return "Incoming DS cartridge identity unavailable";
+        return replacementBlocker(identity, canonical, branches, checkpoints, receipts);
+    }
+
+    synchronized String gbaReplacementBlocker(CheckpointStore.Identity identity, GameSaveStore canonical,
+            HistoricalBranchStore branches, CheckpointStore checkpoints, SessionReceiptStore receipts) {
+        if (identity == null || !gbaCartridge(identity)) return "Incoming GBA cartridge identity unavailable";
+        return replacementBlocker(identity, canonical, branches, checkpoints, receipts);
+    }
+
+    private String replacementBlocker(CheckpointStore.Identity identity, GameSaveStore canonical,
+            HistoricalBranchStore branches, CheckpointStore checkpoints, SessionReceiptStore receipts) {
+        Resolution result = resolve(true, identity, canonical, branches, checkpoints, receipts, Bootstrap.INSPECT);
+        return result.mayLoad() || result.classification == Classification.ELIGIBLE_FOR_BOOTSTRAP
+                ? null : result.detail;
+    }
+
+    /** Read current authority without publishing a selector. Used on recovery, return
+     * and readback paths: none of those operations constitutes a first game launch. */
+    synchronized Resolution resolveExisting(CheckpointStore.Identity identity, GameSaveStore canonical,
+                                            HistoricalBranchStore branches) {
+        return resolve(true, identity, canonical, branches, null, null, Bootstrap.FORBID);
+    }
+
+    private Resolution resolve(boolean romAvailable, CheckpointStore.Identity identity, GameSaveStore canonical,
+                               HistoricalBranchStore branches, CheckpointStore checkpoints, SessionReceiptStore receipts,
+                               Bootstrap bootstrap) {
         if (!romAvailable || identity == null)
             return unresolved(Classification.ROM_UNAVAILABLE, "ROM must be reselected; saved timeline is preserved");
         if (canonical == null || branches == null)
             return unresolved(Classification.INVALID_TARGET, "Timeline storage is unavailable");
 
         Read read = read(identity);
-        if (read.corrupt)
-            return unresolved(Classification.CORRUPT_POINTER,
-                    "Active timeline metadata is unreadable; choose a preserved history explicitly");
+        if (read.failure != null)
+            return unresolved(read.failure, read.failure == Classification.CORE_BUILD_REVIEW_REQUIRED
+                    ? read.detail : "Active timeline metadata is unreadable; choose a preserved history explicitly");
         try { promotions.assertUnblocked(identity); }
         catch (IOException pending) {
             return unresolved(Classification.RECOVERY_REQUIRED,
                     "Native-save promotion is pending or corrupt; explicit recovery is required");
         }
         if (read.absent) {
+            if (bootstrap == Bootstrap.FORBID)
+                return unresolved(Classification.MISSING_POINTER, "No committed timeline is selected");
             HistoricalBranchStore.Evidence evidence = branches.scanPublishedEvidence(identity);
             if (evidence == HistoricalBranchStore.Evidence.MATCHING_ROM)
                 return unresolved(Classification.MISSING_POINTER,
@@ -267,12 +337,16 @@ final class ActiveTimelineStore {
             if (evidence == HistoricalBranchStore.Evidence.UNKNOWN)
                 return unresolved(Classification.MISSING_POINTER,
                         "Branch metadata could not be scanned safely; choose a preserved history explicitly");
-            // Legacy v1 canonical saves predate selectors. With no branch evidence for this ROM,
-            // validate the PLSV generation first, then durably initialize its canonical selector.
+            // Only cold startup may enroll a genuinely pre-selector battery.
+            // Every explicit recovery and fallback goes through the stricter owner check.
             try {
-                verifiedTarget(canonical, identity);
-                SelectionResult initial = selectCanonical(identity, canonical);
-                if (initial.committed) return resolveCold(true, identity, canonical, branches);
+                GameSaveStore.Recovery first = readCanonical(identity, canonical, branches, checkpoints, receipts);
+                if (bootstrap == Bootstrap.INSPECT)
+                    return unresolved(Classification.ELIGIBLE_FOR_BOOTSTRAP, null);
+                SelectionResult initial = select(canonicalEntry(identity, first), canonical);
+                if (initial.committed) return resolveExisting(identity, canonical, branches);
+            } catch (UnattributedBattery unbound) {
+                return unresolved(Classification.CORE_BUILD_REVIEW_REQUIRED, unbound.getMessage());
             } catch (IOException ignored) { }
             return unresolved(Classification.MISSING_POINTER,
                     "Legacy native history could not be selected safely; choose a preserved history explicitly");
@@ -320,7 +394,6 @@ final class ActiveTimelineStore {
     /** Internal explicit choice. It publishes PREPARED, revalidates the native target, then COMMITTED. */
     synchronized SelectionResult selectCanonical(CheckpointStore.Identity identity,
                                                  GameSaveStore canonical) throws IOException {
-        promotions.assertUnblocked(identity);
         Entry target = canonicalTarget(identity, canonical);
         return select(target, canonical);
     }
@@ -328,7 +401,6 @@ final class ActiveTimelineStore {
     /** Explicit recovery choice; prior selector bytes are moved intact into durable evidence first. */
     synchronized SelectionResult recoverCanonical(CheckpointStore.Identity identity,
                                                   GameSaveStore canonical) throws IOException {
-        promotions.assertUnblocked(identity);
         Entry target = canonicalTarget(identity, canonical);
         return recoverSelection(target, canonical);
     }
@@ -345,12 +417,7 @@ final class ActiveTimelineStore {
 
     synchronized PendingSelection prepareCanonical(CheckpointStore.Identity identity,
                                                     GameSaveStore canonical) throws IOException {
-        promotions.assertUnblocked(identity);
-        if (identity == null || canonical == null) throw new IOException("Canonical selection identity is incomplete");
-        GameSaveStore.Recovery nativeSave = verifiedTarget(canonical, identity);
-        return prepare(new Entry(1, State.PREPARED, UUID.randomUUID().toString(), identity,
-                Timeline.CANONICAL, NONE, NONE, nativeSave.generation,
-                nativeSave.generation == 0 ? NONE : sha256(nativeSave.bytes), NONE, 0, NONE), canonical);
+        return prepare(canonicalTarget(identity, canonical), canonical);
     }
 
     /** Internal explicit choice. The branch and its latest actual PLSV generation are re-read before commit. */
@@ -439,7 +506,7 @@ final class ActiveTimelineStore {
     synchronized PromotionSelection promotionSelection(CheckpointStore.Identity identity) throws IOException {
         if (identity == null) throw new IOException("Promotion selector identity is unavailable");
         Read read = read(identity);
-        if (read.corrupt || read.latest == null || read.latest.state != State.COMMITTED)
+        if (read.failure != null || read.latest == null || read.latest.state != State.COMMITTED)
             throw new IOException("Promotion requires a committed active selector");
         return new PromotionSelection(read.latest);
     }
@@ -462,17 +529,17 @@ final class ActiveTimelineStore {
                 Timeline.CANONICAL, NONE, NONE, nativeSave.generation,
                 nativeSave.bytes == null ? NONE : sha256(nativeSave.bytes), NONE, 0, NONE);
         Read current = readRaw(identity);
-        if (!current.corrupt && current.latest != null && current.latest.state == State.COMMITTED &&
+        if (current.failure == null && current.latest != null && current.latest.state == State.COMMITTED &&
                 current.latest.timeline == Timeline.CANONICAL &&
                 current.latest.transactionId.equals(selectorTransactionId) &&
                 sameSelection(current.latest, target))
             return new SelectionResult(true, Timeline.CANONICAL, null,
                     nativeSave.generation, target.nativeSha256, null);
-        if (!current.corrupt && current.latest != null && current.latest.state == State.PREPARED &&
+        if (current.failure == null && current.latest != null && current.latest.state == State.PREPARED &&
                 current.latest.transactionId.equals(selectorTransactionId) &&
                 sameSelection(current.latest, target))
             return commitPrepared(current.latest, canonical);
-        if (current.corrupt || (current.latest != null && current.latest.state == State.AMBIGUOUS))
+        if (current.failure != null || (current.latest != null && current.latest.state == State.AMBIGUOUS))
             return recoverSelection(target, canonical);
         if (current.latest != null && current.latest.state == State.PREPARED)
             return recoverSelection(target, canonical);
@@ -497,12 +564,81 @@ final class ActiveTimelineStore {
     }
 
     private Entry canonicalTarget(CheckpointStore.Identity identity, GameSaveStore canonical) throws IOException {
-        if (identity == null || canonical == null)
-            throw new IOException("Canonical selection identity is incomplete");
-        GameSaveStore.Recovery nativeSave = verifiedTarget(canonical, identity);
+        return canonicalEntry(identity, inspectCanonicalRecovery(identity, canonical));
+    }
+
+    private Entry canonicalEntry(CheckpointStore.Identity identity, GameSaveStore.Recovery nativeSave) {
         return new Entry(1, State.PREPARED, UUID.randomUUID().toString(), identity,
                 Timeline.CANONICAL, NONE, NONE, nativeSave.generation,
                 nativeSave.generation == 0 ? NONE : sha256(nativeSave.bytes), NONE, 0, NONE);
+    }
+
+    /** Read-only preflight for hosts that verify native bytes before committing recovery. */
+    synchronized GameSaveStore.Recovery inspectCanonicalRecovery(CheckpointStore.Identity identity,
+            GameSaveStore canonical) throws IOException {
+        return readCanonical(identity, canonical, null, null, null);
+    }
+
+    private GameSaveStore.Recovery readCanonical(CheckpointStore.Identity identity, GameSaveStore canonical,
+            HistoricalBranchStore coldBranches, CheckpointStore coldCheckpoints,
+            SessionReceiptStore coldReceipts) throws IOException {
+        if (identity == null || canonical == null)
+            throw new IOException("Canonical selection identity is incomplete");
+        promotions.assertUnblocked(identity);
+        GameSaveStore.Recovery nativeSave = verifiedTarget(canonical, identity);
+        boolean v1Reader = originalBatteryReader(identity);
+        // A PLSV binds the ROM and bytes, not the core. A replacement build
+        // needs a matching committed canonical selector, not a branch, a prepared
+        // transaction, or a battery journal whose origin can only be guessed.
+        RecoveryEvidence evidence = checkedRecoveryEvidence(identity);
+        if (knownSaveCore(identity)) {
+            Entry owner = evidence.canonical;
+            if (owner != null) {
+                if (nativeSave.bytes == null || owner.nativeGeneration != nativeSave.generation ||
+                        !owner.nativeSha256.equals(sha256(nativeSave.bytes)))
+                    throw new UnattributedBattery();
+            } else {
+                // A manual action is not provenance. Even the old reader must never
+                // pass an unidentified battery (or substitute an empty one) to a host.
+                if (coldBranches == null || coldCheckpoints == null || !evidence.noSelectorEvidence ||
+                        (nativeSave.bytes != null && !v1Reader)) throw new UnattributedBattery();
+                CartridgeHistoryEvidence.requireSettledBatteryJournal(
+                        canonical.storageDirectory().toPath(), identity.romSha256);
+                // A replacement build may enroll only a fresh namespace. A prior
+                // lifecycle receipt proves an earlier run, never ownership of a save.
+                if (!v1Reader) {
+                    if (coldReceipts == null) throw new UnattributedBattery();
+                    coldReceipts.requireNoHistoryForBootstrap(dsCartridge(identity)
+                            ? SessionReceiptStore.Console.DS : SessionReceiptStore.Console.GBA, identity.romSha256);
+                }
+                promotions.requireNoHistoryForBootstrap(identity);
+                coldBranches.requireNoHistoryForBootstrap(identity.romSha256);
+                coldCheckpoints.requireNoHistoryForBootstrap(identity.romSha256);
+                requireNoSelectorRemnants(identity);
+            }
+        }
+        return nativeSave;
+    }
+
+    /** Completed recovery can leave archived selectors after removing its transaction
+     * marker. Those records (and failed temporary publications) still disprove a virgin
+     * namespace for this game. Never use them to authorize a canonical battery. */
+    private void requireNoSelectorRemnants(CheckpointStore.Identity identity) throws IOException {
+        CartridgeHistoryEvidence.requireNoSelectorEntry(directory, identity);
+        Path archived = directory.resolve("recovery-evidence");
+        if (Files.notExists(archived, LinkOption.NOFOLLOW_LINKS)) return;
+        if (!Files.isDirectory(archived, LinkOption.NOFOLLOW_LINKS)) throw new UnattributedBattery();
+        try (DirectoryStream<Path> dirs = Files.newDirectoryStream(archived)) {
+            int inspected = 0;
+            for (Path transaction : dirs) {
+                if (++inspected > 256 || !transaction.getFileName().toString().matches(uuidPattern()) ||
+                        !Files.isDirectory(transaction, LinkOption.NOFOLLOW_LINKS)) throw new UnattributedBattery();
+                List<Entry> records = new ArrayList<>();
+                if (!readArchivedRecoveryRecords(transaction, records) || records.isEmpty()) throw new UnattributedBattery();
+                for (Entry record : records)
+                    if (identity.romSha256.equals(record.identity.romSha256)) throw new UnattributedBattery();
+            }
+        } catch (java.nio.file.DirectoryIteratorException failure) { throw failure.getCause(); }
     }
 
     private HistoricalBranchStore.Branch verifiedBranch(CheckpointStore.Identity identity, HistoricalBranchStore branches,
@@ -525,7 +661,7 @@ final class ActiveTimelineStore {
     }
 
     private SelectionResult recoverSelection(Entry requested, GameSaveStore target) throws IOException {
-        Path marker = beginRecoveryEvidence(requested.identity);
+        Path marker = beginRecoveryEvidence(requested);
         recoveryIdentity = requested.identity;
         try {
             SelectionResult result = select(requested, target);
@@ -537,26 +673,19 @@ final class ActiveTimelineStore {
         }
     }
 
-    private Path beginRecoveryEvidence(CheckpointStore.Identity identity) throws IOException {
+    private Path beginRecoveryEvidence(Entry requested) throws IOException {
+        CheckpointStore.Identity identity = requested.identity;
         ensureDirectory();
         Path marker = recoveryMarker(identity);
         Path evidenceRoot = directory.resolve("recovery-evidence");
-        if (Files.exists(evidenceRoot, LinkOption.NOFOLLOW_LINKS) &&
-                (Files.isSymbolicLink(evidenceRoot) || !Files.isDirectory(evidenceRoot, LinkOption.NOFOLLOW_LINKS)))
-            throw new IOException("Timeline recovery evidence directory is unsafe");
-        Files.createDirectories(evidenceRoot);
-        String transaction;
-        Path evidence;
-        if (Files.exists(marker, LinkOption.NOFOLLOW_LINKS)) {
-            rejectSymlink(marker);
-            if (!Files.isRegularFile(marker, LinkOption.NOFOLLOW_LINKS))
-                throw new IOException("Timeline recovery marker is invalid");
-            transaction = decodeRecoveryMarker(Files.readAllBytes(marker));
-            evidence = evidenceRoot.resolve(transaction);
-            if (!Files.isDirectory(evidence, LinkOption.NOFOLLOW_LINKS) || Files.isSymbolicLink(evidence))
-                throw new IOException("Timeline recovery evidence is unavailable");
-        } else {
-            transaction = UUID.randomUUID().toString();
+        RecoveryEvidence checked = checkedRecoveryEvidence(identity);
+        // Recovery can archive both selectors before normal prepare sees either one.
+        if (requested.timeline == Timeline.BRANCH && checked.canonical != null)
+            retainCanonicalWitness(checked.canonical);
+        Path evidence = checked.directory;
+        if (evidence == null) {
+            Files.createDirectories(evidenceRoot);
+            String transaction = UUID.randomUUID().toString();
             evidence = evidenceRoot.resolve(transaction);
             Files.createDirectory(evidence);
             directorySync.sync(evidenceRoot);
@@ -588,6 +717,130 @@ final class ActiveTimelineStore {
             directorySync.sync(directory);
         }
         return marker;
+    }
+
+    private static boolean dsCartridge(CheckpointStore.Identity id) {
+        return "ds".equals(id.console) && "melonds-libretro-ds".equals(id.coreId);
+    }
+
+    private static boolean gbaCartridge(CheckpointStore.Identity id) {
+        return "gba".equals(id.console) && "mgba-libretro".equals(id.coreId);
+    }
+
+    private static boolean knownSaveCore(CheckpointStore.Identity id) {
+        return dsCartridge(id) || gbaCartridge(id);
+    }
+
+    private static boolean originalBatteryReader(CheckpointStore.Identity id) {
+        if (!"arm64-v8a".equals(id.abi) || id.libretroApi != 1) return false;
+        if (gbaCartridge(id)) return GBA_V1_BATTERY_READER.equals(id.coreBinarySha256) &&
+                GBA_V1_REVISION.equals(id.coreRevision) && "none".equals(id.coreFrontendRevision);
+        return dsCartridge(id) && DS_V1_BATTERY_READER.equals(id.coreBinarySha256);
+    }
+
+    private static final class RecoveryEvidence {
+        final Path directory;
+        final Entry canonical;
+        final boolean noSelectorEvidence;
+        RecoveryEvidence(Path directory, Entry canonical, boolean noSelectorEvidence) {
+            this.directory = directory;
+            this.canonical = canonical;
+            this.noSelectorEvidence = noSelectorEvidence;
+        }
+    }
+
+    /** Keep only a committed, nonempty canonical binding; branches and newer selector
+     * transaction numbers cannot attest to canonical battery contents. */
+    private static Entry latestCanonical(Entry prior, Entry record) throws IOException {
+        if (record == null || record.timeline != Timeline.CANONICAL || record.state != State.COMMITTED ||
+                record.nativeGeneration <= 0) return prior;
+        if (prior == null || record.nativeGeneration > prior.nativeGeneration) return record;
+        if (record.nativeGeneration == prior.nativeGeneration && !record.nativeSha256.equals(prior.nativeSha256))
+            throw new IOException("Conflicting canonical battery records; both histories were preserved");
+        return prior;
+    }
+
+    private Path canonicalWitness(CheckpointStore.Identity id) {
+        return directory.resolve(id.console + "-" + id.romSha256 + ".canonical-owner");
+    }
+
+    private Entry readCanonicalWitness(CheckpointStore.Identity id) throws IOException {
+        Path path = canonicalWitness(id);
+        if (Files.notExists(path, LinkOption.NOFOLLOW_LINKS)) return null;
+        Entry record = readValidatedEntry(path);
+        if (latestCanonical(null, record) == null || !id.sameAs(record.identity))
+            throw new IOException("Canonical battery ownership is unresolved; saved histories were preserved");
+        return record;
+    }
+
+    /** Both rolling selector slots are replaced by a branch transaction. Preserve the
+     * last verified canonical record separately before switching, not on every save. */
+    private void retainCanonicalWitness(Entry record) throws IOException {
+        Entry prior = readCanonicalWitness(record.identity);
+        if (prior != null && (prior.nativeGeneration > record.nativeGeneration ||
+                (prior.nativeGeneration == record.nativeGeneration && !prior.nativeSha256.equals(record.nativeSha256))))
+            throw new IOException("Canonical battery ownership conflicts; saved histories were preserved");
+        writeRecord(canonicalWitness(record.identity), record);
+    }
+
+    /** Inspect the live selectors and, after a crash, this transaction's archived
+     * selectors before touching either history. A recovery marker names no core. */
+    private RecoveryEvidence checkedRecoveryEvidence(CheckpointStore.Identity identity) throws IOException {
+        boolean checkCore = knownSaveCore(identity);
+        boolean unreadable = false;
+        List<Entry> records = new ArrayList<>();
+        if (checkCore) {
+            Slot[] slots = readDecodedSlots(identity);
+            for (int i = 0; i < slots.length; i++) {
+                if (slots[i] != null) records.add(slots[i].entry);
+                else if (!Files.notExists(slotPath(identity, i), LinkOption.NOFOLLOW_LINKS)) unreadable = true;
+            }
+        }
+        Path marker = recoveryMarker(identity);
+        Path root = directory.resolve("recovery-evidence");
+        if (Files.exists(root, LinkOption.NOFOLLOW_LINKS) &&
+                !Files.isDirectory(root, LinkOption.NOFOLLOW_LINKS))
+            throw new IOException("Timeline recovery evidence directory is unsafe");
+        Path evidence = null;
+        if (!Files.notExists(marker, LinkOption.NOFOLLOW_LINKS)) {
+            byte[] bytes = readBoundedRecord(marker);
+            if (bytes == null) throw new IOException("Timeline recovery marker is invalid");
+            evidence = root.resolve(decodeRecoveryMarker(bytes));
+            if (!Files.isDirectory(evidence, LinkOption.NOFOLLOW_LINKS))
+                throw new IOException("Timeline recovery evidence is unavailable");
+            if (checkCore && !readArchivedRecoveryRecords(evidence, records)) unreadable = true;
+        }
+        Entry canonical = checkCore ? readCanonicalWitness(identity) : null;
+        for (Entry record : records) {
+            if (!identity.sameAs(record.identity))
+                throw new IOException("The recorded game or core identity differs; the saved timeline was preserved");
+            if (checkCore) canonical = latestCanonical(canonical, record);
+        }
+        // A torn selector still marks a post-selector history. Only an independent,
+        // intact canonical binding can authorize recovery when ownership was lost.
+        if (checkCore && unreadable && canonical == null)
+            throw new IOException("Damaged selector evidence cannot identify the canonical battery owner");
+        if (checkCore && evidence != null && records.isEmpty() && canonical == null)
+            throw new IOException("Cannot verify which core owns the interrupted recovery");
+        return new RecoveryEvidence(evidence, canonical, evidence == null && records.isEmpty() && !unreadable);
+    }
+
+    /** Return false if a present archived record could not be decoded. */
+    private static boolean readArchivedRecoveryRecords(Path evidence, List<Entry> records) throws IOException {
+        int inspected = 0;
+        boolean allReadable = true;
+        try (DirectoryStream<Path> entries = Files.newDirectoryStream(evidence)) {
+            for (Path path : entries) {
+                // Normally two selectors are archived. Bound repeated interrupted attempts.
+                if (++inspected > 64 || !path.getFileName().toString().matches(
+                        "slot[01]-" + uuidPattern() + "\\.timeline\\.evidence"))
+                    throw new IOException("Timeline recovery evidence requires review");
+                Entry record = readValidatedEntry(path);
+                if (record != null) records.add(record);
+                else allReadable = false;
+            }
+        }
+        return allReadable;
     }
 
     private Path recoveryMarker(CheckpointStore.Identity identity) {
@@ -636,7 +889,7 @@ final class ActiveTimelineStore {
             verifyWritten(committed);
             hit(FaultPoint.AFTER_COMMIT);
             Read result = read(prepared.identity);
-            if (result.corrupt || result.latest == null || result.latest.state != State.COMMITTED ||
+            if (result.failure != null || result.latest == null || result.latest.state != State.COMMITTED ||
                     !sameSelection(result.latest, committed))
                 throw new IOException("Committed active timeline pointer failed readback validation");
             requireNative(target, committed.identity, committed.nativeGeneration, committed.nativeSha256);
@@ -652,7 +905,7 @@ final class ActiveTimelineStore {
 
     private Entry requireCommitted(CheckpointStore.Identity identity) throws IOException {
         Read result = read(identity);
-        if (result.corrupt || result.latest == null || result.latest.state != State.COMMITTED)
+        if (result.failure != null || result.latest == null || result.latest.state != State.COMMITTED)
             throw new IOException("Active timeline is ambiguous; native writes are blocked");
         return result.latest;
     }
@@ -700,7 +953,7 @@ final class ActiveTimelineStore {
 
     private Entry next(Entry source, State state) throws IOException {
         Read raw = readRaw(source.identity);
-        if (raw.corrupt)
+        if (raw.failure != null)
             throw new IOException("Corrupt-present active timeline metadata is preserved; refusing to overwrite it");
         if (!allowedTransition(raw.latest, source, state))
             throw new IOException("Active timeline is ambiguous; an explicit evidence-preserving recovery choice is required");
@@ -714,7 +967,7 @@ final class ActiveTimelineStore {
     private void writeNext(Entry entry) throws IOException {
         ensureDirectory();
         Read current = readRaw(entry.identity);
-        if (current.corrupt)
+        if (current.failure != null)
             throw new IOException("Corrupt-present active timeline metadata is preserved; refusing to overwrite it");
         if (!allowedTransition(current.latest, entry, entry.state))
             throw new IOException("Active timeline generation transition is invalid");
@@ -729,7 +982,14 @@ final class ActiveTimelineStore {
             targetIndex = oldest.index;
         }
 
-        Path target = slotPath(entry.identity, targetIndex);
+        if (knownSaveCore(entry.identity) && entry.timeline == Timeline.BRANCH &&
+                entry.state == State.PREPARED && latestCanonical(null, current.latest) != null)
+            retainCanonicalWitness(current.latest);
+        writeRecord(slotPath(entry.identity, targetIndex), entry);
+    }
+
+    /** Same bounded selector encoding and durable replace protocol for either record. */
+    private void writeRecord(Path target, Entry entry) throws IOException {
         rejectSymlink(target);
         Path temporary = directory.resolve(target.getFileName() + ".tmp-" + UUID.randomUUID());
         byte[] bytes = encode(entry);
@@ -777,7 +1037,7 @@ final class ActiveTimelineStore {
 
     private Read read(CheckpointStore.Identity identity) {
         Read raw = readRaw(identity);
-        if (raw.corrupt) return raw;
+        if (raw.failure != null) return raw;
         if (raw.latest != null && raw.latest.state != State.COMMITTED) return raw;
         return raw;
     }
@@ -785,17 +1045,17 @@ final class ActiveTimelineStore {
     private Read readRaw(CheckpointStore.Identity identity) {
         try {
             if (!Files.exists(directory, LinkOption.NOFOLLOW_LINKS))
-                return new Read(null, true, false, null);
+                return new Read(null, true, null, null);
             if (Files.isSymbolicLink(directory) || !Files.isDirectory(directory, LinkOption.NOFOLLOW_LINKS))
-                return new Read(null, false, true, "Timeline metadata directory is unsafe");
+                return new Read(null, false, Classification.CORRUPT_POINTER, "Timeline metadata directory is unsafe");
             Path marker = recoveryMarker(identity);
             if (Files.exists(marker, LinkOption.NOFOLLOW_LINKS)) {
                 if (Files.isSymbolicLink(marker) || !Files.isRegularFile(marker, LinkOption.NOFOLLOW_LINKS))
-                    return new Read(null, false, true, "Timeline recovery marker is unsafe");
+                    return new Read(null, false, Classification.CORRUPT_POINTER, "Timeline recovery marker is unsafe");
                 if (recoveryIdentity == null || !recoveryIdentity.sameAs(identity))
-                    return new Read(null, false, true, "Explicit timeline recovery is incomplete");
+                    return new Read(null, false, Classification.CORRUPT_POINTER, "Explicit timeline recovery is incomplete");
             }
-            Slot[] slots = readSlots(identity);
+            Slot[] slots = readDecodedSlots(identity);
             int present = 0;
             int invalid = 0;
             List<Slot> valid = new ArrayList<>();
@@ -806,32 +1066,85 @@ final class ActiveTimelineStore {
                 if (slots[i] == null) invalid++;
                 else valid.add(slots[i]);
             }
-            if (present == 0) return new Read(null, true, false, null);
-            if (invalid != 0) return new Read(null, false, true,
+            if (present == 0) return new Read(null, true, null, null);
+            if (invalid != 0) return new Read(null, false, Classification.CORRUPT_POINTER,
                     "At least one present active timeline generation is unreadable");
-            if (valid.isEmpty()) return new Read(null, false, true, "No valid selector generation");
+            if (valid.isEmpty()) return new Read(null, false, Classification.CORRUPT_POINTER, "No valid selector generation");
             valid.sort(Comparator.comparingLong(slot -> slot.entry.generation));
             if (valid.size() == 2 && valid.get(0).entry.generation == valid.get(1).entry.generation)
-                return new Read(null, false, true, "Duplicate active timeline generation");
-            return new Read(valid.get(valid.size() - 1).entry, false, false, null);
+                return new Read(null, false, Classification.CORRUPT_POINTER, "Duplicate active timeline generation");
+            Entry latest = valid.get(valid.size() - 1).entry;
+            for (Slot slot : valid) {
+                if (!identity.sameAs(slot.entry.identity)) {
+                    // Only an intact prepared+committed transaction merits this diagnosis.
+                    // Foreign, torn, mixed or malformed records never become loadable.
+                    if (valid.size() == 2 && isCompletedOtherBuild(identity, valid.get(0).entry, latest))
+                        return new Read(null, false, Classification.CORE_BUILD_REVIEW_REQUIRED, CORE_BUILD_REVIEW);
+                    return new Read(null, false, Classification.CORRUPT_POINTER,
+                            "Timeline selector does not match the current game and core; saved histories were preserved");
+                }
+            }
+            return new Read(latest, false, null, null);
         } catch (IOException | RuntimeException invalid) {
-            return new Read(null, false, true, "Active timeline metadata could not be read");
+            return new Read(null, false, Classification.CORRUPT_POINTER, "Active timeline metadata could not be read");
         }
     }
 
+    private static boolean isCompletedOtherBuild(CheckpointStore.Identity current, Entry previous, Entry latest) {
+        CheckpointStore.Identity recorded = latest.identity;
+        return knownSaveCore(current) && current.console.equals(recorded.console) &&
+                current.coreId.equals(recorded.coreId) &&
+                current.romSha256.equals(recorded.romSha256) && current.abi.equals(recorded.abi) &&
+                current.libretroApi == recorded.libretroApi && !current.coreBinarySha256.equals(recorded.coreBinarySha256) &&
+                latest.state == State.COMMITTED && previous.generation == latest.generation - 1 &&
+                allowedTransition(previous, latest, State.COMMITTED);
+    }
+
+    /** Mutation and readback callers require the exact current identity, without diagnostic exceptions. */
     private Slot[] readSlots(CheckpointStore.Identity identity) throws IOException {
-        Slot[] slots = new Slot[2];
-        for (int index = 0; index < 2; index++) {
-            Path path = slotPath(identity, index);
-            if (!Files.exists(path, LinkOption.NOFOLLOW_LINKS)) continue;
-            rejectSymlink(path);
-            if (!Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS) || Files.size(path) > MAX_RECORD_BYTES)
-                continue;
-            try {
-                slots[index] = new Slot(index, decode(Files.readAllBytes(path), identity));
-            } catch (IOException | RuntimeException invalid) { /* Present invalid metadata is rejected by readRaw. */ }
+        Slot[] slots = readDecodedSlots(identity);
+        for (Slot slot : slots) {
+            if (slot != null && !identity.sameAs(slot.entry.identity))
+                throw new IOException("Timeline selector belongs to another ROM/core/ABI");
         }
         return slots;
+    }
+
+    /** Fully decode bounded records; callers must check identity before using any entry. */
+    private Slot[] readDecodedSlots(CheckpointStore.Identity identity) throws IOException {
+        if (Files.exists(directory, LinkOption.NOFOLLOW_LINKS) &&
+                !Files.isDirectory(directory, LinkOption.NOFOLLOW_LINKS))
+            throw new IOException("Timeline metadata directory is unsafe");
+        Slot[] slots = new Slot[2];
+        for (int index = 0; index < slots.length; index++) {
+            Path path = slotPath(identity, index);
+            if (!Files.exists(path, LinkOption.NOFOLLOW_LINKS)) continue;
+            Entry entry = readValidatedEntry(path);
+            if (entry != null) slots[index] = new Slot(index, entry);
+        }
+        return slots;
+    }
+
+    private static Entry readValidatedEntry(Path path) throws IOException {
+        byte[] bytes = readBoundedRecord(path);
+        if (bytes == null) return null;
+        try { return decode(bytes); }
+        catch (IOException | IllegalArgumentException invalid) { return null; }
+    }
+
+    private static byte[] readBoundedRecord(Path path) throws IOException {
+        rejectSymlink(path);
+        if (!Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) return null;
+        try (FileChannel source = FileChannel.open(path, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)) {
+            long size = source.size();
+            if (size > MAX_RECORD_BYTES) return null;
+            ByteBuffer record = ByteBuffer.allocate((int) size);
+            while (record.hasRemaining()) {
+                if (source.read(record) <= 0) throw new IOException("Timeline record changed during read");
+            }
+            if (source.size() != size) throw new IOException("Timeline record changed during read");
+            return record.array();
+        }
     }
 
     private void ensureDirectory() throws IOException {
@@ -875,6 +1188,12 @@ final class ActiveTimelineStore {
     }
 
     private static Entry decode(byte[] bytes, CheckpointStore.Identity expected) throws IOException {
+        Entry entry = decode(bytes);
+        if (!expected.sameAs(entry.identity)) throw new IOException("Timeline selector belongs to another ROM/core/ABI");
+        return entry;
+    }
+
+    private static Entry decode(byte[] bytes) throws IOException {
         if (bytes.length > MAX_RECORD_BYTES) throw new IOException("Timeline selector exceeds bound");
         String text = new String(bytes, StandardCharsets.UTF_8);
         String[] lines = text.split("\\n", -1);
@@ -903,7 +1222,6 @@ final class ActiveTimelineStore {
             actual = new CheckpointStore.Identity(values[3], values[4], values[5], values[6], values[7],
                     values[8], values[9], Integer.parseInt(values[10]));
         } catch (RuntimeException invalid) { throw new IOException("Timeline selector identity is invalid", invalid); }
-        if (!expected.sameAs(actual)) throw new IOException("Timeline selector belongs to another ROM/core/ABI");
         State state;
         Timeline timeline;
         long nativeGeneration = parseNonNegative(values[14]);

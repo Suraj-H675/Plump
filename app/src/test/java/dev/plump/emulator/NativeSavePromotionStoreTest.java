@@ -352,22 +352,23 @@ public final class NativeSavePromotionStoreTest {
                 GameSaveStore.FailureInjector saveFaults) throws Exception {
             this.root = root;
             canonical = new GameSaveStore(root.resolve("canonical").toFile(), Fixture::syncSave, saveFaults);
-            canonical.write(ROM, CANONICAL);
             checkpoints = new CheckpointStore(root.resolve("checkpoints"), Fixture::sync,
                     ignored -> Long.MAX_VALUE, ignored -> { });
-            CheckpointStore.Record record = checkpoints.create(ID,
-                    CheckpointStore.Capture.supported(1, MACHINE, CANONICAL), CheckpointStore.Kind.MANUAL);
             branches = new HistoricalBranchStore(root.resolve("branches"), Fixture::sync,
                     ignored -> Long.MAX_VALUE, Fixture::syncSave, ignored -> { });
-            branch = branches.create(checkpoints, record.id, ID);
-            branch.saves.write(ROM, BRANCH);
             timeline = new ActiveTimelineStore(root.resolve("timelines"), Fixture::sync,
                     ActiveTimelineStore.NO_FAULTS, promotionFaults);
-            timeline.selectCanonical(ID, canonical);
+            SessionReceiptStore receipts = new SessionReceiptStore(root.resolve("receipts"));
+            assertTrue(timeline.resolveCold(true, ID, canonical, branches, checkpoints, receipts).mayLoad());
+            canonical.write(ROM, CANONICAL);
+            assertTrue(timeline.recordDurableSave(ID, null, canonical, CANONICAL).committed);
+            CheckpointStore.Record record = checkpoints.create(ID,
+                    CheckpointStore.Capture.supported(1, MACHINE, CANONICAL), CheckpointStore.Kind.MANUAL);
+            branch = branches.create(checkpoints, record.id, ID);
+            branch.saves.write(ROM, BRANCH);
             timeline.selectBranch(ID, branches, branch);
             host = new FakeHost(this);
-            token = owner.attach(EmulatorSessionOwner.Console.GBA, host,
-                    new SessionReceiptStore(root.resolve("receipts")));
+            token = owner.attach(EmulatorSessionOwner.Console.GBA, host, receipts);
             if (!owner.initialize(token)) throw new AssertionError("fake host initialization failed");
             EmulatorSessionOwner.OpenResult opened = owner.open(token, ROM,
                     new EmulatorSessionOwner.GameLoader() {

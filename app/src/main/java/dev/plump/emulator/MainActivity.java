@@ -49,6 +49,7 @@ public final class MainActivity extends Activity {
     private CheckpointStore checkpointStore;
     private HistoricalBranchStore branchStore;
     private ActiveTimelineStore timelineStore;
+    private SessionReceiptStore sessionReceipts;
     private HistoricalBranchStore.Branch activeBranch;
     private CheckpointStore.Identity activeIdentity;
     private byte[] activeRom;
@@ -65,6 +66,7 @@ public final class MainActivity extends Activity {
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
+        if (!ProductionSaveRoots.ready(this)) return;
         setRequestedOrientation(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
         getWindow().setStatusBarColor(Color.BLACK);
         getWindow().setNavigationBarColor(Color.BLACK);
@@ -126,8 +128,10 @@ public final class MainActivity extends Activity {
                     NativeCore.setSurface(null);
             }
         });
+        final File privateFiles;
         try {
-            saveStore = new GameSaveStore(new File(getFilesDir(), "native-saves"), directory -> {
+            privateFiles = ProductionSaveRoots.open(this);
+            saveStore = new GameSaveStore(new File(privateFiles, "native-saves"), directory -> {
                 FileDescriptor fd = null;
                 try {
                     fd = Os.open(directory.getAbsolutePath(), OsConstants.O_RDONLY, 0);
@@ -140,7 +144,7 @@ public final class MainActivity extends Activity {
                     }
                 }
             });
-            checkpointStore = new CheckpointStore(new File(getFilesDir(), "checkpoints").toPath(), directory -> {
+            checkpointStore = new CheckpointStore(new File(privateFiles, "checkpoints").toPath(), directory -> {
                 FileDescriptor fd = null;
                 try {
                     fd = Os.open(directory.toAbsolutePath().toString(), OsConstants.O_RDONLY, 0);
@@ -152,17 +156,19 @@ public final class MainActivity extends Activity {
                 }
             }, path -> new android.os.StatFs(path.toString()).getAvailableBytes(),
                     point -> { });
-            branchStore = new HistoricalBranchStore(new File(getFilesDir(), "historical-branches").toPath(),
+            branchStore = new HistoricalBranchStore(new File(privateFiles, "historical-branches").toPath(),
                     directory -> syncPath(directory),
                     path -> new android.os.StatFs(path.toString()).getAvailableBytes(),
                     directory -> syncSaveDirectory(directory), point -> { });
-            timelineStore = new ActiveTimelineStore(new File(getFilesDir(), "active-timelines").toPath(),
+            timelineStore = new ActiveTimelineStore(new File(privateFiles, "active-timelines").toPath(),
                     directory -> syncPath(directory));
         } catch (IOException exception) {
             message("Native-save storage unavailable: " + exception.getMessage());
             return;
         }
         try {
+            sessionReceipts = new SessionReceiptStore(new File(privateFiles, "session-receipts").toPath(),
+                    SessionReceiptStore.NO_FAULTS, null, "production".equals(BuildConfig.FLAVOR) ? privateFiles.toPath() : null);
             hostToken = sessionOwner.attach(EmulatorSessionOwner.Console.GBA, new EmulatorSessionOwner.Host() {
                 @Override public boolean initializeCore() {
                     if (NativeCore.LOAD_ERROR != null) {
@@ -223,7 +229,7 @@ public final class MainActivity extends Activity {
                     if (coreInitialized) NativeCore.shutdown();
                     coreInitialized = nativeReady = false;
                 }
-            }, new SessionReceiptStore(new File(getFilesDir(), "session-receipts").toPath()));
+            }, sessionReceipts);
         } catch (IllegalStateException unavailable) {
             message("GBA session still needs recovery; this Activity cannot reattach safely");
             return;
@@ -278,6 +284,18 @@ public final class MainActivity extends Activity {
         final CheckpointStore.Identity[] pinnedIdentity = new CheckpointStore.Identity[1];
         EmulatorSessionOwner.OpenResult opened = sessionOwner.open(hostToken, identity,
                 new EmulatorSessionOwner.GameLoader() {
+                    @Override public String replacementBlocker() {
+                        if (activeIdentity == null || !activeIdentity.romSha256.equals(gameId))
+                            return "Current GBA core identity is unavailable; current game kept";
+                        try {
+                            CheckpointStore.Identity incoming = PinnedCheckpointIdentity.gba(
+                                    MainActivity.this, identity, activeIdentity.libretroApi);
+                            return timelineStore.gbaReplacementBlocker(incoming, saveStore, branchStore,
+                                    checkpointStore, sessionReceipts);
+                        } catch (IOException unavailable) {
+                            return "Installed GBA core identity is unavailable; current game kept";
+                        }
+                    }
                     @Override public String loadAndRestore() {
                         try {
                             pinnedIdentity[0] = PinnedCheckpointIdentity.gba(MainActivity.this, identity,
@@ -285,9 +303,13 @@ public final class MainActivity extends Activity {
                         } catch (IOException failure) {
                             return "Pinned GBA identity is unavailable; saved histories were preserved";
                         }
-                        timeline[0] = timelineStore.resolveCold(true, pinnedIdentity[0], saveStore, branchStore);
-                        if (!timeline[0].mayLoad())
+                        timeline[0] = timelineStore.resolveCold(true, pinnedIdentity[0], saveStore, branchStore,
+                                checkpointStore, sessionReceipts);
+                        if (!timeline[0].mayLoad()) {
+                            if (timeline[0].classification == ActiveTimelineStore.Classification.CORE_BUILD_REVIEW_REQUIRED)
+                                return timeline[0].detail;
                             return "Timeline recovery requires an explicit internal choice: " + timeline[0].detail;
+                        }
                         activeIdentity = pinnedIdentity[0];
                         activeBranch = timeline[0].branch;
                         activeSaveStore = activeBranch == null ? saveStore : activeBranch.saves;

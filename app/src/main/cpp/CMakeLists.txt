@@ -7,6 +7,15 @@ add_library(plump_ds_host SHARED nds_host.cpp)
 target_compile_features(plump_ds_host PRIVATE cxx_std_17)
 target_link_libraries(plump_ds_host PRIVATE android log dl)
 
+# Keep real DWARF symbols and linker-computed build IDs, but not the builder's paths.
+foreach(host IN ITEMS plump_host plump_ds_host)
+    target_compile_options(${host} PRIVATE
+        "-ffile-prefix-map=${CMAKE_CURRENT_SOURCE_DIR}=/plump/jni/source"
+        "-ffile-prefix-map=${CMAKE_CURRENT_BINARY_DIR}=/plump/jni/build"
+        "-ffile-prefix-map=${CMAKE_ANDROID_NDK}=/plump/android-ndk"
+        "-fdebug-compilation-dir=/plump/jni/build")
+endforeach()
+
 if(PLUMP_E4M_RUNTIME)
     set(PINNED_MELONDS "${CMAKE_CURRENT_SOURCE_DIR}/../../../build/p4-e4or/core/deps/melonds-src/src")
     set(PINNED_CORE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../build/p4-e4or/core/proof-link")

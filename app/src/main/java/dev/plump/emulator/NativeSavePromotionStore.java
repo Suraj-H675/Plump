@@ -318,6 +318,12 @@ final class NativeSavePromotionStore {
         return approval;
     }
 
+    /** A completed promotion or even an abandoned per-game lease is history, not
+     * a virgin cartridge. It is a veto only, never evidence to restore a save. */
+    void requireNoHistoryForBootstrap(CheckpointStore.Identity identity) throws IOException {
+        CartridgeHistoryEvidence.requireNoPromotion(root, identity);
+    }
+
     synchronized void assertUnblocked(CheckpointStore.Identity identity) throws IOException {
         if (identity == null) throw new IOException("Promotion gate identity is unavailable");
         Path game = gameDirectory(identity);
