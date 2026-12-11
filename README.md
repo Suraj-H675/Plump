@@ -13,6 +13,8 @@ Plump is an offline Android handheld emulator in development. Its native cores r
 
 The current GB/GBC path recognizes only GBX v1 ROM-only cartridges and GBX v1 MBC1 cartridges with an 8 KiB battery and no clock. A file rejected by the format or save-ownership check leaves the running game intact. A later native load failure is not guaranteed to restore that game. Save ownership includes the exact console and core build: a prior file labeled GBA cannot silently become a GB or GBC save.
 
+The DS launcher checks the cartridge header before assigning a DS save identity or replacing the current game. It refuses titles that require DSi mode or NAND installation; compatible dual-mode cartridges can still take the normal DS route. This check does not validate the entire ROM or guarantee a successful load.
+
 A passing build or a passing save test does not establish whole-app compatibility. See [scope](docs/OVERVIEW.md), [milestone evidence](docs/STATUS.md) and [upstream sources and licenses](docs/UPSTREAM_SOURCES.md).
 
 ## Build the ordinary Android app

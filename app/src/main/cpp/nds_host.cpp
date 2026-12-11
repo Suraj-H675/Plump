@@ -4,6 +4,7 @@
 #include <android/log.h>
 #include <dlfcn.h>
 #include "nds_pixels.hpp"
+#include "nds_cartridge_family.hpp"
 
 #include <algorithm>
 #include <array>
@@ -12,9 +13,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <new>
 #include <chrono>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 // Narrow Libretro ABI adapter for pinned melonDS DS; no emulation code.
@@ -453,20 +456,23 @@ Java_dev_plump_emulator_NativeDs_closeE3Dldi(JNIEnv* env, jclass) {
 #endif
 
 static jstring loadCoreLocked(JNIEnv* env, jbyteArray bytes) {
-    if (!api.handle || !bytes) return problem(env, "DS core unavailable");
-    unload();
+    if (!api.handle) return problem(env, "DS core unavailable");
+    using namespace plump::nds;
+    if (!bytes) return problem(env, refusal(CartridgeFamily::INVALID_SIZE));
     const jsize size = env->GetArrayLength(bytes);
-    if (size < 512 || size > 64 * 1024 * 1024) return problem(env, "Invalid DS cartridge size");
-#ifdef PLUMP_E4M_RUNTIME
-    try {rom.resize(size);}
-    catch(const std::bad_alloc&) {return problem(env,"Insufficient native memory for ROM input");}
-#else
-    rom.resize(size);
-#endif
-    env->GetByteArrayRegion(bytes, 0, size, reinterpret_cast<jbyte*>(rom.data()));
-    if (env->ExceptionCheck()) { rom.clear(); return nullptr; }
-    // Reset *after* validating/copying input so an invalid picker result does
-    // not needlessly cycle the core. Do not reuse the prior renderer state.
+    if (size < static_cast<jsize>(minRomBytes) || size > static_cast<jsize>(maxRomBytes))
+        return problem(env, refusal(CartridgeFamily::INVALID_SIZE));
+    std::vector<uint8_t> candidate;
+    try { candidate.resize(static_cast<size_t>(size)); }
+    catch (const std::bad_alloc&) { return problem(env, "Insufficient native memory for ROM input"); }
+    env->GetByteArrayRegion(bytes, 0, size, reinterpret_cast<jbyte*>(candidate.data()));
+    if (env->ExceptionCheck()) return nullptr;
+    // Inspect the same owned bytes that will reach retro_load_game. A refused
+    // family never unloads the current game or reinitializes its native host.
+    if (const char* reason = refusal(inspect(candidate.data(), candidate.size())))
+        return problem(env, reason);
+    unload();
+    rom = std::move(candidate);
     resetBeforeNextLoad();
     const GameInfo content{"plump-local.nds", rom.data(), rom.size(), nullptr};
     needsCoreReset = true; // A failed load may also leave partial core state.

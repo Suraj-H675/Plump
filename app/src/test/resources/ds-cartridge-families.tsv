@@ -1,0 +1,20 @@
+# Original synthetic header fields only; these are not playable ROM artifacts.
+# name bytes unit_hex flags_hex title_high_hex arm9_offset_hex game_code expected
+ordinary_ds 8192 00 00 00000000 00004000 QA01 DS
+ds_header_limit 4096 00 00 00000000 00004000 QA01 DS
+dual_cartridge 4096 02 01 00000000 00004000 QA02 DS_COMPATIBLE_TWL
+dual_unsigned_dsiware_marker 4096 02 01 00030004 00004000 QA03 DS_COMPATIBLE_TWL
+dual_encrypted_cart_other_title 4096 02 03 00030005 00004000 QA04 DS_COMPATIBLE_TWL
+dual_homebrew_no_secure_area 4096 02 03 00030004 00003ffc QA05 DS_COMPATIBLE_TWL
+dual_homebrew_placeholder 4096 02 03 00030004 00004000 #### DS_COMPATIBLE_TWL
+dual_homebrew_nonassigned_game_code 4096 02 03 00030004 00004000 qa06 DS_COMPATIBLE_TWL
+dual_nand_install 4096 02 03 00030004 00004000 QA07 DSI_NAND
+exclusive_nand_install 4096 03 03 00030004 00004000 QA08 DSI_NAND
+exclusive_homebrew 4096 03 01 00030004 00001000 #### DSI_ONLY
+exclusive_unencrypted_cart 4096 03 01 00000000 00004000 QA09 DSI_ONLY
+exclusive_short_extended_header 4095 03 00 00000000 00000000 QA10 INVALID_SIZE
+modern_unknown_unit 4096 01 00 00000000 00000000 QA11 UNKNOWN_UNIT
+modern_unknown_wider_unit 4096 04 00 00000000 00000000 QA12 UNKNOWN_UNIT
+short_ds_header 4095 00 00 00000000 00000000 QA13 INVALID_SIZE
+dual_short_extended_header 4095 02 00 00000000 00000000 QA14 INVALID_SIZE
+dual_header_limit 4096 02 00 00000000 00000000 QA15 DS_COMPATIBLE_TWL

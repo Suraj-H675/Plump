@@ -80,6 +80,10 @@ jobs:
         shell: bash
         run: ./scripts/test-mgba-handheld-route.sh
 
+      - name: Verify DS family handling before native game replacement
+        shell: bash
+        run: ./scripts/test-ds-cartridge-family.sh
+
       - name: Save public Gradle dependencies after all checks pass
         continue-on-error: true
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.gradle-modules.outputs.cache-primary-key != '' && steps.gradle-modules.outputs.cache-hit != 'true'

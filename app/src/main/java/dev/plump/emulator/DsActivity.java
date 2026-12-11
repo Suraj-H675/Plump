@@ -1512,6 +1512,11 @@ public final class DsActivity extends Activity {
     private void openRomBytes(byte[] bytes) { openRomBytes(bytes,null); }
     private void openRomBytes(byte[] bytes,E4MAdmission runtime) { openRomBytes(bytes,runtime,false); }
     private void openRomBytes(byte[] bytes,E4MAdmission runtime,boolean recoverCanonical) {
+        DsCartridgeFamily family = DsCartridgeFamily.inspect(bytes);
+        if (!family.permitsDsRoute()) {
+            message(family.refusal());
+            return;
+        }
         String identity = identity(bytes);
         if(BuildConfig.E4M_RUNTIME && (runtime==null || !identity.equals(runtime.sha))) {
             message("Runtime ROM admission missing or mismatched");return;
