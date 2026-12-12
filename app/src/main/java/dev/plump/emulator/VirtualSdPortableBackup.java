@@ -132,7 +132,8 @@ final class VirtualSdPortableBackup {
                     StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
                 byte[] bytes = new byte[CHUNK];
                 for (int n; (n = provider.read(bytes)) != -1;) {
-                    if (n == 0) continue;
+                    if (n <= 0 || n > bytes.length)
+                        throw new IOException("Portable provider stream made no valid progress");
                     zipBytes += n;
                     if (zipBytes > MAX_ZIP) throw new IOException("Portable ZIP exceeds bounded size");
                     fault.hit("DURING_PROVIDER_COPY");

@@ -124,6 +124,42 @@ public final class VirtualSdPortableBackupTest {
         assertEquals(advanced.id, canonical.currentForWrite().id);
     }
 
+    @Test public void malformedProviderReadCountCannotSpinOrReplaceExistingPortableData() throws Exception {
+        Path root = temp.newFolder().toPath();
+        byte[] archive = validPortable(root);
+        Path exportRoot = root.resolve("destination/exports");
+        VirtualSdBackupStore destination = backups(exportRoot);
+        var imported = VirtualSdPortableBackup.receive(new ByteArrayInputStream(archive),
+                destination, ID, root.resolve("fresh-scratch"), true, VirtualSdPortableBackup.NO_FAULT);
+        Path committed = imported.snapshot.directory;
+        byte[] metadata = Files.readAllBytes(committed.resolve(VirtualSdPortableBackup.MANIFEST));
+        String imageSha = hash(imported.snapshot.image);
+
+        for (int invalid : new int[]{0, -2, 64 * 1024 + 1}) {
+            AtomicInteger badCalls = new AtomicInteger();
+            var provider = new ByteArrayInputStream(archive) {
+                @Override public int read(byte[] bytes, int offset, int requested) {
+                    int count = super.read(bytes, offset, requested);
+                    if (count != -1) return count;
+                    if (badCalls.incrementAndGet() != 1)
+                        fail("Provider must not be polled again after malformed count " + invalid);
+                    return invalid;
+                }
+            };
+            Path scratch = root.resolve("malformed-" + invalid);
+            IOException rejected = assertThrows(IOException.class, () ->
+                    VirtualSdPortableBackup.receive(provider, destination, ID, scratch, true,
+                            VirtualSdPortableBackup.NO_FAULT));
+            assertTrue(rejected.getMessage().contains("no valid progress"));
+            assertEquals(1, badCalls.get());
+            assertEquals(0, stagedBackupCount(exportRoot));
+            assertEquals(1, committedBackupCount(exportRoot));
+            assertArrayEquals(metadata, Files.readAllBytes(committed.resolve(VirtualSdPortableBackup.MANIFEST)));
+            assertEquals(imageSha, hash(imported.snapshot.image));
+            try (var files = Files.list(scratch)) { assertEquals(0, files.count()); }
+        }
+    }
+
     @Test public void corruptTruncatedAndUnknownZipEntriesNeverBecomeImportAuthority() throws Exception {
         Path root = temp.newFolder().toPath();
         byte[] good = validPortable(root);
