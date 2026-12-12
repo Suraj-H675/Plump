@@ -674,6 +674,27 @@ public final class ActiveTimelineStoreTest {
         assertEquals(2,canonical.load(ROM).generation);
     }
 
+    @Test public void unchangedBytesMustNotPreventRepairingTheNativeHistoryReceipt() throws Exception {
+        for (boolean damaged : new boolean[]{false, true}) {
+            Path root = temporary.newFolder().toPath();
+            GameSaveStore canonical = saves(root.resolve("canonical"));
+            HistoricalBranchStore branches = branches(root.resolve("branches"));
+            ActiveTimelineStore store = timelines(root.resolve("timelines"));
+            assertTrue(coldWithInventory(store, ID, canonical, branches, root).mayLoad());
+            canonical.write(ROM, NATIVE);
+            assertTrue(store.recordDurableSave(ID, null, canonical, NATIVE).committed);
+            Path receipt = canonical.storageDirectory().toPath().resolve(ROM + ".history");
+            if (damaged) Files.write(receipt, new byte[]{0});
+            else Files.delete(receipt);
+
+            assertFalse(store.matchesVerifiedNative(ID, null, canonical, NATIVE));
+            canonical.write(ROM, NATIVE);
+            assertTrue(store.recordDurableSave(ID, null, canonical, NATIVE).committed);
+            assertTrue(store.matchesVerifiedNative(ID, null, canonical, NATIVE));
+            assertEquals(2, canonical.snapshotForPromotion(ROM).generation);
+        }
+    }
+
     @Test public void legacyV1CanonicalSaveWithoutBranchEvidenceGetsVerifiedSelector() throws Exception {
         Path root = temporary.newFolder().toPath();
         GameSaveStore canonical = saves(root.resolve("canonical"));

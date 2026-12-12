@@ -332,11 +332,11 @@ public final class GameSaveStore {
         }
     }
 
-    private boolean hasValidHistoryReceipt(String gameId) {
+    boolean hasValidHistoryReceipt(String gameId) {
+        validateGameId(gameId);
         File receipt = historyReceipt(gameId);
-        if (!receipt.isFile() || receipt.length() != HISTORY_LENGTH) return false;
         try {
-            byte[] bytes = Files.readAllBytes(receipt.toPath());
+            byte[] bytes = readNoFollow(receipt.toPath(), HISTORY_LENGTH);
             if (bytes.length != HISTORY_LENGTH) return false;
             ByteBuffer input = ByteBuffer.wrap(bytes);
             if (input.getInt() != HISTORY_MAGIC || input.getInt() != HISTORY_FORMAT) return false;

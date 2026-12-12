@@ -487,7 +487,8 @@ final class ActiveTimelineStore {
         requireTimeline(current,branchId);
         GameSaveStore.Recovery durable=requireNative(target,identity,current.nativeGeneration,current.nativeSha256);
         return current.nativeGeneration>0 && durable.bytes!=null && candidate!=null &&
-                MessageDigest.isEqual(durable.bytes,candidate);
+                MessageDigest.isEqual(durable.bytes,candidate) &&
+                target.hasValidHistoryReceipt(identity.romSha256);
     }
 
     /** Called after every durable PLSV write; publishes and verifies the new selector generation. */

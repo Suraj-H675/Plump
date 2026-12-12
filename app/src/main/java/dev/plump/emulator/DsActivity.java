@@ -2487,20 +2487,26 @@ public final class DsActivity extends Activity {
                 throw new IOException("Active timeline identity is unavailable; cartridge save blocked");
             String branchId = activeBranch == null ? null : activeBranch.id;
             long verifyStart=System.nanoTime();
-            timelineStore.assertWritable(activeIdentity, branchId, destination);
-            long extractStart=System.nanoTime();
             int size = NativeDs.saveSize();
-            if (size == 0) return true; // Homebrew virtual SD files are NOT cartridge SRAM.
+            if (size == 0) {
+                // Homebrew virtual SD files are NOT cartridge SRAM.
+                timelineStore.assertWritable(activeIdentity, branchId, destination);
+                return true;
+            }
             if (size < 0 || size > 1024 * 1024)
                 throw new IOException("Unsupported DS SRAM size " + size + "; existing progress not flushed");
             byte[] data = NativeDs.snapshot();
             if (data == null || data.length != size)
                 throw new IOException("DS cartridge SRAM returned no complete snapshot");
-            if(BuildConfig.E4M_RUNTIME)E4JourneyEvidence.record(this,"E4R_NATIVE_SAVE assertUs="+((extractStart-verifyStart)/1000)+
-                    " extractUs="+((System.nanoTime()-extractStart)/1000));
+            long extractEnd = System.nanoTime();
+            // This verifies the committed owner before either reusing or writing the journal.
+            // Do not let an idle flush replace the last different, older generation.
+            boolean unchanged = timelineStore.matchesVerifiedNative(activeIdentity, branchId, destination, data);
+            if(BuildConfig.E4M_RUNTIME)E4JourneyEvidence.record(this,"E4R_NATIVE_SAVE assertUs="+((System.nanoTime()-extractEnd)/1000)+
+                    " extractUs="+((extractEnd-verifyStart)/1000));
             long saveStart=BuildConfig.E4M_RUNTIME?android.os.SystemClock.elapsedRealtime():0;
-            if(BuildConfig.E4M_RUNTIME && timelineStore.matchesVerifiedNative(activeIdentity,branchId,destination,data)) {
-                E4JourneyEvidence.record(this,"E4M_CARTRIDGE_UNCHANGED rom="+gameId+" sha256="+ActiveTimelineStore.sha256(data)+
+            if (unchanged) {
+                if (BuildConfig.E4M_RUNTIME) E4JourneyEvidence.record(this,"E4M_CARTRIDGE_UNCHANGED rom="+gameId+" sha256="+ActiveTimelineStore.sha256(data)+
                         " branch="+(branchId==null?"canonical":branchId)+" ms="+(android.os.SystemClock.elapsedRealtime()-saveStart));
                 return true;
             }
