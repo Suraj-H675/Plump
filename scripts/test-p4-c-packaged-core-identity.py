@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify exact APK-packaged emulator ELF digests against Android runtime pins.
+"""Verify production APK inputs, native runtime pins and offline package limits.
 
 Run after :app:assembleProductionDebug and :app:assembleProductionRelease.
 Never installs an APK or reads phone data.
@@ -161,6 +161,8 @@ def verify_apk(apk, variant, source, negative_test, scratch, classpath, aapt, st
         raise VerificationError(f"{variant}: APK does not declare the production application and launcher")
     manifest = subprocess.check_output([str(aapt), "dump", "xmltree", str(apk), "AndroidManifest.xml"],
                                        text=True)
+    if re.search(r"^[ \t]*E:[ \t]+(?:uses-permission[\w-]*|instrumentation)\b", manifest, re.MULTILINE):
+        raise VerificationError(f"{variant}: offline production manifest requests permissions or instrumentation")
     debuggable = bool(re.search(r'android:debuggable\(.*0xffffffff', manifest))
     extracts_libs = bool(re.search(r'android:extractNativeLibs\(.*0xffffffff', manifest))
     if debuggable != (variant == "debug"):
@@ -171,6 +173,9 @@ def verify_apk(apk, variant, source, negative_test, scratch, classpath, aapt, st
 
     with zipfile.ZipFile(apk) as archive:
         payloads = native_payloads(archive, variant, stripped_dir)
+        if any(name.startswith("assets/") or re.match(r"^res/raw(?:-[^/]+)?/", name)
+               for name in archive.namelist()):
+            raise VerificationError(f"{variant}: unexpected production payload in assets or raw resources")
         for core, filename, key in CORES:
             packed = payloads[filename]
             runtime = pin(source, f"{key}_{variant.upper()}_PACKAGED_SHA256")
@@ -199,6 +204,12 @@ def verify_apk(apk, variant, source, negative_test, scratch, classpath, aapt, st
                 else:
                     raise VerificationError("An altered packaged mGBA binary was incorrectly accepted")
                 java_probe(classpath, changed_copy, "mgba-libretro", variant, "reject")
+
+    # The ZIP entry paths may have been shortened by the resource optimizer.
+    resources = subprocess.check_output([str(aapt), "dump", "resources", str(apk)], text=True)
+    if re.search(r"\bresource\s+0x[0-9a-fA-F]+\s+[^\s:]+:raw/", resources):
+        raise VerificationError(f"{variant}: unexpected production payload in the compiled raw resource table")
+    print(f"PASS {variant} offline manifest and payload limits")
 
 
 def main():

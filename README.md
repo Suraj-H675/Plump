@@ -45,7 +45,9 @@ This development build introduces a separate, app-private library for newly crea
 
 **Do not install this build as an upgrade over an existing library.** An older install without the new library marker is refused even when the prior save folder is empty. There is no supported in-place migration in this build. Retain the older build and a verified, separate copy of your saves; do not uninstall, clear app data or replace the only copy to get around the warning. A marker is not evidence that an individual save or machine state is compatible.
 
-The build checks pinned native source and binary identities. If a check fails, retain the actual and expected digests and stop. Do not update a pin merely to make the build pass. Rebuilding a core can change its ability to read machine states: neither a familiar filename nor a matching version number proves compatibility. Old and ambiguous saves must remain intact; an unverified transfer of ownership is never recovery.
+The production APK check rejects Android permissions, instrumentation, and bundled assets or raw resources. Development fixtures do not belong in the release package.
+
+The build also checks pinned native source and binary identities. If an identity check fails, retain the actual and expected digests and stop. Do not update a pin merely to make the build pass. Rebuilding a core can change its ability to read machine states: neither a familiar filename nor a matching version number proves compatibility. Old and ambiguous saves must remain intact; an unverified transfer of ownership is never recovery.
 
 ## Development evidence
 

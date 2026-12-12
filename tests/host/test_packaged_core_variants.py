@@ -221,18 +221,58 @@ class ProductionVariants(unittest.TestCase):
                     archive.writestr("lib/arm64-v8a/" + filename, packed)
                     pins.extend((f'static final String {prefix}_UNSTRIPPED_INPUT_SHA256 = "{verifier.sha256(raw)}";',
                                  f'static final String {prefix}_{kind.upper()}_PACKAGED_SHA256 = "{verifier.sha256(packed)}";'))
+            resources = "  resource 0x7f010000 dev.plump.emulator:xml/backup_exclusions: t=0x03\n"
             with self.subTest(kind=kind), patch.object(verifier, "REPO", self.root), \
-                    patch.object(verifier.subprocess, "check_output", side_effect=[badging, manifest]), \
+                    patch.object(verifier.subprocess, "check_output", side_effect=[badging, manifest, resources]), \
                     patch.object(verifier, "java_probe") as java:
                 verifier.verify_apk(apk, kind, "\n".join(pins), True, self.root, str(classes), "aapt", stripped)
                 self.assertEqual([c.args[-1] for c in java.call_args_list], ["accept", "reject", "reject", "accept"])
                 self.assertTrue(all(c.args[0] == str(classes) and c.args[3] == kind for c in java.call_args_list))
+            # AAPT can shorten a raw file path, but the compiled type cannot be hidden by a name.
+            raw_table = "  resource 0x7f020000 dev.plump.emulator:raw/test_fixture: t=0x03\n"
+            with ZipFile(apk, "a") as archive:
+                archive.writestr("res/sZ.bin", b"fixture marker")
+            with patch.object(verifier, "REPO", self.root), \
+                    patch.object(verifier.subprocess, "check_output", side_effect=[badging, manifest, raw_table]), \
+                    patch.object(verifier, "java_probe"), \
+                    self.assertRaisesRegex(verifier.VerificationError, "compiled raw resource table"):
+                verifier.verify_apk(apk, kind, "\n".join(pins), False, self.root, str(classes), "aapt", stripped)
+
             (stripped / "libmgba_libretro.so").write_bytes(b"not-this-variant")
             with patch.object(verifier, "REPO", self.root), \
                     patch.object(verifier.subprocess, "check_output", side_effect=[badging, manifest]), \
                     patch.object(verifier, "java_probe"):
                 with self.assertRaisesRegex(verifier.VerificationError, "Gradle stripped ELF"):
                     verifier.verify_apk(apk, kind, "\n".join(pins), False, self.root, str(classes), "aapt", stripped)
+
+    def test_production_rejects_runtime_permissions_and_instrumentation(self):
+        apk, _, stripped = self.outputs()
+        badging = "package: name='dev.plump.emulator'\nlaunchable-activity: name='dev.plump.emulator.MainActivity'\n"
+        attributes = ("A: android:extractNativeLibs(0x010104ea)=(type 0x12)0xffffffff\n"
+                      "A: android:debuggable(0x0101000f)=(type 0x12)0xffffffff")
+        for element in ("uses-permission", "uses-permission-sdk-23", "instrumentation"):
+            with self.subTest(element=element), \
+                    patch.object(verifier.subprocess, "check_output", side_effect=[
+                        badging, f"  E: manifest (line=1)\n    E: {element} (line=2)\n" + attributes]), \
+                    self.assertRaisesRegex(verifier.VerificationError, "offline production manifest"):
+                verifier.verify_apk(apk, "debug", "", False, self.root, "", "aapt", stripped)
+
+    def test_production_rejects_packaged_asset_and_raw_payloads(self):
+        apk, _, stripped = self.outputs()
+        badging = "package: name='dev.plump.emulator'\nlaunchable-activity: name='dev.plump.emulator.MainActivity'\n"
+        manifest = ("A: android:extractNativeLibs(0x010104ea)=(type 0x12)0xffffffff\n"
+                    "A: android:debuggable(0x0101000f)=(type 0x12)0xffffffff")
+        with ZipFile(apk, "r") as archive:
+            native = [(name, archive.read(name)) for name in archive.namelist()]
+        for filename in ("assets/private/fixture", "res/raw/test_fixture.bin", "res/raw-en/test_fixture.bin"):
+            with self.subTest(filename=filename):
+                with ZipFile(apk, "w") as archive:
+                    for name, data in native:
+                        archive.writestr(name, data)
+                    archive.writestr(filename, b"fixture marker")
+                with patch.object(verifier.subprocess, "check_output", side_effect=[badging, manifest]), \
+                        self.assertRaisesRegex(verifier.VerificationError, "production payload"):
+                    verifier.verify_apk(apk, "debug", "", False, self.root, "", "aapt", stripped)
 
     def test_renamed_fixture_archive_rejected_by_compiled_manifest(self):
         apk, _, stripped = self.outputs()
