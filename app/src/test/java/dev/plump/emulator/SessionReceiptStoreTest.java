@@ -141,6 +141,60 @@ public final class SessionReceiptStoreTest {
         assertTrue(read.corrupt);
     }
 
+
+    static byte[][] installSameGenerationPair(Path root, Path donor,
+            SessionReceiptStore.Console console, String gameId,
+            SessionReceiptStore.State first, SessionReceiptStore.State second) throws IOException {
+        var left = new SessionReceiptStore(root);
+        var right = new SessionReceiptStore(donor);
+        left.publish(console, gameId, first);
+        right.publish(console, gameId, second);
+        String prefix = console.storageName() + "-" + gameId;
+        Files.copy(donor.resolve(prefix + ".0"), root.resolve(prefix + ".1"));
+        return new byte[][] {Files.readAllBytes(root.resolve(prefix + ".0")),
+                Files.readAllBytes(root.resolve(prefix + ".1"))};
+    }
+
+    @Test public void conflictingGenerationPreservesBothReceiptsBeforeAnyPublication() throws Exception {
+        for (SessionReceiptStore.Console console : SessionReceiptStore.Console.values()) {
+            for (boolean reversed : new boolean[]{false, true}) {
+                Path root = temporary.newFolder().toPath();
+                var first = reversed ? SessionReceiptStore.State.RUNNING : SessionReceiptStore.State.CLOSED;
+                var second = reversed ? SessionReceiptStore.State.CLOSED : SessionReceiptStore.State.RUNNING;
+                byte[][] orig = installSameGenerationPair(root, temporary.newFolder().toPath(),
+                        console, GAME_A, first, second);
+                String prefix = console.storageName() + "-" + GAME_A;
+                assertEquals(SessionReceiptStore.State.UNKNOWN,
+                        new SessionReceiptStore(root).read(console, GAME_A).state);
+                for (SessionReceiptStore.State proposed : new SessionReceiptStore.State[]{
+                        SessionReceiptStore.State.PAUSED, SessionReceiptStore.State.RUNNING,
+                        SessionReceiptStore.State.CLOSED}) {
+                    var retry = new SessionReceiptStore(root, point -> fail("No publication for " + point));
+                    assertThrows(IOException.class, () -> retry.publish(console, GAME_A, proposed));
+                    var read = new SessionReceiptStore(root).read(console, GAME_A);
+                    assertTrue(read.corrupt);
+                    assertEquals(SessionReceiptStore.State.UNKNOWN, read.state);
+                    assertNull(read.receipt);
+                    assertArrayEquals(orig[0], Files.readAllBytes(root.resolve(prefix + ".0")));
+                    assertArrayEquals(orig[1], Files.readAllBytes(root.resolve(prefix + ".1")));
+                    try (var paths = Files.list(root)) { assertEquals(2, paths.count()); }
+                }
+            }
+        }
+    }
+
+    @Test public void agreedGenerationCanAdvanceWithoutRepair() throws Exception {
+        Path root = temporary.newFolder().toPath();
+        var console = SessionReceiptStore.Console.DS;
+        var paused = SessionReceiptStore.State.PAUSED;
+        byte[][] orig = installSameGenerationPair(root, temporary.newFolder().toPath(),
+                console, GAME_A, paused, paused);
+        var store = new SessionReceiptStore(root);
+        assertEquals(paused, store.read(console, GAME_A).state);
+        assertEquals(2, store.publish(console, GAME_A, SessionReceiptStore.State.RUNNING).receipt.generation);
+        assertArrayEquals(orig[1], Files.readAllBytes(root.resolve("ds-" + GAME_A + ".1")));
+    }
+
     private static long generation(Path path) {
         try {
             String[] fields = new String(Files.readAllBytes(path), java.nio.charset.StandardCharsets.UTF_8).split("\\|");

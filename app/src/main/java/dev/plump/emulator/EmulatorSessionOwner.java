@@ -484,6 +484,8 @@ final class EmulatorSessionOwner {
             if (entry.failedLoadCleanup || entry.failedShutdown)
                 return new OpenResult(false, "A native core transition remains unresolved", null);
             SessionReceiptStore.ReadResult prior = readReceipt(storageConsole, gameId);
+            if (prior.conflictingGeneration)
+                return new OpenResult(false, "Conflicting session receipts. Both copies were preserved.", prior);
             synchronized (this) {
                 if (exclusiveConsole != null && exclusiveConsole != token.console)
                     return new OpenResult(false, "Another console has an unresolved session", prior);

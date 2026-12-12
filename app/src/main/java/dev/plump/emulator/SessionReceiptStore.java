@@ -73,11 +73,17 @@ final class SessionReceiptStore {
         final State state;
         final Receipt receipt;
         final boolean corrupt;
+        final boolean conflictingGeneration;
 
         ReadResult(State state, Receipt receipt, boolean corrupt) {
+            this(state, receipt, corrupt, false);
+        }
+
+        private ReadResult(State state, Receipt receipt, boolean corrupt, boolean conflictingGeneration) {
             this.state = state;
             this.receipt = receipt;
             this.corrupt = corrupt;
+            this.conflictingGeneration = conflictingGeneration;
         }
     }
 
@@ -158,12 +164,14 @@ final class SessionReceiptStore {
         }
         if (valid.isEmpty()) return new ReadResult(State.UNKNOWN, null, corrupt);
         valid.sort(Comparator.comparingLong(slot -> slot.receipt.generation));
-        if (valid.size() == 2 && valid.get(0).receipt.generation == valid.get(1).receipt.generation &&
-                valid.get(0).receipt.state != valid.get(1).receipt.state) {
-            return new ReadResult(State.UNKNOWN, null, true);
-        }
+        if (hasConflictingGeneration(valid)) return new ReadResult(State.UNKNOWN, null, true, true);
         Receipt newest = valid.get(valid.size() - 1).receipt;
         return new ReadResult(newest.state, newest, corrupt);
+    }
+
+    private static boolean hasConflictingGeneration(List<Slot> valid) {
+        return valid.size() == 2 && valid.get(0).receipt.generation == valid.get(1).receipt.generation &&
+                valid.get(0).receipt.state != valid.get(1).receipt.state;
     }
 
     synchronized ReadResult publish(Console console, String gameId, State state) throws IOException {
@@ -196,6 +204,8 @@ final class SessionReceiptStore {
                 // The other generation remains the recovery source.
             }
         }
+        if (hasConflictingGeneration(valid))
+            throw new IOException("Conflicting session receipts at the same generation. Both copies were preserved.");
         int targetIndex;
         long generation;
         if (valid.isEmpty()) {

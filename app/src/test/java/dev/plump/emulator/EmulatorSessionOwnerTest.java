@@ -645,6 +645,37 @@ public final class EmulatorSessionOwnerTest {
         assertEquals(0, gba.unloads.get());
     }
 
+
+    @Test public void conflictingIncomingReceiptsCannotLoadOrDisplaceARunningGame() throws Exception {
+        for (boolean alreadyRunning : new boolean[] {false, true}) {
+            Path root = temporary.newFolder().toPath();
+            var space = SessionReceiptStore.Console.DS;
+            byte[][] orig = SessionReceiptStoreTest.installSameGenerationPair(root,
+                    temporary.newFolder().toPath(), space, GAME_B,
+                    SessionReceiptStore.State.RUNNING, SessionReceiptStore.State.CLOSED);
+            var owner = new EmulatorSessionOwner();
+            var host = new FakeHost();
+            var token = attach(owner, root, EmulatorSessionOwner.Console.DS, host);
+            assertTrue(owner.initialize(token));
+            if (alreadyRunning) {
+                assertTrue(open(owner, token, GAME_A).opened);
+                assertTrue(owner.resume(token));
+            }
+            var refused = owner.open(token, GAME_B, new EmulatorSessionOwner.GameLoader() {
+                @Override public String replacementBlocker() { fail("conflict is known before preflight"); return null; }
+                @Override public String loadAndRestore() { fail("unresolved receipt cannot load a core"); return null; }
+                @Override public void discardFailedLoad() { fail("no native replacement was attempted"); }
+            });
+            assertFalse(refused.opened);
+            assertEquals(0, host.stops.get());
+            assertEquals(0, host.unloads.get());
+            assertEquals(alreadyRunning, owner.isCurrentRun(token, host.lastRunToken));
+            assertArrayEquals(orig[0], Files.readAllBytes(root.resolve("ds-" + GAME_B + ".0")));
+            assertArrayEquals(orig[1], Files.readAllBytes(root.resolve("ds-" + GAME_B + ".1")));
+            assertTrue(owner.closeHost(token));
+        }
+    }
+
     @Test public void failedNativeUnloadCannotBeRecordedAsCleanShutdown() throws Exception {
         Path root = temporary.newFolder().toPath();
         EmulatorSessionOwner owner = new EmulatorSessionOwner();
