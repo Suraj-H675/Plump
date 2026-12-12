@@ -100,6 +100,37 @@ public final class SessionReceiptStoreTest {
         }
     }
 
+    @Test public void aReservedTemporaryNameDoesNotDeleteAnotherWritersEvidence() throws Exception {
+        Path root = temporary.newFolder().toPath();
+        var console = SessionReceiptStore.Console.DS;
+        String prefix = "ds-" + GAME_A + ".0.tmp-";
+        AtomicReference<String> suffix = new AtomicReference<>();
+        var interrupted = new SessionReceiptStore(root, point -> {
+            if (point != SessionReceiptStore.Failpoint.DURING_TEMP_WRITE) return;
+            try (var files = Files.list(root)) {
+                String name = files.findFirst().orElseThrow().getFileName().toString();
+                assertTrue(name.startsWith(prefix));
+                suffix.set(name.substring(prefix.length()));
+            }
+            throw new IOException("injected failure after own reservation");
+        });
+        assertThrows(IOException.class, () -> interrupted.publish(console, GAME_A, SessionReceiptStore.State.PAUSED));
+        assertNotNull(suffix.get());
+        assertFalse(Files.exists(root.resolve(prefix + suffix.get())));
+        Path prior = root.resolve(prefix + Long.toUnsignedString(Long.parseUnsignedLong(suffix.get()) + 1));
+        byte[] evidence = new byte[] {8, 7, 9, 2};
+        Files.write(prior, evidence);
+
+        var retry = new SessionReceiptStore(root);
+        var result = retry.publish(console, GAME_A, SessionReceiptStore.State.PAUSED);
+        assertEquals(1, result.receipt.generation);
+        assertEquals(SessionReceiptStore.State.PAUSED, new SessionReceiptStore(root).read(console, GAME_A).state);
+        assertArrayEquals(evidence, Files.readAllBytes(prior));
+        try (var files = Files.list(root)) { assertEquals(2, files.count()); }
+        assertThrows(IOException.class, () -> retry.requireNoHistoryForBootstrap(console, GAME_A));
+        retry.requireNoHistoryForBootstrap(console, GAME_B);
+    }
+
     @Test public void diskFullAndIoFailuresAreSurfaced() throws Exception {
         Path root = temporary.newFolder().toPath();
         SessionReceiptStore baseline = new SessionReceiptStore(root);

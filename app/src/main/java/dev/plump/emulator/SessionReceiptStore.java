@@ -5,6 +5,7 @@ import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
@@ -53,6 +54,7 @@ final class SessionReceiptStore {
     private static final String MAGIC = "PLUMP_SESSION_RECEIPT";
     private static final int VERSION = 1;
     private static final long MAX_RECORD_BYTES = 512;
+    private static final int MAX_TEMP_ATTEMPTS = 64;
     private static final AtomicLong TEMP_SEQUENCE = new AtomicLong();
 
     static final class Receipt {
@@ -228,13 +230,24 @@ final class SessionReceiptStore {
 
         byte[] bytes = encode(new Receipt(console, gameId, state, generation));
         Path target = slotPath(console, gameId, targetIndex);
-        Path temporary = directory.resolve(target.getFileName() + ".tmp-" +
-                Long.toUnsignedString(TEMP_SEQUENCE.incrementAndGet()));
+        Path temporary = null;
         boolean moved = false;
         try {
             faults.hit(Failpoint.BEFORE_TEMP_WRITE);
-            try (FileChannel file = FileChannel.open(temporary,
-                    StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
+            FileChannel reserved = null;
+            for (int attempt = 0; attempt < MAX_TEMP_ATTEMPTS; attempt++) {
+                Path name = directory.resolve(target.getFileName() + ".tmp-" +
+                        Long.toUnsignedString(TEMP_SEQUENCE.incrementAndGet()));
+                try {
+                    reserved = FileChannel.open(name, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
+                    temporary = name; // Cleanup is allowed only after our exclusive create.
+                    break;
+                } catch (FileAlreadyExistsException occupied) {
+                    // A previous process may have died mid-write. Keep its evidence.
+                }
+            }
+            if (reserved == null) throw new IOException("Too many pending session receipts; none was overwritten.");
+            try (FileChannel file = reserved) {
                 ByteBuffer buffer = ByteBuffer.wrap(bytes);
                 buffer.limit(Math.max(1, buffer.capacity() / 2));
                 while (buffer.hasRemaining()) file.write(buffer);
@@ -260,7 +273,7 @@ final class SessionReceiptStore {
             faults.hit(Failpoint.AFTER_DIRECTORY_FSYNC);
             return new ReadResult(state, new Receipt(console, gameId, state, generation), false);
         } finally {
-            if (!moved) Files.deleteIfExists(temporary);
+            if (!moved && temporary != null) Files.deleteIfExists(temporary);
         }
     }
 
