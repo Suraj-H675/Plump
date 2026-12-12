@@ -41,7 +41,6 @@ public final class DsActivity extends Activity {
     private static final int REQUEST_ROM = 63;
     private static final int REQUEST_SAF_EXPORT = 64;
     private static final int REQUEST_SAF_IMPORT = 65;
-    private static final int MAX_ROM = 64 * 1024 * 1024;
     private final AtomicBoolean running = new AtomicBoolean();
     private final AtomicInteger audioUnderruns = new AtomicInteger();
     private final EmulatorSessionOwner sessionOwner = EmulatorSessionOwner.process();
@@ -855,13 +854,16 @@ public final class DsActivity extends Activity {
     private void openRom() {
         if (!coreReady) { message("DS core is not initialized"); return; }
         Intent picker = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        picker.putExtra(Intent.EXTRA_LOCAL_ONLY, true);
         picker.addCategory(Intent.CATEGORY_OPENABLE);
         picker.setType("*/*");
         picker.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
         if(BuildConfig.E4M_RUNTIME)runtimePicker=true;
-        try {startActivityForResult(picker, REQUEST_ROM);}
-        catch(android.content.ActivityNotFoundException failure) {
-            runtimePicker=false;message("No document picker available");
+        try {
+            startActivityForResult(picker, REQUEST_ROM);
+        } catch (android.content.ActivityNotFoundException | SecurityException unavailable) {
+            runtimePicker = false;
+            message("No document picker available");
         }
     }
 
@@ -913,8 +915,13 @@ public final class DsActivity extends Activity {
         }
         if (request != REQUEST_ROM || result != RESULT_OK || data == null || data.getData() == null || !coreReady) return;
         byte[] bytes;
-        try { bytes = readRom(data.getData()); }
-        catch (IOException failure) { message("Cannot read DS file: " + failure.getMessage()); return; }
+        try {
+            bytes = RuntimeRomReader.readSelected(RuntimeRomReader.Cartridge.DS,
+                    () -> getContentResolver().openInputStream(data.getData()));
+        } catch (IOException failure) {
+            message(failure.getMessage());
+            return;
+        }
         openRomBytes(bytes);
     }
 
@@ -1973,21 +1980,6 @@ public final class DsActivity extends Activity {
             super(message, cause);
             this.outcome = outcome;
             this.cleanupResolved = cleanupResolved;
-        }
-    }
-
-    private byte[] readRom(Uri file) throws IOException {
-        try (InputStream stream = getContentResolver().openInputStream(file)) {
-            if (stream == null) throw new IOException("No document stream");
-            ByteArrayOutputStream output = new ByteArrayOutputStream();
-            byte[] buffer = new byte[16384];
-            int length;
-            while ((length = stream.read(buffer)) != -1) {
-                if (output.size() > MAX_ROM - length) throw new IOException("Test ROM exceeds 64 MiB");
-                output.write(buffer, 0, length);
-            }
-            if (output.size() < 512) throw new IOException("Incomplete DS cartridge");
-            return output.toByteArray();
         }
     }
 

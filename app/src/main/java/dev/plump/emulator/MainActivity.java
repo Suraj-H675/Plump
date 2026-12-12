@@ -7,7 +7,6 @@ import android.media.AudioAttributes;
 import android.media.AudioFormat;
 import android.media.AudioManager;
 import android.media.AudioTrack;
-import android.net.Uri;
 import android.os.Bundle;
 import android.os.SystemClock;
 import android.system.Os;
@@ -20,11 +19,9 @@ import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
-import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileDescriptor;
 import java.io.IOException;
-import java.io.InputStream;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.Arrays;
@@ -34,7 +31,6 @@ import java.util.concurrent.locks.LockSupport;
 /** P2-only single-screen native emulator host; library/visual polish belongs to later gates. */
 public final class MainActivity extends Activity {
     private static final int PICK_ROM = 42;
-    private static final int MAX_ROM = 32 * 1024 * 1024;
     private final AtomicBoolean running = new AtomicBoolean(false);
     private final EmulatorSessionOwner sessionOwner = EmulatorSessionOwner.process();
     private EmulatorSessionOwner.HostToken hostToken;
@@ -279,10 +275,15 @@ public final class MainActivity extends Activity {
     private void openRom() {
         if (!nativeReady) { message("Core or save storage not available"); return; }
         Intent picker = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        picker.putExtra(Intent.EXTRA_LOCAL_ONLY, true);
         picker.addCategory(Intent.CATEGORY_OPENABLE);
         picker.setType("*/*");
         picker.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-        startActivityForResult(picker, PICK_ROM);
+        try {
+            startActivityForResult(picker, PICK_ROM);
+        } catch (android.content.ActivityNotFoundException | SecurityException unavailable) {
+            message("No document picker available");
+        }
     }
 
     @Override protected void onActivityResult(int request, int result, Intent data) {
@@ -291,9 +292,10 @@ public final class MainActivity extends Activity {
         if (!nativeReady) return;
         byte[] rom;
         try {
-            rom = readLocalRom(data.getData());
+            rom = RuntimeRomReader.readSelected(RuntimeRomReader.Cartridge.GAME_BOY,
+                    () -> getContentResolver().openInputStream(data.getData()));
         } catch (IOException exception) {
-            message("Could not read ROM: " + exception.getMessage());
+            message(exception.getMessage());
             return;
         }
         int nativeFormat = NativeCore.classifyRom(rom);
@@ -407,22 +409,6 @@ public final class MainActivity extends Activity {
         message(ready);
         if (activityResumed && !sessionOwner.resume(hostToken))
             message(cartridge.name() + " loaded, but run start is blocked by an unresolved session transition");
-    }
-
-    private byte[] readLocalRom(Uri uri) throws IOException {
-        try (InputStream input = getContentResolver().openInputStream(uri)) {
-            if (input == null) throw new IOException("Storage provider returned no stream");
-            ByteArrayOutputStream bytes = new ByteArrayOutputStream();
-            byte[] buffer = new byte[8192];
-            int total = 0, n;
-            while ((n = input.read(buffer)) != -1) {
-                total += n;
-                if (total > MAX_ROM) throw new IOException("ROM larger than 32 MiB");
-                bytes.write(buffer, 0, n);
-            }
-            if (total < 192) throw new IOException("File is too short for a supported Game Boy cartridge");
-            return bytes.toByteArray();
-        }
     }
 
     private static String contentSha256(byte[] rom) {
