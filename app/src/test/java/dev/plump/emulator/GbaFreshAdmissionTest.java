@@ -49,6 +49,70 @@ public final class GbaFreshAdmissionTest {
         }
     }
 
+    @Test public void idleFlushesPreserveTheLastDistinctBatteryAcrossRestarts() throws Exception {
+        for (String system : new String[]{"gba", "gb", "gbc"}) {
+            var id = game(system, A, REBUILT);
+            Fixture f = new Fixture(temporary.newFolder().toPath());
+            assertTrue(f.cold(id).mayLoad());
+            byte[] latest = {9, 2, 6, 6};
+            f.timelines.flushNativeIfChanged(id, null, f.battery, BATTERY);
+            f.timelines.flushNativeIfChanged(id, null, f.battery, latest);
+            Fixture reopened = new Fixture(f.root);
+            assertArrayEquals(latest, reopened.cold(id).nativeSave);
+            var before = contents(f.root);
+            for (int tick = 0; tick < 3; tick++)
+                reopened.timelines.flushNativeIfChanged(id, null, reopened.battery, latest.clone());
+            assertEquals(before, contents(f.root));
+            assertEquals(2, reopened.battery.load(A).generation);
+
+            // Damage the latest generation. The old one remains available as evidence,
+            // but neither that fallback nor the live snapshot authorizes a new write.
+            Files.write(f.root.resolve("native-saves/" + A + ".0.sav"), new byte[]{0});
+            assertArrayEquals(BATTERY, reopened.battery.load(A).bytes);
+            var damaged = contents(f.root);
+            assertThrows(IOException.class, () ->
+                    reopened.timelines.flushNativeIfChanged(id, null, reopened.battery, latest));
+            assertEquals(damaged, contents(f.root));
+        }
+    }
+
+    @Test public void idleBranchFlushVerifiesOwnershipAndRepairsMissingHistory() throws Exception {
+        Fixture f = new Fixture(temporary.newFolder().toPath());
+        var id = game(A, REBUILT);
+        assertTrue(f.cold(id).mayLoad());
+        f.timelines.flushNativeIfChanged(id, null, f.battery, BATTERY);
+        var point = f.checkpoints.create(id, CheckpointStore.Capture.supported(1, new byte[128], BATTERY),
+                CheckpointStore.Kind.MANUAL);
+        var branch = f.branches.create(f.checkpoints, point.id, id);
+        assertTrue(f.timelines.selectBranch(id, f.branches, branch).committed);
+        var before = contents(f.root);
+        f.timelines.flushNativeIfChanged(id, branch.id, branch.saves, BATTERY.clone());
+        assertThrows(IOException.class, () -> f.timelines.flushNativeIfChanged(id, null, f.battery, BATTERY));
+        assertEquals(before, contents(f.root));
+        Files.delete(branch.journalDirectory.resolve(A + ".history"));
+        f.timelines.flushNativeIfChanged(id, branch.id, branch.saves, BATTERY);
+        assertEquals(2, branch.saves.snapshotForPromotion(A).generation);
+        assertEquals(1, f.battery.load(A).generation);
+    }
+
+    @Test public void interruptedJournalPublicationCannotBeMistakenForAnIdleFlush() throws Exception {
+        Fixture f = new Fixture(temporary.newFolder().toPath());
+        var id = game(A, REBUILT);
+        assertTrue(f.cold(id).mayLoad());
+        f.timelines.flushNativeIfChanged(id, null, f.battery, BATTERY);
+        var interrupted = new GameSaveStore(f.battery.storageDirectory(), d -> {}, p -> {
+            if (p == GameSaveStore.WritePoint.AFTER_RECORD_MOVE) throw new IOException("cut");
+        });
+        byte[] latest = {1, 2, 3, 4};
+        assertThrows(IOException.class, () -> f.timelines.flushNativeIfChanged(id, null, interrupted, latest));
+        assertArrayEquals(latest, f.battery.load(A).bytes);
+        var before = contents(f.root);
+        Fixture reopened = new Fixture(f.root);
+        assertFalse(reopened.cold(id).mayLoad());
+        assertThrows(IOException.class, () -> reopened.timelines.flushNativeIfChanged(id, null, reopened.battery, latest));
+        assertEquals(before, contents(f.root));
+    }
+
     @Test public void olderGbaLabelsCannotConferGameBoyOrColorOwnership() throws Exception {
         for (String system : new String[]{"gb", "gbc"}) {
             Fixture f = new Fixture(temporary.newFolder().toPath());

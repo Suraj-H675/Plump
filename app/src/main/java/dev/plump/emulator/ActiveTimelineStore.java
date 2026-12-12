@@ -491,6 +491,24 @@ final class ActiveTimelineStore {
                 target.hasValidHistoryReceipt(identity.romSha256);
     }
 
+    /** The session owns this journal and immutable snapshot until the flush returns.
+     * Idle ticks and pauses must not rotate away the last distinct recovery copy. */
+    void flushNativeIfChanged(CheckpointStore.Identity identity, String branchId,
+                              GameSaveStore target, byte[] snapshot) throws IOException {
+        // This also verifies selector ownership before any attempted write.
+        if (matchesVerifiedNative(identity, branchId, target, snapshot)) return;
+        try {
+            target.write(identity.romSha256, snapshot);
+            SelectionResult pointer = recordDurableSave(identity, branchId, target, snapshot);
+            if (!pointer.committed || pointer.nativeGeneration <= 0 ||
+                    !sha256(snapshot).equals(pointer.nativeSha256))
+                throw new IOException("Active timeline native generation failed post-write verification");
+        } catch (IOException failure) {
+            markAmbiguous(identity);
+            throw failure;
+        }
+    }
+
     /** Called after every durable PLSV write; publishes and verifies the new selector generation. */
     synchronized SelectionResult recordDurableSave(CheckpointStore.Identity identity, String branchId,
                                                    GameSaveStore target, byte[] written) throws IOException {

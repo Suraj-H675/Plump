@@ -589,12 +589,10 @@ public final class MainActivity extends Activity {
     private boolean flushNativeSave(boolean reportFailure, long callbackRun) {
         GameSaveStore destination = activeSaveStore == null ? saveStore : activeSaveStore;
         if (!gameLoaded || framesRun == 0 || destination == null || gameId == null) return true;
-        boolean writeAttempted = false;
         try {
-            if (activeIdentity == null || timelineStore == null)
+            if (activeIdentity == null || !gameId.equals(activeIdentity.romSha256) || timelineStore == null)
                 throw new IOException("Active timeline identity is unavailable; native write blocked");
             String branchId = activeBranch == null ? null : activeBranch.id;
-            timelineStore.assertWritable(activeIdentity, branchId, destination);
             byte[] data = NativeCore.snapshotSaveRam();
             if (data == null) {
                 if (branchId == null && NativeCore.hasNoBattery()) {
@@ -603,17 +601,9 @@ public final class MainActivity extends Activity {
                 }
                 throw new IOException("Native cartridge save is unavailable");
             }
-            writeAttempted = true;
-            destination.write(gameId, data);
-            ActiveTimelineStore.SelectionResult pointer = timelineStore.recordDurableSave(
-                    activeIdentity, branchId, destination, data);
-            if (!pointer.committed || pointer.nativeGeneration <= 0 ||
-                    !ActiveTimelineStore.sha256(data).equals(pointer.nativeSha256))
-                throw new IOException("Active timeline native generation failed post-write verification");
+            timelineStore.flushNativeIfChanged(activeIdentity, branchId, destination, data);
             return true;
         } catch (IOException exception) {
-            if (writeAttempted && activeIdentity != null && timelineStore != null)
-                timelineStore.markAmbiguous(activeIdentity);
             if (callbackRun != 0) sessionOwner.noteSaveFailure(hostToken, callbackRun);
             if (reportFailure) message("Native save NOT written: " + exception.getMessage());
             else {
