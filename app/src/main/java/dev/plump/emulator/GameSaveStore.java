@@ -144,9 +144,13 @@ public final class GameSaveStore {
             return (firstFile.exists() && first == null) ||
                     (secondFile.exists() && second == null);
         }
-        Record newest() {
+        Record newest() throws SaveFailure {
             if (first == null) return second;
             if (second == null) return first;
+            // PLSV v1 checksums the payload, not the generation. Neither slot wins a disputed tie.
+            if (first.generation == second.generation && !Arrays.equals(first.bytes, second.bytes))
+                throw new SaveFailure(FailureReason.RECOVERY_REQUIRED,
+                        "Two different native saves have the same generation. Both copies were preserved.");
             return first.generation >= second.generation ? first : second;
         }
     }
@@ -360,7 +364,12 @@ public final class GameSaveStore {
     public synchronized Recovery load(String gameId) {
         validateGameId(gameId);
         Scan scan = scan(gameId);
-        Record selected = scan.newest();
+        Record selected;
+        try {
+            selected = scan.newest();
+        } catch (SaveFailure conflict) {
+            return new Recovery(null, conflict.getMessage(), 0, Status.CORRUPT);
+        }
         boolean rejected = scan.hasInvalidFile();
         if (selected != null) {
             String warning = rejected ?

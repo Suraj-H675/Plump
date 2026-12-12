@@ -319,6 +319,50 @@ public class GameSaveStoreTest {
         assertEquals(2, store.load(A).generation);
     }
 
+    @Test public void differentSavesWithTheSameGenerationAreNeverSelectedOrOverwritten() throws Exception {
+        File dir = root.newFolder();
+        GameSaveStore store = new GameSaveStore(dir, ignored -> {});
+        store.write(A, data(31));
+        writeV1Record(slot(dir, 0), A, 1, data(32));
+        File receipt = new File(dir, A + ".history");
+        byte[] first = Files.readAllBytes(slot(dir, 0).toPath());
+        byte[] second = Files.readAllBytes(slot(dir, 1).toPath());
+        byte[] history = Files.readAllBytes(receipt.toPath());
+
+        GameSaveStore.Recovery recovery = store.load(A);
+        assertEquals(GameSaveStore.Status.CORRUPT, recovery.status);
+        assertNull(recovery.bytes);
+        assertEquals(0, recovery.generation);
+        assertNotNull(recovery.warning);
+        assertThrows(IOException.class, () -> store.snapshotForPromotion(A));
+        assertEquals(GameSaveStore.FailureReason.RECOVERY_REQUIRED,
+                writeExpectingFailure(store, data(33)).reason);
+
+        assertArrayEquals(first, Files.readAllBytes(slot(dir, 0).toPath()));
+        assertArrayEquals(second, Files.readAllBytes(slot(dir, 1).toPath()));
+        assertArrayEquals(history, Files.readAllBytes(receipt.toPath()));
+        assertEquals(3, dir.list().length);
+        assertEquals(GameSaveStore.Status.CORRUPT, GameSaveStore.openExisting(dir, ignored -> {}).load(A).status);
+    }
+
+    @Test public void identicalCopiesOfOneGenerationRemainUsableAndCanAdvance() throws Exception {
+        File dir = root.newFolder();
+        GameSaveStore store = new GameSaveStore(dir, ignored -> {});
+        store.write(A, data(31));
+        Files.copy(slot(dir, 1).toPath(), slot(dir, 0).toPath());
+
+        GameSaveStore.Recovery recovery = store.load(A);
+        assertEquals(GameSaveStore.Status.AVAILABLE, recovery.status);
+        assertNull(recovery.warning);
+        assertArrayEquals(data(31), recovery.bytes);
+        assertArrayEquals(data(31), store.snapshotForPromotion(A).nativeBytes);
+        store.write(A, data(32));
+        assertEquals(2, store.load(A).generation);
+        assertArrayEquals(data(32), store.load(A).bytes);
+        corrupt(slot(dir, 0));
+        assertArrayEquals(data(31), store.load(A).bytes);
+    }
+
     @Test public void generationExhaustionDoesNotWrapOrReplaceTheLastGoodRecord() throws Exception {
         File dir = root.newFolder();
         File lastGood = slot(dir, 0);
