@@ -275,7 +275,7 @@ bool symbol(Function& output, const char* name) {
     output = reinterpret_cast<Function>(dlsym(api.handle, name));
     return output != nullptr;
 }
-jstring problem(JNIEnv* env, const std::string& message) { return env->ExceptionCheck()?nullptr:env->NewStringUTF(message.c_str()); }
+[[maybe_unused]] jstring problem(JNIEnv* env, const std::string& message) { return env->ExceptionCheck()?nullptr:env->NewStringUTF(message.c_str()); }
 jstring problem(JNIEnv* env,const char* message) { return env->ExceptionCheck()?nullptr:env->NewStringUTF(message); }
 void unload() {
     if (loaded) api.unload();
@@ -571,7 +571,7 @@ Java_dev_plump_emulator_NativeDs_serializerApiVersion(JNIEnv*, jclass) {
     return api.apiVersion ? static_cast<jint>(api.apiVersion()) : -1;
 }
 
-static jobjectArray captureCheckpointLocked(JNIEnv* env, jlongArray metrics, bool reuse) {
+static jobjectArray captureCheckpointLocked(JNIEnv* env, jlongArray metrics, [[maybe_unused]] bool reuse) {
     using Clock=std::chrono::steady_clock;
     auto tick=[](){return std::chrono::duration_cast<std::chrono::microseconds>(
         Clock::now().time_since_epoch()).count();};

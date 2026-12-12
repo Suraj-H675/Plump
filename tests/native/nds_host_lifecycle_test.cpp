@@ -227,7 +227,7 @@ int main(int argc, char** argv) {
         assert(!consume(env, Java_dev_plump_emulator_NativeDs_initialize(env, nullptr, sys, saves)).size());
         assert(Java_dev_plump_emulator_NativeDs_serializerCapabilities(env, nullptr) == 0);
         assert(Java_dev_plump_emulator_NativeDs_serializerApiVersion(env, nullptr) == -1);
-        load(env, std::vector<uint8_t>(512, 0));
+        load(env, std::vector<uint8_t>(plump::nds::minRomBytes, 0));
         assert(Java_dev_plump_emulator_NativeDs_saveSize(env, nullptr) == 16);
         assert(!Java_dev_plump_emulator_NativeDs_captureCheckpoint(env, nullptr));
         Java_dev_plump_emulator_NativeDs_unload(env, nullptr);
@@ -246,7 +246,7 @@ int main(int argc, char** argv) {
         assert(!consume(env, Java_dev_plump_emulator_NativeDs_initialize(env, nullptr, sys, saves)).size());
         assert(Java_dev_plump_emulator_NativeDs_serializerCapabilities(env, nullptr) == 15);
         assert(Java_dev_plump_emulator_NativeDs_serializerApiVersion(env, nullptr) == 1);
-        load(env, std::vector<uint8_t>(512, 0));
+        load(env, std::vector<uint8_t>(plump::nds::minRomBytes, 0));
         const auto before = snapshot(env);
         assert(before.size() == 16);
         assert(!Java_dev_plump_emulator_NativeDs_captureCheckpoint(env, nullptr));

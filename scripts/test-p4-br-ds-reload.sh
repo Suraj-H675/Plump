@@ -2,27 +2,26 @@
 # JNI adapter regression against real pinned Linux melonDS, not a mocked core.
 # Compile host Android surfaces/log shims solely for this desktop test.
 set -euo pipefail
+ulimit -c 0
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-work="$root/app/build/p4-br-ds-reload"
+work_base="$root/app/build/p4-br-ds-reload"
 core="${PLUMP_P4_LEGACY_DS_CORE:-$root/app/build/p3-melonds-host/src/libretro/melondsds_libretro.so}"
 rom1="$root/app/build/p3-input-diagnostic/p3_input_diagnostic.nds"
 rom2="$root/app/build/p3-native-save-diagnostic/p3_save_diagnostic.nds"
 saved="$root/app/build/p4-b-native-crash-review/fixture/saved-sram.bin"
 java_home="$(dirname "$(dirname "$(readlink -f "$(command -v javac)")")")"
-test -f "$core" && test -f "$rom1" && test -f "$rom2" && test -f "$saved"
+for fixture in "$core" "$rom1" "$rom2" "$saved"; do
+    test -f "$fixture" || { echo "Missing prepared DS host fixture: $fixture" >&2; exit 1; }
+done
+mkdir -p "$work_base"
+work="$(mktemp -d "$work_base/run.XXXXXXXX")"
 mkdir -p "$work/system" "$work/save" "$work/unsupported" "$work/mutating"
 probe_classes="$work/probe-classes"
 mkdir -p "$probe_classes"
-javac --release 17 -d "$probe_classes" \
-    "$root/app/src/main/java/dev/plump/emulator/CheckpointStore.java" \
-    "$root/app/src/main/java/dev/plump/emulator/GameSaveStore.java" \
-    "$root/app/src/main/java/dev/plump/emulator/HistoricalBranchStore.java" \
-    "$root/app/src/main/java/dev/plump/emulator/ActiveTimelineStore.java" \
-    "$root/app/src/main/java/dev/plump/emulator/NativeSavePromotionStore.java" \
-    "$root/app/src/main/java/dev/plump/emulator/SessionReceiptStore.java" \
-    "$root/app/src/main/java/dev/plump/emulator/StorageCapacity.java" \
-    "$root/app/src/main/java/dev/plump/emulator/VirtualSdGenerationStore.java" \
-    "$root/app/src/main/java/dev/plump/emulator/EmulatorSessionOwner.java" \
+sdk="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/Android/Sdk}}"
+android_jar="$sdk/platforms/android-35/android.jar"
+test -f "$android_jar" || { echo 'Android SDK Platform 35 is required to compile the host probe.' >&2; exit 1; }
+javac --release 17 -cp "$android_jar" -d "$probe_classes" -sourcepath "$root/app/src/main/java" \
     "$root/app/src/test/java/dev/plump/emulator/HostCheckpointProbe.java"
 export PLUMP_JVM_ERROR_FILE="$work/hs_err_pid%p.log"
 ln -sfn "$core" "$work/libmelondsds_libretro.so"
