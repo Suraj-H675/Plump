@@ -5,6 +5,7 @@ import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Map;
@@ -111,6 +112,74 @@ public final class GbaFreshAdmissionTest {
         ActiveTimelineStore.Resolution cold(CheckpointStore.Identity game) {
             return timelines.resolveCold(true, game, battery, branches, checkpoints, receipts);
         }
+    }
+
+    @Test public void unregisteredReadersCannotClaimFreshOrPreSelectorBatteries() throws Exception {
+        for (String system : new String[]{"gb", "gbc", "gba", "ds"}) {
+            String foreignCore = system.equals("ds") ? "mgba-libretro" : "melonds-libretro-ds";
+            for (String core : new String[]{"unregistered", foreignCore}) {
+                var id = new CheckpointStore.Identity(system, A, core, REV, "none", PRIOR, "arm64-v8a", 1);
+                Fixture f = new Fixture(temporary.newFolder().toPath());
+                var empty = contents(f.root);
+                assertNotNull(system.equals("ds")
+                        ? f.timelines.dsReplacementBlocker(id, f.battery, f.branches, f.checkpoints, f.receipts)
+                        : f.timelines.mgbaReplacementBlocker(id, f.battery, f.branches, f.checkpoints, f.receipts));
+                assertFalse(f.cold(id).mayLoad());
+                assertEquals(empty, contents(f.root));
+
+                f.battery.write(A, BATTERY);
+                var before = contents(f.root);
+                var boot = f.cold(id);
+                assertFalse(boot.mayLoad());
+                assertNull(boot.nativeSave);
+                assertThrows(IOException.class, () -> f.timelines.inspectCanonicalRecovery(id, f.battery));
+                assertThrows(IOException.class, () -> f.timelines.selectCanonical(id, f.battery));
+                assertThrows(IOException.class, () -> f.timelines.recoverCanonical(id, f.battery));
+                assertEquals(0, f.prepares);
+                assertEquals(before, contents(f.root));
+            }
+        }
+    }
+
+    @Test public void matchingBranchDoesNotGiveAnUnregisteredReaderOwnership() throws Exception {
+        var id = new CheckpointStore.Identity("gb", A, "unregistered", REV, "none", REBUILT, "arm64-v8a", 1);
+        Fixture f = new Fixture(temporary.newFolder().toPath());
+        var source = f.checkpoints.create(id, CheckpointStore.Capture.supported(1, new byte[128], BATTERY),
+                CheckpointStore.Kind.MANUAL);
+        var branch = f.branches.create(f.checkpoints, source.id, id);
+        var before = contents(f.root);
+        assertThrows(IOException.class, () -> f.timelines.selectBranch(id, f.branches, branch));
+        assertThrows(IOException.class, () -> f.timelines.recoverBranch(id, f.branches, branch));
+        assertEquals(0, f.prepares);
+        assertEquals(before, contents(f.root));
+    }
+
+    @Test public void previouslyRecordedUnknownCoreRemainsEvidenceNotAuthority() throws Exception {
+        Fixture f = new Fixture(temporary.newFolder().toPath());
+        var registered = game("gb", A, REBUILT);
+        assertTrue(f.cold(registered).mayLoad());
+        f.battery.write(A, BATTERY);
+        assertTrue(f.timelines.recordDurableSave(registered, null, f.battery, BATTERY).committed);
+
+        // Simulate two intact generations written by a reader this build doesn't support.
+        var id = new CheckpointStore.Identity("gb", A, "unregistered", REV, "none", REBUILT, "arm64-v8a", 1);
+        for (int slot = 0; slot < 2; slot++) {
+            Path file = f.root.resolve("active-timelines/gb-" + A + "." + slot + ".timeline");
+            String record = new String(Files.readAllBytes(file), StandardCharsets.UTF_8);
+            String body = record.substring(0, record.indexOf("selector_sha256="))
+                    .replace("core_id=mgba-libretro", "core_id=" + id.coreId);
+            String hash = ActiveTimelineStore.sha256(body.getBytes(StandardCharsets.UTF_8));
+            Files.write(file, (body + "selector_sha256=" + hash + "\n").getBytes(StandardCharsets.UTF_8));
+        }
+        var before = contents(f.root);
+        var result = f.timelines.resolveExisting(id, f.battery, f.branches);
+        assertEquals(ActiveTimelineStore.Classification.CORE_BUILD_REVIEW_REQUIRED, result.classification);
+        assertNull(result.nativeSave);
+        assertThrows(IOException.class, () -> f.timelines.assertWritable(id, null, f.battery));
+        f.timelines.markAmbiguous(id);
+        assertFalse(f.cold(registered).mayLoad());
+        assertThrows(IOException.class, () -> f.timelines.recoverCanonical(registered, f.battery));
+        assertEquals(before, contents(f.root));
     }
 
     @Test public void rebuiltGbaCannotClaimUnownedBatteryThroughColdOrExplicitSelection() throws Exception {

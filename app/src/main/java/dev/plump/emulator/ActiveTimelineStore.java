@@ -42,6 +42,9 @@ final class ActiveTimelineStore {
 
     private enum Bootstrap { FORBID, INSPECT, PUBLISH }
 
+    private static final String UNSUPPORTED_READER =
+            "This core cannot use saves for this console. No history was loaded or changed.";
+
     private static final String CORE_BUILD_REVIEW =
             "This game's saved history records a different core build. Nothing was loaded or changed; " +
             "compatibility must be reviewed before this build can use it.";
@@ -591,31 +594,29 @@ final class ActiveTimelineStore {
         // needs a matching committed canonical selector, not a branch, a prepared
         // transaction, or a battery journal whose origin can only be guessed.
         RecoveryEvidence evidence = checkedRecoveryEvidence(identity);
-        if (knownSaveCore(identity)) {
-            Entry owner = evidence.canonical;
-            if (owner != null) {
-                if (nativeSave.bytes == null || owner.nativeGeneration != nativeSave.generation ||
-                        !owner.nativeSha256.equals(sha256(nativeSave.bytes)))
-                    throw new UnattributedBattery();
-            } else {
-                // A manual action is not provenance. Even the old reader must never
-                // pass an unidentified battery (or substitute an empty one) to a host.
-                if (coldBranches == null || coldCheckpoints == null || !evidence.noSelectorEvidence ||
-                        (nativeSave.bytes != null && !v1Reader)) throw new UnattributedBattery();
-                CartridgeHistoryEvidence.requireSettledBatteryJournal(
-                        canonical.storageDirectory().toPath(), identity.romSha256);
-                // A replacement build may enroll only a fresh namespace. A prior
-                // lifecycle receipt proves an earlier run, never ownership of a save.
-                if (!v1Reader) {
-                    if (coldReceipts == null) throw new UnattributedBattery();
-                    coldReceipts.requireNoHistoryForBootstrap(
-                            SessionReceiptStore.Console.forStorage(identity.console), identity.romSha256);
-                }
-                promotions.requireNoHistoryForBootstrap(identity);
-                coldBranches.requireNoHistoryForBootstrap(identity.romSha256);
-                coldCheckpoints.requireNoHistoryForBootstrap(identity.romSha256);
-                requireNoSelectorRemnants(identity);
+        Entry owner = evidence.canonical;
+        if (owner != null) {
+            if (nativeSave.bytes == null || owner.nativeGeneration != nativeSave.generation ||
+                    !owner.nativeSha256.equals(sha256(nativeSave.bytes)))
+                throw new UnattributedBattery();
+        } else {
+            // A manual action is not provenance. Even the old reader must never
+            // pass an unidentified battery (or substitute an empty one) to a host.
+            if (coldBranches == null || coldCheckpoints == null || !evidence.noSelectorEvidence ||
+                    (nativeSave.bytes != null && !v1Reader)) throw new UnattributedBattery();
+            CartridgeHistoryEvidence.requireSettledBatteryJournal(
+                    canonical.storageDirectory().toPath(), identity.romSha256);
+            // A replacement build may enroll only a fresh namespace. A prior
+            // lifecycle receipt proves an earlier run, never ownership of a save.
+            if (!v1Reader) {
+                if (coldReceipts == null) throw new UnattributedBattery();
+                coldReceipts.requireNoHistoryForBootstrap(
+                        SessionReceiptStore.Console.forStorage(identity.console), identity.romSha256);
             }
+            promotions.requireNoHistoryForBootstrap(identity);
+            coldBranches.requireNoHistoryForBootstrap(identity.romSha256);
+            coldCheckpoints.requireNoHistoryForBootstrap(identity.romSha256);
+            requireNoSelectorRemnants(identity);
         }
         return nativeSave;
     }
@@ -645,6 +646,7 @@ final class ActiveTimelineStore {
                                HistoricalBranchStore.Branch branch) throws IOException {
         if (identity == null || branches == null || branch == null || !identity.sameAs(branch.identity))
             throw new IOException("Branch selection identity does not match the pinned game/core");
+        if (!knownSaveCore(identity)) throw new IOException(UNSUPPORTED_READER);
         return branches.open(branch.id, identity);
     }
 
@@ -732,8 +734,10 @@ final class ActiveTimelineStore {
                 && SessionReceiptStore.Console.forStorage(id.console).isGameBoyFamily();
     }
 
+    // A decodable identity is evidence, not permission. Only these reader/console
+    // pairs implement the ownership checks for both selectors and native journals.
     private static boolean knownSaveCore(CheckpointStore.Identity id) {
-        return dsCartridge(id) || mgbaCartridge(id);
+        return id != null && (dsCartridge(id) || mgbaCartridge(id));
     }
 
     private static boolean originalBatteryReader(CheckpointStore.Identity id) {
@@ -791,15 +795,12 @@ final class ActiveTimelineStore {
     /** Inspect the live selectors and, after a crash, this transaction's archived
      * selectors before touching either history. A recovery marker names no core. */
     private RecoveryEvidence checkedRecoveryEvidence(CheckpointStore.Identity identity) throws IOException {
-        boolean checkCore = knownSaveCore(identity);
         boolean unreadable = false;
         List<Entry> records = new ArrayList<>();
-        if (checkCore) {
-            Slot[] slots = readDecodedSlots(identity);
-            for (int i = 0; i < slots.length; i++) {
-                if (slots[i] != null) records.add(slots[i].entry);
-                else if (!Files.notExists(slotPath(identity, i), LinkOption.NOFOLLOW_LINKS)) unreadable = true;
-            }
+        Slot[] slots = readDecodedSlots(identity);
+        for (int i = 0; i < slots.length; i++) {
+            if (slots[i] != null) records.add(slots[i].entry);
+            else if (!Files.notExists(slotPath(identity, i), LinkOption.NOFOLLOW_LINKS)) unreadable = true;
         }
         Path marker = recoveryMarker(identity);
         Path root = directory.resolve("recovery-evidence");
@@ -813,19 +814,19 @@ final class ActiveTimelineStore {
             evidence = root.resolve(decodeRecoveryMarker(bytes));
             if (!Files.isDirectory(evidence, LinkOption.NOFOLLOW_LINKS))
                 throw new IOException("Timeline recovery evidence is unavailable");
-            if (checkCore && !readArchivedRecoveryRecords(evidence, records)) unreadable = true;
+            if (!readArchivedRecoveryRecords(evidence, records)) unreadable = true;
         }
-        Entry canonical = checkCore ? readCanonicalWitness(identity) : null;
+        Entry canonical = readCanonicalWitness(identity);
         for (Entry record : records) {
             if (!identity.sameAs(record.identity))
                 throw new IOException("The recorded game or core identity differs; the saved timeline was preserved");
-            if (checkCore) canonical = latestCanonical(canonical, record);
+            canonical = latestCanonical(canonical, record);
         }
         // A torn selector still marks a post-selector history. Only an independent,
         // intact canonical binding can authorize recovery when ownership was lost.
-        if (checkCore && unreadable && canonical == null)
+        if (unreadable && canonical == null)
             throw new IOException("Damaged selector evidence cannot identify the canonical battery owner");
-        if (checkCore && evidence != null && records.isEmpty() && canonical == null)
+        if (evidence != null && records.isEmpty() && canonical == null)
             throw new IOException("Cannot verify which core owns the interrupted recovery");
         return new RecoveryEvidence(evidence, canonical, evidence == null && records.isEmpty() && !unreadable);
     }
@@ -932,6 +933,8 @@ final class ActiveTimelineStore {
 
     private static GameSaveStore.Recovery verifiedTarget(GameSaveStore store,
                                                          CheckpointStore.Identity identity) throws IOException {
+        // Explicit selections and recovery can reach the journal without a selector.
+        if (!knownSaveCore(identity)) throw new IOException(UNSUPPORTED_READER);
         if (store.hasUnsafePaths(identity.romSha256))
             throw new IOException("Native PLSV target contains a symlink or non-regular path");
         GameSaveStore.Recovery result = store.load(identity.romSha256);
@@ -987,7 +990,7 @@ final class ActiveTimelineStore {
             targetIndex = oldest.index;
         }
 
-        if (knownSaveCore(entry.identity) && entry.timeline == Timeline.BRANCH &&
+        if (entry.timeline == Timeline.BRANCH &&
                 entry.state == State.PREPARED && latestCanonical(null, current.latest) != null)
             retainCanonicalWitness(current.latest);
         writeRecord(slotPath(entry.identity, targetIndex), entry);
@@ -1048,6 +1051,8 @@ final class ActiveTimelineStore {
     }
 
     private Read readRaw(CheckpointStore.Identity identity) {
+        if (!knownSaveCore(identity))
+            return new Read(null, false, Classification.CORE_BUILD_REVIEW_REQUIRED, UNSUPPORTED_READER);
         try {
             if (!Files.exists(directory, LinkOption.NOFOLLOW_LINKS))
                 return new Read(null, true, null, null);
@@ -1097,7 +1102,7 @@ final class ActiveTimelineStore {
 
     private static boolean isCompletedOtherBuild(CheckpointStore.Identity current, Entry previous, Entry latest) {
         CheckpointStore.Identity recorded = latest.identity;
-        return knownSaveCore(current) && current.console.equals(recorded.console) &&
+        return current.console.equals(recorded.console) &&
                 current.coreId.equals(recorded.coreId) &&
                 current.romSha256.equals(recorded.romSha256) && current.abi.equals(recorded.abi) &&
                 current.libretroApi == recorded.libretroApi && !current.coreBinarySha256.equals(recorded.coreBinarySha256) &&
