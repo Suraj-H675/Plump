@@ -49,6 +49,8 @@ The build checks pinned native source and binary identities. If a check fails, r
 
 ## Development evidence
 
+Run `./scripts/test-p4-d-branch-publication.sh` with the JDK and SDK above to check interrupted saves without a phone, ROM or emulator core. It stops disposable Java processes at five branch publication points and ten timeline transitions, then reopens the synthetic library in a fresh process. This checks host recovery and preservation of the original saves, not Android behavior or power-loss durability.
+
 The GBA and DS tests use original synthetic or appropriately licensed homebrew fixtures. They do not require a commercial ROM. Native input/audio, save and rendering probes are documented in the [P2 device report](docs/P2_DEVICE_TEST_REPORT.md) and [P3 technical report](docs/P3_TECHNICAL_REPORT.md). The design target includes local game selection, per-game progress, offline export and restore, and console-specific touch layouts. Those are not promises of features that have not been tested.
 
 Plump is not affiliated with Nintendo or the upstream emulator projects. Source visibility is not approval to redistribute an APK, bundled assets or a third-party emulator core.

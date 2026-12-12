@@ -3,18 +3,15 @@ set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 work="$root/app/build/p4-d-branch-publication"
-classes="$work/classes"
-mkdir -p "$classes"
-javac --release 17 -d "$classes" \
-    "$root/app/src/main/java/dev/plump/emulator/GameSaveStore.java" \
-    "$root/app/src/main/java/dev/plump/emulator/CheckpointStore.java" \
-    "$root/app/src/main/java/dev/plump/emulator/HistoricalBranchStore.java" \
-    "$root/app/src/main/java/dev/plump/emulator/ActiveTimelineStore.java" \
-    "$root/app/src/main/java/dev/plump/emulator/NativeSavePromotionStore.java" \
-    "$root/app/src/main/java/dev/plump/emulator/SessionReceiptStore.java" \
-    "$root/app/src/main/java/dev/plump/emulator/StorageCapacity.java" \
-    "$root/app/src/main/java/dev/plump/emulator/VirtualSdGenerationStore.java" \
-    "$root/app/src/main/java/dev/plump/emulator/EmulatorSessionOwner.java" \
+sdk="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/Android/Sdk}}"
+android_jar="$sdk/platforms/android-35/android.jar"
+test -f "$android_jar" || { echo 'Android SDK Platform 35 is required to compile the branch probes.' >&2; exit 1; }
+
+# Compile the current store dependency graph, not a stale hand-picked file list.
+# android.jar supplies compile-time types only; each restart below is a host JVM.
+mkdir -p "$work"
+classes="$(mktemp -d "$work/classes-XXXXXXXX")"
+javac --release 17 -cp "$android_jar" -sourcepath "$root/app/src/main/java" -d "$classes" \
     "$root/tests/host/BranchPublicationProbe.java" \
     "$root/tests/host/TimelineRecoveryHardKillProbe.java"
 

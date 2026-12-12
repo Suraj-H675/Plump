@@ -19,6 +19,7 @@ public final class TimelineRecoveryHardKillProbe {
     private static final CheckpointStore.Identity ID = new CheckpointStore.Identity("ds", ROM,
             "melonds-libretro-ds", "16f127dbb587a73371827ce79689c5d237c4b59b",
             "f394adbacb5722ee97c1b37c8064da9a25818310", "e".repeat(64), "arm64-v8a", 1);
+    private static final byte[] CANONICAL = bytes(8192, 44);
     private static final byte[] MACHINE = bytes(4096, 11);
     private static final byte[] NATIVE = bytes(8192, 29);
     private static final byte[] ADVANCED = bytes(8192, 93);
@@ -45,14 +46,25 @@ public final class TimelineRecoveryHardKillProbe {
     private static void prepare(Path root) throws Exception {
         Files.createDirectories(root);
         Stores stores = new Stores(root);
-        stores.canonical.write(ROM, bytes(8192, 3));
-        stores.canonical.write(ROM, bytes(8192, 44));
-        writeSnapshot(root.resolve("canonical.sha256"), snapshot(root.resolve("canonical")));
+        // Start with a genuinely empty library. A manual selection after writing
+        // a battery cannot establish which core owns that generation.
+        ActiveTimelineStore.Resolution fresh = stores.timelines.resolveCold(true, ID, stores.canonical,
+                stores.branches, stores.checkpoints, new SessionReceiptStore(root.resolve("receipts")));
+        if (fresh.classification != ActiveTimelineStore.Classification.CANONICAL ||
+                fresh.nativeSave != null || fresh.nativeGeneration != 0)
+            throw new AssertionError("Expected an empty committed canonical selector");
+        for (byte[] save : new byte[][]{bytes(8192, 3), CANONICAL}) {
+            stores.timelines.assertWritable(ID, null, stores.canonical);
+            stores.canonical.write(ROM, save);
+            if (!stores.timelines.recordDurableSave(ID, null, stores.canonical, save).committed)
+                throw new AssertionError("Canonical save generation did not commit");
+        }
+        List<String> journal = snapshot(root.resolve("canonical"));
+        if (journal.size() != 3) throw new AssertionError("Expected two saves and a history receipt");
+        writeSnapshot(root.resolve("canonical.sha256"), journal);
         CheckpointStore.Record checkpoint = stores.checkpoints.create(ID,
                 CheckpointStore.Capture.supported(1, MACHINE, NATIVE), CheckpointStore.Kind.MANUAL);
         Files.writeString(root.resolve("checkpoint-id.txt"), checkpoint.id, StandardOpenOption.CREATE_NEW);
-        if (!stores.timelines.selectCanonical(ID, stores.canonical).committed)
-            throw new AssertionError("Canonical active selector did not commit");
         System.out.println("PASS PREPARED canonical three-file PLSV plus verified source checkpoint");
     }
 
@@ -107,6 +119,7 @@ public final class TimelineRecoveryHardKillProbe {
         if (!checkpointId.equals(stores.checkpoints.verify(checkpointId, ID).id))
             throw new AssertionError("Immutable source checkpoint was damaged at " + point);
 
+        List<String> selectors = snapshot(root.resolve("timelines"));
         ActiveTimelineStore.Resolution result = stores.timelines.resolveCold(true, ID,
                 stores.canonical, stores.branches);
         ActiveTimelineStore.Classification expected;
@@ -132,10 +145,24 @@ public final class TimelineRecoveryHardKillProbe {
         if (result.classification != expected)
             throw new AssertionError("Recovery at " + point + " classified " + result.classification +
                     ", expected " + expected + ": " + result.detail);
+        if (expected == ActiveTimelineStore.Classification.CANONICAL &&
+                (result.nativeGeneration != 2 || !java.util.Arrays.equals(result.nativeSave, CANONICAL)))
+            throw new AssertionError("Lost the latest canonical generation at " + point);
+        if (expected == ActiveTimelineStore.Classification.AMBIGUOUS &&
+                (result.mayLoad() || result.nativeSave != null))
+            throw new AssertionError("Incomplete selection exposed a loadable save at " + point);
         if (expected == ActiveTimelineStore.Classification.POTENTIAL_EXACT_STATE) {
             if (result.nativeGeneration != 1 || !java.util.Arrays.equals(result.nativeSave, NATIVE))
                 throw new AssertionError("Incomplete branch journal was mistaken for a committed generation");
         }
+        // Branch selection must retain the original canonical witness even
+        // when its two live selector slots have both been replaced.
+        GameSaveStore.Recovery canonical = stores.timelines.inspectCanonicalRecovery(ID, stores.canonical);
+        if (canonical.generation != 2 || !java.util.Arrays.equals(canonical.bytes, CANONICAL))
+            throw new AssertionError("Cannot verify the canonical recovery target at " + point);
+        if (!selectors.equals(snapshot(root.resolve("timelines"))) ||
+                !before.equals(serialize(snapshot(root.resolve("canonical")))))
+            throw new AssertionError("Read-only recovery changed the preserved history at " + point);
         System.out.println("PASS FRESH-JVM RECOVERY " + point + " => " + result.classification +
                 "; canonical three-file PLSV unchanged; source checkpoint valid");
     }
@@ -155,7 +182,7 @@ public final class TimelineRecoveryHardKillProbe {
         try (DirectoryStream<Path> files = Files.newDirectoryStream(directory)) {
             for (Path path : files) {
                 if (Files.isSymbolicLink(path) || !Files.isRegularFile(path, java.nio.file.LinkOption.NOFOLLOW_LINKS))
-                    throw new AssertionError("Unexpected canonical file entry");
+                    throw new AssertionError("Unexpected file entry in snapshot");
                 rows.add(path.getFileName() + " " + ActiveTimelineStore.sha256(Files.readAllBytes(path)));
             }
         }
