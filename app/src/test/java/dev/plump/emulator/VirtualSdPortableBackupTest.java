@@ -90,7 +90,7 @@ public final class VirtualSdPortableBackupTest {
 
         ByteArrayOutputStream provider = new ByteArrayOutputStream();
         VirtualSdPortableBackup.Export received = VirtualSdPortableBackup.export(
-                provider, () -> new ByteArrayInputStream(provider.toByteArray()),
+                () -> provider, () -> new ByteArrayInputStream(provider.toByteArray()),
                 source, exported, ID, root.resolve("old-private-verification"),
                 VirtualSdPortableBackup.NO_FAULT);
         assertEquals(VirtualSdPortableBackup.Readback.VERIFIED_AFTER_CLEAN_WRITE, received.status);
@@ -222,18 +222,78 @@ public final class VirtualSdPortableBackupTest {
         canonical.initialize(image(root.resolve("source/seed.img")));
         VirtualSdBackupStore.Snapshot backup = source.export(canonical, ID, "canonical");
         ByteArrayOutputStream raw = new ByteArrayOutputStream();
+        AtomicInteger closes = new AtomicInteger();
         OutputStream closeFails = new FilterOutputStream(raw) {
             @Override public void close() throws IOException {
+                closes.incrementAndGet();
                 super.close();
                 throw new IOException("Provider close reported an uncertain write result");
             }
         };
         VirtualSdPortableBackup.Export result = VirtualSdPortableBackup.export(
-                closeFails, () -> new ByteArrayInputStream(raw.toByteArray()),
+                () -> closeFails, () -> new ByteArrayInputStream(raw.toByteArray()),
                 source, backup, ID, root.resolve("private-check"), VirtualSdPortableBackup.NO_FAULT);
         assertEquals(VirtualSdPortableBackup.Readback.READABLE_AFTER_WRITE_ERROR, result.status);
         assertNotNull(result.writeError);
+        assertEquals(1, closes.get());
         assertEquals(backup.imageSha256, result.verified.snapshot.imageSha256);
+    }
+
+
+    @Test public void persistentZipWriteFailureClosesSelectedWriterOnceBeforeReadback() throws Exception {
+        Path root = temp.newFolder().toPath();
+        VirtualSdBackupStore source = backups(root.resolve("source/exports"));
+        VirtualSdGenerationStore canonical = store(root.resolve("source/canonical"), "canonical");
+        canonical.initialize(image(root.resolve("source/seed.img")));
+        VirtualSdBackupStore.Snapshot backup = source.export(canonical, ID, "canonical");
+        AtomicInteger closes = new AtomicInteger();
+        AtomicInteger readbacks = new AtomicInteger();
+        OutputStream writeFails = new OutputStream() {
+            @Override public void write(int value) throws IOException {
+                throw new IOException("provider persistently rejects writes");
+            }
+            @Override public void close() { closes.incrementAndGet(); }
+        };
+
+        IOException denied = assertThrows(IOException.class, () -> VirtualSdPortableBackup.export(
+                () -> writeFails, () -> {
+                    assertEquals("provider writer must be closed before readback", 1, closes.get());
+                    readbacks.incrementAndGet();
+                    return new ByteArrayInputStream(new byte[0]);
+                }, source, backup, ID, root.resolve("verify"), VirtualSdPortableBackup.NO_FAULT));
+        assertTrue(denied.getMessage().contains("NOT VERIFIED"));
+        assertEquals(1, readbacks.get());
+        assertEquals(1, closes.get());
+        assertEquals(1, canonical.currentForWrite().sequence);
+    }
+
+    @Test public void exportPreflightFailureDoesNotOpenOrTruncateSelectedDocument() throws Exception {
+        Path root = temp.newFolder().toPath();
+        VirtualSdBackupStore source = backups(root.resolve("source/exports"));
+        VirtualSdGenerationStore canonical = store(root.resolve("source/canonical"), "canonical");
+        canonical.initialize(image(root.resolve("source/seed.img")));
+        VirtualSdBackupStore.Snapshot backup = source.export(canonical, ID, "canonical");
+        Path existing = root.resolve("selected.zip");
+        Files.write(existing, validPortable(root.resolve("previous-transport")));
+        byte[] old = Files.readAllBytes(existing);
+        Files.write(backup.directory.resolve(VirtualSdPortableBackup.MANIFEST), new byte[] {1, 2, 3});
+        byte[] rejected = Files.readAllBytes(backup.directory.resolve(VirtualSdPortableBackup.MANIFEST));
+
+        AtomicInteger opens = new AtomicInteger();
+        AtomicInteger reads = new AtomicInteger();
+        VirtualSdPortableBackup.OutputTarget writable = () -> {
+            opens.incrementAndGet();
+            return Files.newOutputStream(existing, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING);
+        };
+        assertThrows(IOException.class, () -> VirtualSdPortableBackup.export(
+                writable, () -> { reads.incrementAndGet(); return Files.newInputStream(existing); },
+                source, backup, ID, root.resolve("verify"), VirtualSdPortableBackup.NO_FAULT));
+        assertEquals("failed local preflight must not open the selected provider", 0, opens.get());
+        assertEquals(0, reads.get());
+        assertArrayEquals(old, Files.readAllBytes(existing));
+        assertArrayEquals(rejected, Files.readAllBytes(backup.directory.resolve(VirtualSdPortableBackup.MANIFEST)));
+        assertEquals(1, canonical.currentForWrite().sequence);
+        assertFalse(Files.exists(root.resolve("verify")));
     }
 
     @Test public void exportReadbackRevocationAndMidCopyCancellationFailClosed() throws Exception {
@@ -244,11 +304,11 @@ public final class VirtualSdPortableBackupTest {
         VirtualSdBackupStore.Snapshot backup = source.export(canonical, ID, "canonical");
         ByteArrayOutputStream written = new ByteArrayOutputStream();
         IOException denied = assertThrows(IOException.class, () -> VirtualSdPortableBackup.export(
-                written, () -> { throw new SecurityException("permission revoked"); },
+                () -> written, () -> { throw new SecurityException("permission revoked"); },
                 source, backup, ID, root.resolve("verify"), VirtualSdPortableBackup.NO_FAULT));
         assertTrue(denied.getMessage().contains("NOT VERIFIED"));
         assertThrows(IOException.class, () -> VirtualSdPortableBackup.export(
-                new ByteArrayOutputStream(), () -> new ByteArrayInputStream(new byte[0]),
+                ByteArrayOutputStream::new, () -> new ByteArrayInputStream(new byte[0]),
                 source, backup, ID, root.resolve("verify2"),
                 stage -> { if ("DURING_PROVIDER_WRITE".equals(stage)) throw new IOException("cancel"); }));
         assertEquals(1, canonical.currentForWrite().sequence);
@@ -342,7 +402,7 @@ public final class VirtualSdPortableBackupTest {
         canonical.initialize(image(root.resolve("source/seed.img")));
         VirtualSdBackupStore.Snapshot snapshot = source.export(canonical, ID, "canonical");
         ByteArrayOutputStream output = new ByteArrayOutputStream();
-        VirtualSdPortableBackup.export(output,
+        VirtualSdPortableBackup.export(() -> output,
                 () -> new ByteArrayInputStream(output.toByteArray()), source, snapshot, ID,
                 root.resolve("source/work"), VirtualSdPortableBackup.NO_FAULT);
         return output.toByteArray();

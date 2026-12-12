@@ -1,5 +1,6 @@
 package dev.plump.emulator;
 
+import java.io.FilterOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -34,6 +35,7 @@ final class VirtualSdPortableBackup {
     static final long MAX_ZIP = MAX_IMAGE + 4L * 1024 * 1024;
     private static final int CHUNK = 64 * 1024;
 
+    interface OutputTarget { OutputStream open() throws IOException; }
     interface InputSource { InputStream open() throws IOException; }
     interface Fault { void hit(String stage) throws IOException; }
     static final Fault NO_FAULT = stage -> { };
@@ -67,7 +69,7 @@ final class VirtualSdPortableBackup {
      * publication/fsync; verified means bytes are readable through its own URI,
      * not that provider durability after power loss was demonstrated.
      */
-    static Export export(OutputStream destination, InputSource reopen,
+    static Export export(OutputTarget destination, InputSource reopen,
                          VirtualSdBackupStore backups, VirtualSdBackupStore.Snapshot source,
                          CheckpointStore.Identity identity, Path privateWork,
                          Fault fault) throws IOException {
@@ -78,9 +80,20 @@ final class VirtualSdPortableBackup {
         backups.requireScratch(privateWork);
         VirtualSdBackupStore.Snapshot original = backups.verify(source.directory, identity);
         if (!sameSource(original, source)) throw new IOException("Export source changed");
+        // A provider can truncate on open; touch it only after local capacity,
+        // scratch and exact source checks have all succeeded.
+        OutputStream output = destination.open();
+        if (output == null) throw new IOException("Selected portable document is not writable");
         IOException writing = null;
-        try (OutputStream closeable = destination;
-             ZipOutputStream zip = new ZipOutputStream(closeable)) {
+        // Zip close can fail while finishing the central directory, before it
+        // closes the delegate. The outer scope always closes the provider once.
+        try (OutputStream closeable = output;
+             ZipOutputStream zip = new ZipOutputStream(new FilterOutputStream(closeable) {
+                 @Override public void write(byte[] bytes, int offset, int length) throws IOException {
+                     out.write(bytes, offset, length);
+                 }
+                 @Override public void close() { /* Outer scope owns the provider. */ }
+             })) {
             zip.setLevel(1);
             writeEntry(zip, MANIFEST, original.directory.resolve(MANIFEST),
                     VirtualSdBackupStore.MAX_METADATA_BYTES, fault);

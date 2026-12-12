@@ -152,7 +152,7 @@ public final class E4KStorageHostProbe {
         Path document=root.resolve("selected-provider.zip");
         o.run(NORMAL,()->{
             o.require(2*VirtualSdPortableBackup.MAX_ZIP+SIZE+4*MIB);
-            var result=VirtualSdPortableBackup.export(Files.newOutputStream(document,StandardOpenOption.CREATE_NEW),
+            var result=VirtualSdPortableBackup.export(() -> Files.newOutputStream(document,StandardOpenOption.CREATE_NEW),
                     ()->Files.newInputStream(document),archive,backup,identity(ALPHA),
                     files.resolve("e4-only/portable-verification"),VirtualSdPortableBackup.NO_FAULT);
             if(!result.verified.snapshot.imageSha256.equals(canonical.imageSha256))throw new IOException("Portable readback");
@@ -170,7 +170,7 @@ public final class E4KStorageHostProbe {
         var external=backups(root.resolve("provider-source"),null);
         var other=o.run(NORMAL,()->external.export(s,identity(ALPHA),"canonical"));
         Path freshDoc=root.resolve("fresh-provider.zip");
-        VirtualSdPortableBackup.export(Files.newOutputStream(freshDoc,StandardOpenOption.CREATE_NEW),
+        VirtualSdPortableBackup.export(() -> Files.newOutputStream(freshDoc,StandardOpenOption.CREATE_NEW),
                 ()->Files.newInputStream(freshDoc),external,other,identity(ALPHA),
                 root.resolve("provider-check"),VirtualSdPortableBackup.NO_FAULT);
         o.run(NORMAL,()->{

@@ -54,7 +54,7 @@ public final class VirtualSdE4FPortableInteropProbe {
             throw new IOException("Backup snapshot does not match real core HEAD");
 
         ByteArrayOutputStream provider = new ByteArrayOutputStream(2 * 1024 * 1024);
-        VirtualSdPortableBackup.Export roundtrip = VirtualSdPortableBackup.export(provider,
+        VirtualSdPortableBackup.Export roundtrip = VirtualSdPortableBackup.export(() -> provider,
                 () -> new ByteArrayInputStream(provider.toByteArray()), exported, snapshot,
                 id, root.resolve("provider-readback-scratch"), VirtualSdPortableBackup.NO_FAULT);
         if (roundtrip.status != VirtualSdPortableBackup.Readback.VERIFIED_AFTER_CLEAN_WRITE ||

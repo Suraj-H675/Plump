@@ -618,12 +618,12 @@ final class E4SdBridge {
         if (ownership!=null) ownership.require(2*VirtualSdPortableBackup.MAX_ZIP+IMAGE_BYTES+E4K_METADATA_RESERVE);
         if (freeBytes() < FREE_FLOOR + IMAGE_BYTES)
             throw new IOException("SAF verification would cross the phone's storage safety floor");
-        OutputStream output;
-        try { output = app.getContentResolver().openOutputStream(selected, "wt"); }
-        catch (SecurityException denied) { throw new IOException("Selected SAF provider denied write access", denied); }
-        if (output == null) throw new IOException("Selected SAF document is not writable");
-        VirtualSdPortableBackup.Export result = VirtualSdPortableBackup.export(output,
-                () -> app.getContentResolver().openInputStream(selected),
+        VirtualSdPortableBackup.Export result = VirtualSdPortableBackup.export(() -> {
+                    try { return app.getContentResolver().openOutputStream(selected, "wt"); }
+                    catch (SecurityException denied) {
+                        throw new IOException("Selected SAF provider denied write access", denied);
+                    }
+                }, () -> app.getContentResolver().openInputStream(selected),
                 archive, source, identity(romSha),
                 root.resolve("portable-verification"), VirtualSdPortableBackup.NO_FAULT);
         E4JourneyEvidence.record(app, "SAF_EXPORT_PROVIDER_READBACK status=" + result.status +
