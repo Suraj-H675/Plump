@@ -10,6 +10,10 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Map;
 import java.util.TreeMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.LockSupport;
 
 import static org.junit.Assert.*;
 
@@ -93,6 +97,43 @@ public final class GbaFreshAdmissionTest {
         f.timelines.flushNativeIfChanged(id, branch.id, branch.saves, BATTERY);
         assertEquals(2, branch.saves.snapshotForPromotion(A).generation);
         assertEquals(1, f.battery.load(A).generation);
+    }
+
+    @Test public void pauseDuringPeriodicSaveLetsTheSelectorCommitBeforeStopping() throws Exception {
+        Fixture f = new Fixture(temporary.newFolder().toPath());
+        var id = game(A, REBUILT);
+        assertTrue(f.cold(id).mayLoad());
+        f.timelines.flushNativeIfChanged(id, null, f.battery, BATTERY);
+
+        var published = new CountDownLatch(1);
+        var journal = new GameSaveStore(f.battery.storageDirectory(), d -> {}, point -> {
+            if (point == GameSaveStore.WritePoint.AFTER_RECORD_MOVE) {
+                published.countDown();
+                LockSupport.parkNanos(TimeUnit.SECONDS.toNanos(5));
+                assertFalse("pause interrupted the save writer", Thread.currentThread().isInterrupted());
+            }
+        });
+        byte[] latest = {7, 8, 9, 0};
+        var periodic = new FutureTask<Void>(() -> {
+            f.timelines.flushNativeIfChanged(id, null, journal, latest);
+            return null;
+        });
+        Thread core = new Thread(periodic);
+        core.start();
+        try {
+            assertTrue(published.await(5, TimeUnit.SECONDS));
+            assertTrue(GameplayThreads.joinCore(core));
+            assertFalse("join returned while the save was active", core.isAlive());
+            periodic.get(1, TimeUnit.SECONDS);
+        } finally {
+            LockSupport.unpark(core);
+            core.join(2000);
+        }
+        f.timelines.flushNativeIfChanged(id, null, f.battery, latest);
+        var cold = new Fixture(f.root).cold(id);
+        assertTrue(cold.mayLoad());
+        assertEquals(2, cold.nativeGeneration);
+        assertArrayEquals(latest, cold.nativeSave);
     }
 
     @Test public void interruptedJournalPublicationCannotBeMistakenForAnIdleFlush() throws Exception {

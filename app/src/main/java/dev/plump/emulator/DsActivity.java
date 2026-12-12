@@ -2288,8 +2288,8 @@ public final class DsActivity extends Activity {
         return true;
         } catch (RuntimeException failure) {
             running.set(false);
-            join(emulatorThread);
-            join(audioThread);
+            GameplayThreads.joinCore(emulatorThread);
+            GameplayThreads.joinAudio(audioThread);
             return false;
         }
     }
@@ -2453,9 +2453,9 @@ public final class DsActivity extends Activity {
         long stopStart=System.nanoTime();
         resetGameplayInput();
         long joinStart=System.nanoTime();
-        boolean coreStopped = join(emulatorThread);
+        boolean coreStopped = GameplayThreads.joinCore(emulatorThread);
         long coreDone=System.nanoTime();
-        boolean audioStopped = join(audioThread);
+        boolean audioStopped = GameplayThreads.joinAudio(audioThread);
         if(BuildConfig.E4M_RUNTIME)E4JourneyEvidence.record(this,"E4R_QUIESCE inputUs="+((joinStart-stopStart)/1000)+
                 " frameJoinUs="+((coreDone-joinStart)/1000)+" audioJoinUs="+((System.nanoTime()-coreDone)/1000));
         if (!coreStopped || !audioStopped) {
@@ -2465,16 +2465,6 @@ public final class DsActivity extends Activity {
         emulatorThread = audioThread = null;
         if (coreReady) NativeDs.clearAudio();
         return save(true, 0);
-    }
-
-    private boolean join(Thread thread) {
-        if (thread == null) return true;
-        thread.interrupt();
-        try { thread.join(1800); } catch (InterruptedException interrupted) {
-            Thread.currentThread().interrupt();
-            return false;
-        }
-        return !thread.isAlive();
     }
 
     private boolean save(boolean report, long callbackRun) {

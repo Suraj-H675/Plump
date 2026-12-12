@@ -510,8 +510,8 @@ public final class MainActivity extends Activity {
         return true;
         } catch (RuntimeException failure) {
             running.set(false);
-            joinThread(coreThread);
-            joinThread(audioThread);
+            GameplayThreads.joinCore(coreThread);
+            GameplayThreads.joinAudio(audioThread);
             return false;
         }
     }
@@ -565,8 +565,8 @@ public final class MainActivity extends Activity {
         running.set(false);
         if (controls != null && nativeReady) controls.releaseAll();
         if (nativeReady) NativeCore.setButtons(0);
-        boolean coreStopped = joinThread(coreThread);
-        boolean audioStopped = joinThread(audioThread);
+        boolean coreStopped = GameplayThreads.joinCore(coreThread);
+        boolean audioStopped = GameplayThreads.joinAudio(audioThread);
         if (!coreStopped || !audioStopped) {
             message("Core or audio still stopping — no save was attempted");
             return false;
@@ -574,16 +574,6 @@ public final class MainActivity extends Activity {
         coreThread = audioThread = null;
         if (coreInitialized) NativeCore.discardAudio();
         return flushNativeSave(true, 0);
-    }
-
-    private boolean joinThread(Thread thread) {
-        if (thread == null) return true;
-        thread.interrupt();
-        try { thread.join(1800); } catch (InterruptedException interrupted) {
-            Thread.currentThread().interrupt();
-            return false;
-        }
-        return !thread.isAlive();
     }
 
     private boolean flushNativeSave(boolean reportFailure, long callbackRun) {
