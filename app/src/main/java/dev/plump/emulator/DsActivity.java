@@ -2497,11 +2497,11 @@ public final class DsActivity extends Activity {
     private boolean saveCartridge(boolean report,long callbackRun) {
         GameSaveStore destination = activeSaveStore == null ? saveStore : activeSaveStore;
         if (!loaded || frames == 0 || gameId == null || destination == null) return true;
+        String branchId = activeBranch == null ? null : activeBranch.id;
         boolean writeAttempted = false;
         try {
             if (activeIdentity == null || timelineStore == null)
                 throw new IOException("Active timeline identity is unavailable; cartridge save blocked");
-            String branchId = activeBranch == null ? null : activeBranch.id;
             long verifyStart=System.nanoTime();
             int size = NativeDs.saveSize();
             if (size == 0) {
@@ -2547,7 +2547,7 @@ public final class DsActivity extends Activity {
             return true;
         } catch (IOException failure) {
             if (writeAttempted && activeIdentity != null && timelineStore != null)
-                timelineStore.markAmbiguous(activeIdentity);
+                timelineStore.recordNativeFlushFailure(activeIdentity, branchId, destination, failure);
             if (callbackRun != 0) sessionOwner.noteSaveFailure(hostToken, callbackRun);
             if (report) message("DS cartridge SRAM NOT saved: " + failure.getMessage());
             else {

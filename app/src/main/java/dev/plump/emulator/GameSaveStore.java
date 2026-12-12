@@ -69,15 +69,27 @@ public final class GameSaveStore {
     public static final class SaveFailure extends IOException {
         private static final long serialVersionUID = 1L;
         public final FailureReason reason;
+        private final boolean unpublishedRecord;
 
         SaveFailure(FailureReason reason, String message) {
-            super(message);
-            this.reason = reason;
+            this(reason, message, null);
         }
 
         SaveFailure(FailureReason reason, String message, IOException cause) {
+            this(reason, message, cause, false);
+        }
+
+        private SaveFailure(FailureReason reason, String message, IOException cause,
+                            boolean unpublishedRecord) {
             super(message, cause);
             this.reason = reason;
+            this.unpublishedRecord = unpublishedRecord;
+        }
+
+        boolean isUnpublishedSpaceFailure() {
+            // A cleanup failure is attached to the exception before it escapes.
+            return unpublishedRecord && reason == FailureReason.STORAGE_FULL &&
+                    getSuppressed().length == 0;
         }
     }
 
@@ -444,6 +456,7 @@ public final class GameSaveStore {
             throws IOException {
         Path temp = null;
         SaveFailure failure = null;
+        boolean publicationAttempted = false;
         try {
             temp = Files.createTempFile(directory.toPath(), gameId + ".", ".pending");
             try (FileOutputStream raw = new FileOutputStream(temp.toFile());
@@ -469,11 +482,14 @@ public final class GameSaveStore {
                 }
             }
             Path target = slot(gameId, targetSlot).toPath();
+            publicationAttempted = true;
             moveAtomically(temp, target, WritePoint.BEFORE_RECORD_MOVE,
                     WritePoint.AFTER_RECORD_MOVE);
             syncDirectory();
         } catch (IOException exception) {
             failure = asFailure(exception, FailureReason.STORAGE_IO);
+            if (!publicationAttempted && failure.reason == FailureReason.STORAGE_FULL)
+                failure = new SaveFailure(failure.reason, failure.getMessage(), exception, true);
             throw failure;
         } finally {
             cleanupTemp(temp, failure);

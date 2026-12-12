@@ -51,6 +51,74 @@ public final class ActiveTimelineStoreTest {
                 DsCheckpointPair.FRONTEND, digest, "arm64-v8a", 1);
     }
 
+    @Test public void unpublishedDiskFullRetriesWithoutRiskingPreviouslyVerifiedProgress() throws Exception {
+        Path root = temporary.newFolder().toPath();
+        Path battery = root.resolve("native");
+        GameSaveStore normal = saves(battery);
+        ActiveTimelineStore timeline = timelines(root.resolve("timelines"));
+        HistoricalBranchStore history = branches(root.resolve("branches"));
+        assertTrue(coldWithInventory(timeline, ID, normal, history, root).mayLoad());
+        timeline.flushNativeIfChanged(ID, null, normal, NATIVE);
+        Map<String, String> previous = contents(root);
+        byte[] advance = bytes(256, 31);
+        GameSaveStore full = new GameSaveStore(battery.toFile(), ActiveTimelineStoreTest::syncSave, point -> {
+            if (point == GameSaveStore.WritePoint.RECORD_PARTIAL_WRITE) throw new IOException("ENOSPC");
+        });
+        GameSaveStore.SaveFailure refusal = assertThrows(GameSaveStore.SaveFailure.class,
+                () -> timeline.flushNativeIfChanged(ID, null, full, advance));
+        assertEquals(GameSaveStore.FailureReason.STORAGE_FULL, refusal.reason);
+        assertEquals(previous, contents(root));
+        ActiveTimelineStore cold = timelines(root.resolve("timelines"));
+        assertArrayEquals(NATIVE, cold.resolveExisting(ID, normal, history).nativeSave);
+        cold.flushNativeIfChanged(ID, null, normal, advance);
+        var accepted = cold.resolveExisting(ID, normal, history);
+        assertEquals(2, accepted.nativeGeneration);
+        assertArrayEquals(advance, accepted.nativeSave);
+        assertEquals(previous.get("native/" + ROM + ".1.sav"),
+                contents(root).get("native/" + ROM + ".1.sav"));
+    }
+
+    @Test public void diskFullAfterPublicationOrWithoutThePriorBindingStaysAmbiguous() throws Exception {
+        for (String fault : new String[]{"after-move", "recheck-fails", "selector"}) {
+            Path root = temporary.newFolder().toPath();
+            Path battery = root.resolve("native");
+            Path selectors = root.resolve("timelines");
+            GameSaveStore normal = saves(battery);
+            ActiveTimelineStore timeline = timelines(selectors);
+            HistoricalBranchStore history = branches(root.resolve("branches"));
+            assertTrue(coldWithInventory(timeline, ID, normal, history, root).mayLoad());
+            timeline.flushNativeIfChanged(ID, null, normal, NATIVE);
+            byte[] advance = bytes(256, 31);
+            Path oldSlot = battery.resolve(ROM + ".1.sav");
+            byte[] oldBytes = Files.readAllBytes(oldSlot);
+            if (fault.equals("selector")) {
+                var once = new java.util.concurrent.atomic.AtomicBoolean();
+                ActiveTimelineStore failing = new ActiveTimelineStore(selectors, ActiveTimelineStoreTest::sync,
+                        point -> {
+                            if (point == ActiveTimelineStore.FaultPoint.AFTER_TEMP_WRITE &&
+                                    once.compareAndSet(false, true)) throw new IOException("ENOSPC");
+                        });
+                assertThrows(IOException.class, () -> failing.flushNativeIfChanged(ID, null, normal, advance));
+            } else {
+                GameSaveStore failing = new GameSaveStore(battery.toFile(), ActiveTimelineStoreTest::syncSave,
+                        point -> {
+                            if (fault.equals("after-move") && point == GameSaveStore.WritePoint.AFTER_RECORD_MOVE)
+                                throw new IOException("ENOSPC");
+                            if (fault.equals("recheck-fails") && point == GameSaveStore.WritePoint.RECORD_PARTIAL_WRITE) {
+                                // A deliberately damaged older binding must never be assumed preserved.
+                                Files.write(oldSlot, new byte[]{7});
+                                throw new IOException("ENOSPC");
+                            }
+                        });
+                assertThrows(IOException.class, () -> timeline.flushNativeIfChanged(ID, null, failing, advance));
+            }
+            var after = timelines(selectors).resolveExisting(ID, normal, history);
+            assertEquals(fault, ActiveTimelineStore.Classification.AMBIGUOUS, after.classification);
+            assertFalse(after.mayLoad());
+            if (!fault.equals("recheck-fails")) assertArrayEquals(oldBytes, Files.readAllBytes(oldSlot));
+        }
+    }
+
     @Test public void differentCoreNeverLoadsOrRebindsCanonicalOrBranchHistory() throws Exception {
         checkPriorBuild(ID, gbaBuild(repeat('c')));
     }

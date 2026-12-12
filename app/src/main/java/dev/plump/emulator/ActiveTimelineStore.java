@@ -504,9 +504,24 @@ final class ActiveTimelineStore {
                     !sha256(snapshot).equals(pointer.nativeSha256))
                 throw new IOException("Active timeline native generation failed post-write verification");
         } catch (IOException failure) {
-            markAmbiguous(identity);
+            recordNativeFlushFailure(identity, branchId, target, failure);
             throw failure;
         }
+    }
+
+    /** Keep a still-verified selector retryable only when neither a journal
+     * publication nor its own temp cleanup is in doubt. */
+    synchronized void recordNativeFlushFailure(CheckpointStore.Identity identity, String branchId,
+            GameSaveStore target, IOException failure) {
+        if (failure instanceof GameSaveStore.SaveFailure save && save.isUnpublishedSpaceFailure()) {
+            try {
+                assertWritable(identity, branchId, target);
+                return;
+            } catch (IOException | RuntimeException unverified) {
+                // The previous binding must still be exact; do not guess recovery.
+            }
+        }
+        markAmbiguous(identity);
     }
 
     /** Called after every durable PLSV write; publishes and verifies the new selector generation. */
