@@ -27,10 +27,16 @@ public class DsButtonGeometryTest {
         assertEquals(DsButtonGeometry.bit(DsButtonGeometry.UP) |
                         DsButtonGeometry.bit(DsButtonGeometry.LEFT),
                 DsButtonGeometry.hit(true, .2f, .35f));
-        ButtonInputState left = new ButtonInputState(), right = new ButtonInputState();
-        left.setPointer(3, DsButtonGeometry.hit(true, .5f, .37f));
-        right.setPointer(17, DsButtonGeometry.hit(false, .74f, .48f));
-        right.setPointer(19, DsButtonGeometry.hit(false, .47f, .68f));
+        ButtonInputState left = new ButtonInputState(() -> true);
+        ButtonInputState right = new ButtonInputState(() -> true);
+        left.press(3);
+        right.press(17);
+        right.press(19);
+        left.beginFrame();
+        right.beginFrame();
+        left.sample(3, DsButtonGeometry.hit(true, .5f, .37f));
+        right.sample(17, DsButtonGeometry.hit(false, .74f, .48f));
+        right.sample(19, DsButtonGeometry.hit(false, .47f, .68f));
         assertEquals(DsButtonGeometry.bit(DsButtonGeometry.UP) |
                      DsButtonGeometry.bit(DsButtonGeometry.A) |
                      DsButtonGeometry.bit(DsButtonGeometry.B), left.mask() | right.mask());

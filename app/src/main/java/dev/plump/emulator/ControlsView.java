@@ -4,22 +4,20 @@ import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
-import android.view.MotionEvent;
-import android.view.View;
+
+import java.util.function.BooleanSupplier;
 
 /** One-screen Game Boy-family touch controls. Pointer IDs are independent and always released on CANCEL. */
-final class ControlsView extends View {
+final class ControlsView extends ButtonControlsView {
     interface Listener { void buttonsChanged(int mask); }
     private static final int B = 0, SELECT = 2, START = 3, UP = 4, DOWN = 5;
     private static final int LEFT = 6, RIGHT = 7, A = 8, L = 10, R = 11;
-    private final ButtonInputState pointers = new ButtonInputState();
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Listener listener;
-    private int mask;
     private boolean shoulderButtons = true;
 
-    ControlsView(Context context, Listener listener) {
-        super(context);
+    ControlsView(Context context, BooleanSupplier acceptsInput, Listener listener) {
+        super(context, acceptsInput);
         this.listener = listener;
         setBackgroundColor(Color.rgb(28, 30, 34));
         setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_YES);
@@ -40,16 +38,11 @@ final class ControlsView extends View {
                 : "Virtual Game Boy controls: D-pad, A, B, Start and Select");
     }
 
-    void releaseAll() {
-        pointers.clear();
-        publish();
-    }
-
     private float radius() { return Math.max(24f, Math.min(getWidth(), getHeight()) * 0.072f); }
 
     private static int bit(int id) { return 1 << id; }
 
-    private int buttonAt(float x, float y) {
+    @Override int hit(float x, float y) {
         float w = getWidth(), h = getHeight(), r = radius();
         if (w <= 0 || h <= 0) return 0;
         float dx = (x - w * .25f) / (w * .11f);
@@ -76,42 +69,10 @@ final class ControlsView extends View {
         return dx * dx + dy * dy <= r * r;
     }
 
-    private void publish() {
-        int next = pointers.mask();
-        if (mask != next) {
-            mask = next;
-            listener.buttonsChanged(next);
-            invalidate();
-        }
-    }
-
-    @Override public boolean onTouchEvent(MotionEvent event) {
-        int action = event.getActionMasked();
-        if (action == MotionEvent.ACTION_CANCEL) {
-            releaseAll();
-            return true;
-        }
-        int liftedIndex = (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_POINTER_UP)
-                ? event.getActionIndex() : -1;
-        pointers.clear();
-        for (int i = 0; i < event.getPointerCount(); i++) {
-            if (i == liftedIndex) continue;
-            int id = event.getPointerId(i);
-            int current = buttonAt(event.getX(i), event.getY(i));
-            pointers.setPointer(id, current);
-        }
-        publish();
-        if (action == MotionEvent.ACTION_UP) performClick();
-        return true;
-    }
-
-    @Override public boolean performClick() {
-        super.performClick();
-        return true;
-    }
+    @Override void buttonsChanged(int buttons) { listener.buttonsChanged(buttons); }
 
     private void circle(Canvas canvas, float x, float y, float r, String label, int key) {
-        paint.setColor((mask & bit(key)) != 0 ? Color.rgb(176, 192, 228) : Color.rgb(76, 80, 88));
+        paint.setColor((mask() & bit(key)) != 0 ? Color.rgb(176, 192, 228) : Color.rgb(76, 80, 88));
         canvas.drawCircle(x, y, r, paint);
         paint.setColor(Color.WHITE);
         paint.setTextAlign(Paint.Align.CENTER);

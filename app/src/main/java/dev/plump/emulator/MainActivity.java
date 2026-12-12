@@ -130,7 +130,8 @@ public final class MainActivity extends Activity {
         // Keep this View free of a background; the parent already supplies the
         // initial dark color before the first emulated frame arrives.
         root.addView(screen, new LinearLayout.LayoutParams(-1, -2));
-        controls = new ControlsView(this, this::sendButtons);
+        controls = new ControlsView(this,
+                () -> running.get() && sessionOwner.isCurrentRun(hostToken, runToken), this::sendButtons);
         root.addView(controls, new LinearLayout.LayoutParams(-1, 0, 1f));
         setContentView(root);
 

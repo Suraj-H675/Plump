@@ -136,7 +136,7 @@ public final class DsActivity extends Activity {
     private volatile boolean runtimeResumePending;
     private volatile long lastAudioStopNanos;
     private volatile long nextCaptureGapFrame;
-    private final Object captureInputGate=new Object();
+    private final DsInputGate captureInputGate = new DsInputGate();
     private boolean captureInputWindow;
     private int capturePresses,liveButtonMask;
 
@@ -209,10 +209,19 @@ public final class DsActivity extends Activity {
             setMeasuredDimension(width, width * 192 / 256);
         }
 
+        @Override protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+            super.onSizeChanged(w, h, oldw, oldh);
+            if (pointerId >= 0) release();
+        }
+
+        @Override public void onWindowFocusChanged(boolean focused) {
+            super.onWindowFocusChanged(focused);
+            if (!focused && pointerId >= 0) release();
+        }
+
         void release() {
             pointerId = -1;
-            if (coreReady && hostToken != null && sessionOwner.isCurrentHost(hostToken))
-                NativeDs.touch(false, 0, 0);
+            sendTouch(false, 0, 0);
             if (BuildConfig.E4B_JOURNEY) android.util.Log.i("PlumpE4B", "E4B_TOUCH_UP");
             E4JourneyEvidence.record(DsActivity.this, "TOUCH_UP");
         }
@@ -220,7 +229,12 @@ public final class DsActivity extends Activity {
         @Override public boolean onTouchEvent(MotionEvent event) {
             int action = event.getActionMasked();
             if (action == MotionEvent.ACTION_CANCEL) { release(); return true; }
-            if (action == MotionEvent.ACTION_DOWN) pointerId = event.getPointerId(event.getActionIndex());
+            if (action == MotionEvent.ACTION_DOWN) {
+                if (pointerId >= 0) release();
+                if (!hasWindowFocus() || !acceptsGameplayInput()) return true;
+                pointerId = event.getPointerId(event.getActionIndex());
+            }
+            if (pointerId < 0) return true;
             if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_POINTER_UP) {
                 if (pointerId == event.getPointerId(event.getActionIndex())) {
                     release();
@@ -229,12 +243,10 @@ public final class DsActivity extends Activity {
                 }
             }
             int index = event.findPointerIndex(pointerId);
-            if (index < 0) return true;
+            if (index < 0) { release(); return true; }
             float x = event.getX(index), y = event.getY(index);
             boolean inside = DsTouchMapper.inside(x, y, getWidth(), getHeight());
-            if (coreReady && hostToken != null && sessionOwner.isCurrentHost(hostToken) &&
-                    (inside ? sessionOwner.isCurrentRun(hostToken, runToken) : true)) {
-                NativeDs.touch(inside, DsTouchMapper.x(x, getWidth()), DsTouchMapper.y(y, getHeight()));
+            if (sendTouch(inside, DsTouchMapper.x(x, getWidth()), DsTouchMapper.y(y, getHeight()))) {
                 if (BuildConfig.E4B_JOURNEY && action == MotionEvent.ACTION_DOWN)
                     android.util.Log.i("PlumpE4B", "E4B_TOUCH_DOWN inside=" + inside +
                             " dsX=" + DsTouchMapper.x(x, getWidth()) +
@@ -430,8 +442,8 @@ public final class DsActivity extends Activity {
         screenRow.setMotionEventSplittingEnabled(true);
         screenRow.setGravity(Gravity.CENTER_HORIZONTAL);
         bottom = new TouchPanel();
-        left = new DsControlsView(this, true, this::sendButtons);
-        right = new DsControlsView(this, false, this::sendButtons);
+        left = new DsControlsView(this, true, this::acceptsGameplayInput, this::sendButtons);
+        right = new DsControlsView(this, false, this::acceptsGameplayInput, this::sendButtons);
         screenRow.addView(left);
         screenRow.addView(bottom);
         screenRow.addView(right);
@@ -806,17 +818,32 @@ public final class DsActivity extends Activity {
         if (portraitRoot != null) updateLowerLayout(portraitRoot.getWidth(), portraitRoot.getHeight());
     }
 
+    private boolean acceptsGameplayInput() {
+        return captureInputGate.ready() && running.get() && sessionOwner.isCurrentRun(hostToken, runToken);
+    }
+
+    private boolean sendTouch(boolean inside, int x, int y) {
+        if (!coreReady || hostToken == null || !sessionOwner.isCurrentHost(hostToken) ||
+                (inside && !sessionOwner.isCurrentRun(hostToken, runToken))) return false;
+        synchronized (captureInputGate) {
+            if (!captureInputGate.ready() || (inside && !running.get())) return false;
+            NativeDs.touch(inside, x, y);
+            return true;
+        }
+    }
+
     private void sendButtons() {
         if (coreReady && hostToken != null && sessionOwner.isCurrentHost(hostToken) && left != null && right != null) {
             int mask = left.mask() | right.mask();
             if (mask == 0 || sessionOwner.isCurrentRun(hostToken, runToken)) {
-                if(BuildConfig.E4M_RUNTIME) {
-                    synchronized(captureInputGate) {
-                        if(captureInputWindow && running.get())capturePresses|=mask&~liveButtonMask;
-                        liveButtonMask=mask;
-                        NativeDs.buttons(mask);
+                synchronized (captureInputGate) {
+                    if (!captureInputGate.ready() || (mask != 0 && !running.get())) return;
+                    if (BuildConfig.E4M_RUNTIME) {
+                        if (captureInputWindow) capturePresses |= mask & ~liveButtonMask;
+                        liveButtonMask = mask;
                     }
-                } else NativeDs.buttons(mask);
+                    NativeDs.buttons(mask);
+                }
                 if(BuildConfig.E4M_RUNTIME && mask!=0)inputEventNanos.set(System.nanoTime());
                 if (BuildConfig.E4B_JOURNEY)
                     android.util.Log.i("PlumpE4B", "E4B_BUTTON_MASK mask=" + mask);
@@ -2383,17 +2410,31 @@ public final class DsActivity extends Activity {
         }
     }
 
+    private void resetGameplayInput() {
+        boolean current = coreReady && hostToken != null && sessionOwner.isCurrentHost(hostToken);
+        final long ticket;
+        synchronized (captureInputGate) {
+            ticket = captureInputGate.stop();
+            capturePresses = liveButtonMask = 0;
+            captureInputWindow = false;
+            if (current) {
+                NativeDs.touch(false, 0, 0);
+                NativeDs.buttons(0);
+            }
+        }
+        runOnUiThread(() -> captureInputGate.resetOnUiThread(ticket, () -> {
+            if (bottom != null) bottom.release();
+            if (left != null) left.releaseAll();
+            if (right != null) right.releaseAll();
+        }));
+    }
+
     private boolean stopAndSave() {
         running.set(false);
         frameCheckpointMailbox.cancelPending();
         nextCaptureGapFrame=0;
         long stopStart=System.nanoTime();
-        if (bottom != null && coreReady) bottom.release();
-        if (left != null) left.releaseAll();
-        if (right != null) right.releaseAll();
-        if (coreReady) {
-            synchronized(captureInputGate){capturePresses=liveButtonMask=0;captureInputWindow=false;NativeDs.buttons(0);}
-        }
+        resetGameplayInput();
         long joinStart=System.nanoTime();
         boolean coreStopped = join(emulatorThread);
         long coreDone=System.nanoTime();
