@@ -209,6 +209,7 @@ final class EmulatorSessionOwner {
         StopResult stopResult;
         StopResult finalizationResult;
         boolean gameUnloaded;
+        boolean pauseUnresolved;
 
         Session(Console console, SessionReceiptStore.Console storageConsole, String gameId, Phase phase) {
             this.id = IDS.incrementAndGet();
@@ -589,6 +590,17 @@ final class EmulatorSessionOwner {
 
     boolean pause(HostToken token,String reason) { return pauseInternal(token,reason,true); }
 
+    /** UI hint only. A retry must still pass the entire pause transaction. */
+    synchronized boolean needsPauseRetry(HostToken token) {
+        Session current = sessionFor(token);
+        return current != null && current.phase == Phase.RECOVERY_REQUIRED && current.pauseUnresolved;
+    }
+
+    private synchronized void markPauseFailure(Session session) {
+        markRecovery(session, true);
+        session.pauseUnresolved = true;
+    }
+
     private boolean pauseInternal(HostToken token,String reason,boolean captureAuto) {
         transitions.lock();
         try {
@@ -600,6 +612,7 @@ final class EmulatorSessionOwner {
             synchronized (this) {
                 if (session.finalizationResult!=null) return true;
                 if (session.phase == Phase.PAUSED) return true;
+                session.pauseUnresolved = false;
                 session.phase = Phase.QUIESCING;
                 exclusiveConsole = token.console;
             }
@@ -607,12 +620,12 @@ final class EmulatorSessionOwner {
             if (stopped == null || !stopped.permitsRetirement() ||
                     (stopped.outcome != null &&
                             stopped.outcome != VirtualSdGenerationStore.Outcome.COMMITTED)) {
-                markRecovery(session, true);
+                markPauseFailure(session);
                 return false;
             }
             try { publish(session, SessionReceiptStore.State.PAUSED); }
             catch (IOException failure) {
-                markRecovery(session, true);
+                markPauseFailure(session);
                 return false;
             }
             synchronized (this) {
@@ -1259,6 +1272,7 @@ final class EmulatorSessionOwner {
     private boolean stopAndPublishPaused(HostEntry entry, Session session) {
         synchronized (this) {
             if (session.finalizationResult!=null) return true;
+            session.pauseUnresolved = false;
             session.phase = Phase.QUIESCING;
             exclusiveConsole = session.console;
         }
@@ -1266,11 +1280,11 @@ final class EmulatorSessionOwner {
         if (stopped == null || !stopped.permitsRetirement() ||
                 (stopped.outcome != null &&
                         stopped.outcome != VirtualSdGenerationStore.Outcome.COMMITTED)) {
-            markRecovery(session, true);
+            markPauseFailure(session);
             return false;
         }
         try { publish(session, SessionReceiptStore.State.PAUSED); }
-        catch (IOException failure) { markRecovery(session, true); return false; }
+        catch (IOException failure) { markPauseFailure(session); return false; }
         synchronized (this) {
             session.phase = Phase.PAUSED;
         }
@@ -1384,6 +1398,7 @@ final class EmulatorSessionOwner {
 
     private void markRecovery(Session session, boolean exclusive) {
         synchronized (this) {
+            session.pauseUnresolved = false;
             session.phase = Phase.RECOVERY_REQUIRED;
             if (exclusive) exclusiveConsole = session.console;
         }

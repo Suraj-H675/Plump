@@ -392,6 +392,44 @@ public final class EmulatorSessionOwnerTest {
         assertTrue(owner.isCurrentRun(newToken, second.lastRunToken));
     }
 
+    @Test public void failedPauseOffersRetryWithoutResumingOrTransferringTheRequest() throws Exception {
+        for (var console : EmulatorSessionOwner.Console.values()) {
+            EmulatorSessionOwner owner = new EmulatorSessionOwner();
+            FakeHost host = new FakeHost();
+            Path root = temporary.newFolder().toPath();
+            var token = attach(owner, root, console, host);
+            assertTrue(owner.initialize(token));
+            assertTrue(open(owner, token, GAME_A).opened);
+            assertTrue(owner.resume(token));
+            assertFalse(owner.needsPauseRetry(token));
+            host.stopResult = false;
+            for (int tap = 0; tap < 2; ++tap) {
+                assertFalse(owner.pause(token));
+                assertTrue(owner.needsPauseRetry(token));
+                assertFalse(owner.resume(token));
+                assertEquals(1, host.starts.get());
+                assertEquals(SessionReceiptStore.State.RUNNING, owner.readReceipt(console, GAME_A).state);
+            }
+            assertFalse(open(owner, token, GAME_B).opened);
+            assertTrue(owner.needsPauseRetry(token));
+            assertEquals(0, host.unloads.get());
+            host.stopResult = true;
+            assertTrue(owner.pause(token));
+            assertFalse(owner.needsPauseRetry(token));
+            assertEquals(SessionReceiptStore.State.PAUSED, owner.readReceipt(console, GAME_A).state);
+            assertEquals(1, host.starts.get());
+            assertTrue(owner.resume(token));
+            assertEquals(2, host.starts.get());
+            host.stopResult = false;
+            assertFalse(owner.pause(token));
+            host.stopResult = true;
+            assertTrue(owner.closeHost(token));
+            var replacement = attach(owner, root, console, new FakeHost());
+            assertFalse(owner.needsPauseRetry(token));
+            assertFalse(owner.needsPauseRetry(replacement));
+        }
+    }
+
     @Test public void receiptFailureBlocksStartAndUnresolvedPauseUntilPublicationRetry() throws Exception {
         Path root = temporary.newFolder().toPath();
         AtomicReference<SessionReceiptStore.Failpoint> fail = new AtomicReference<>();
@@ -411,14 +449,21 @@ public final class EmulatorSessionOwnerTest {
         long run = host.lastRunToken;
         assertTrue(owner.isCurrentRun(token, run));
         assertTrue(owner.noteSaveFailure(token, run));
+        assertFalse(owner.needsPauseRetry(token));
         assertFalse(owner.isCurrentRun(token, run));
         assertFalse(owner.resume(token));
 
         fail.set(SessionReceiptStore.Failpoint.BEFORE_RENAME);
         assertFalse(owner.pause(token));
+        assertTrue(owner.needsPauseRetry(token));
         assertFalse(owner.resume(token));
+        fail.set(SessionReceiptStore.Failpoint.BEFORE_RENAME);
+        assertFalse(open(owner, token, GAME_B).opened);
+        assertTrue(owner.needsPauseRetry(token));
         assertEquals(0, host.unloads.get());
         assertTrue(owner.pause(token));
+        assertFalse(owner.needsPauseRetry(token));
+        assertEquals(1, host.starts.get());
         assertFalse(owner.isCurrentRun(token, host.lastRunToken));
     }
 

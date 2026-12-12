@@ -2156,11 +2156,12 @@ public final class DsActivity extends Activity {
             return;
         }
         if (!loaded) { message("Choose an NDS test ROM first"); return; }
-        if (!userPaused) {
+        boolean ordinary = "production".equals(BuildConfig.FLAVOR);
+        if (!userPaused || (ordinary && sessionOwner.needsPauseRetry(hostToken))) {
             userPaused = true;
-            pauseButton.setText("Resume");
             long pauseStart=SystemClock.elapsedRealtimeNanos();
             boolean saved = sessionOwner.pause(hostToken);
+            pauseButton.setText(ordinary && !saved ? R.string.pause_retry : R.string.pause_resume);
             if(BuildConfig.E4M_RUNTIME) E4JourneyEvidence.record(this,"E4P_PAUSE success="+saved+" frames="+frames+" ms="+((SystemClock.elapsedRealtimeNanos()-pauseStart)/1000000));
             if (BuildConfig.E4_SLICE && (!BuildConfig.E4L_GENERAL || e4Active!=null))
                 e4Update(new E4JourneyStatus(saved ? E4JourneyStatus.State.PAUSED_UNSAVED :
@@ -2883,6 +2884,8 @@ public final class DsActivity extends Activity {
     @Override protected void onResume() {
         super.onResume();
         foreground=true;
+        if ("production".equals(BuildConfig.FLAVOR) && loaded && userPaused)
+            pauseButton.setText(sessionOwner.needsPauseRetry(hostToken) ? R.string.pause_retry : R.string.pause_resume);
         if(BuildConfig.E4M_RUNTIME && supportsCoherentCheckpoint()) {
             if(loaded && !userPaused && !e4Switching && !runtimePrompt && !runtimePicker &&
                     !sessionOwner.isCurrentRun(hostToken,runToken))resumeRuntimeAsync();

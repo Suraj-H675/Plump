@@ -453,10 +453,11 @@ public final class MainActivity extends Activity {
 
     private void togglePause() {
         if (!gameLoaded) { message("Choose a Game Boy-family ROM first"); return; }
-        if (!userPaused) {
+        if (!userPaused || sessionOwner.needsPauseRetry(hostToken)) {
             userPaused = true;
-            pauseButton.setText("Resume");
-            if (sessionOwner.pause(hostToken)) message("Paused — cartridge save and session receipt flushed");
+            boolean paused = sessionOwner.pause(hostToken);
+            pauseButton.setText(paused ? R.string.pause_resume : R.string.pause_retry);
+            if (paused) message("Paused — cartridge save and session receipt flushed");
             else message("Pause is unresolved — save or receipt failed; switching and resume are blocked");
         } else {
             if (!activityResumed) return;
@@ -670,6 +671,8 @@ public final class MainActivity extends Activity {
     @Override protected void onResume() {
         super.onResume();
         activityResumed = true;
+        if (gameLoaded && userPaused)
+            pauseButton.setText(sessionOwner.needsPauseRetry(hostToken) ? R.string.pause_retry : R.string.pause_resume);
         if (gameLoaded && !userPaused && !sessionOwner.resume(hostToken))
             message("GBA resume blocked; previous stop, save or receipt is unresolved");
         documentImport.resume();
