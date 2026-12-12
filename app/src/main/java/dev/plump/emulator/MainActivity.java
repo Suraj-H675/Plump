@@ -8,6 +8,8 @@ import android.media.AudioFormat;
 import android.media.AudioManager;
 import android.media.AudioTrack;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.SystemClock;
 import android.system.Os;
 import android.system.OsConstants;
@@ -30,6 +32,8 @@ import java.util.concurrent.locks.LockSupport;
 
 /** P2-only single-screen native emulator host; library/visual polish belongs to later gates. */
 public final class MainActivity extends Activity {
+    private final CartridgeImport documentImport = new CartridgeImport(new Handler(Looper.getMainLooper())::post);
+    private Button openButton;
     private static final int PICK_ROM = 42;
     private final AtomicBoolean running = new AtomicBoolean(false);
     private final EmulatorSessionOwner sessionOwner = EmulatorSessionOwner.process();
@@ -98,10 +102,10 @@ public final class MainActivity extends Activity {
         status.setText("Select a Game Boy, Game Boy Color, or Game Boy Advance ROM");
         status.setPadding(dp(8), dp(10), dp(4), dp(10));
         bar.addView(status, new LinearLayout.LayoutParams(0, dp(62), 1f));
-        Button open = new Button(this);
-        open.setText("Open");
-        open.setOnClickListener(v -> openRom());
-        bar.addView(open, new LinearLayout.LayoutParams(dp(80), dp(56)));
+        openButton = new Button(this);
+        openButton.setText(R.string.cartridge_open);
+        openButton.setOnClickListener(v -> openRom());
+        bar.addView(openButton, new LinearLayout.LayoutParams(dp(80), dp(56)));
         Button ds = new Button(this);
         ds.setText("DS");
         ds.setOnClickListener(v -> startActivity(new Intent(this, DsActivity.class)));
@@ -273,6 +277,11 @@ public final class MainActivity extends Activity {
     }
 
     private void openRom() {
+        if (documentImport.cancel()) {
+            openButton.setText(R.string.cartridge_open);
+            message(getString(R.string.cartridge_canceled));
+            return;
+        }
         if (!nativeReady) { message("Core or save storage not available"); return; }
         Intent picker = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         picker.putExtra(Intent.EXTRA_LOCAL_ONLY, true);
@@ -290,6 +299,24 @@ public final class MainActivity extends Activity {
         super.onActivityResult(request, result, data);
         if (request != PICK_ROM || result != RESULT_OK || data == null || data.getData() == null) return;
         if (!nativeReady) return;
+        if ("production".equals(BuildConfig.FLAVOR)) {
+            if (isFinishing() || !sessionOwner.isCurrentHost(hostToken)) return;
+            var resolver = getApplicationContext().getContentResolver();
+            var uri = data.getData();
+            var start = documentImport.start(RuntimeRomReader.Cartridge.GAME_BOY,
+                    () -> resolver.openInputStream(uri), (bytes, warning) -> {
+                        openButton.setText(R.string.cartridge_open);
+                        if (!nativeReady || isFinishing() || !sessionOwner.isCurrentHost(hostToken)) return;
+                        if (warning != null) message(warning);
+                        else openCartridge(bytes);
+                    });
+            if (start == CartridgeImport.Started.YES) {
+                openButton.setText(R.string.cartridge_cancel);
+                message(getString(R.string.cartridge_checking));
+            } else if (start == CartridgeImport.Started.BUSY)
+                message(getString(R.string.cartridge_reader_busy));
+            return;
+        }
         byte[] rom;
         try {
             rom = RuntimeRomReader.readSelected(RuntimeRomReader.Cartridge.GAME_BOY,
@@ -298,6 +325,10 @@ public final class MainActivity extends Activity {
             message(exception.getMessage());
             return;
         }
+        openCartridge(rom);
+    }
+
+    private void openCartridge(byte[] rom) {
         int nativeFormat = NativeCore.classifyRom(rom);
         SessionReceiptStore.Console cartridge = cartridgeFor(nativeFormat);
         if (cartridge == null || (!"production".equals(BuildConfig.FLAVOR)
@@ -661,16 +692,22 @@ public final class MainActivity extends Activity {
         activityResumed = true;
         if (gameLoaded && !userPaused && !sessionOwner.resume(hostToken))
             message("GBA resume blocked; previous stop, save or receipt is unresolved");
+        documentImport.resume();
     }
 
     @Override protected void onPause() {
         activityResumed = false;
+        if (documentImport.pause()) {
+            openButton.setText(R.string.cartridge_open);
+            message(getString(R.string.cartridge_backgrounded));
+        }
         if (hostToken != null && !sessionOwner.pause(hostToken))
             message("GBA background pause unresolved; core switch and resume are blocked");
         super.onPause();
     }
 
     @Override protected void onDestroy() {
+        documentImport.close();
         if (hostToken != null && !sessionOwner.closeHost(hostToken))
             android.util.Log.e("Plump", "GBA host close unresolved; retaining core ownership to prevent unsafe reuse");
         super.onDestroy();

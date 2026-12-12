@@ -9,6 +9,7 @@ import android.media.AudioManager;
 import android.media.AudioTrack;
 import android.net.Uri;
 import android.os.Bundle;
+import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.system.Os;
@@ -51,6 +52,7 @@ public final class DsActivity extends Activity {
     private SurfaceView topDisplay;
     private LinearLayout screenRow, extraControls, portraitRoot;
     private Button pauseButton, expandButton;
+    private final CartridgeImport documentImport = new CartridgeImport(new Handler(Looper.getMainLooper())::post);
     private TextView status;
     private GameSaveStore saveStore;
     private SessionReceiptStore sessionReceipts;
@@ -852,6 +854,11 @@ public final class DsActivity extends Activity {
     }
 
     private void openRom() {
+        if (documentImport.cancel()) {
+            runtimeOpenButton.setText(R.string.cartridge_open);
+            message(getString(R.string.cartridge_canceled));
+            return;
+        }
         if (!coreReady) { message("DS core is not initialized"); return; }
         Intent picker = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         picker.putExtra(Intent.EXTRA_LOCAL_ONLY, true);
@@ -914,6 +921,24 @@ public final class DsActivity extends Activity {
             return;
         }
         if (request != REQUEST_ROM || result != RESULT_OK || data == null || data.getData() == null || !coreReady) return;
+        if ("production".equals(BuildConfig.FLAVOR)) {
+            if (isFinishing() || !sessionOwner.isCurrentHost(hostToken)) return;
+            var resolver = getApplicationContext().getContentResolver();
+            Uri uri = data.getData();
+            var start = documentImport.start(RuntimeRomReader.Cartridge.DS,
+                    () -> resolver.openInputStream(uri), (bytes, warning) -> {
+                        runtimeOpenButton.setText(R.string.cartridge_open);
+                        if (!coreReady || isFinishing() || !sessionOwner.isCurrentHost(hostToken)) return;
+                        if (warning != null) message(warning);
+                        else openRomBytes(bytes);
+                    });
+            if (start == CartridgeImport.Started.YES) {
+                runtimeOpenButton.setText(R.string.cartridge_cancel);
+                message(getString(R.string.cartridge_checking));
+            } else if (start == CartridgeImport.Started.BUSY)
+                message(getString(R.string.cartridge_reader_busy));
+            return;
+        }
         byte[] bytes;
         try {
             bytes = RuntimeRomReader.readSelected(RuntimeRomReader.Cartridge.DS,
@@ -2875,10 +2900,15 @@ public final class DsActivity extends Activity {
         }
         if (loaded && !userPaused && !e4Switching && !runtimePrompt && !runtimePicker && !sessionOwner.resume(hostToken))
             message("DS resume blocked; prior stop, save or receipt is unresolved");
+        documentImport.resume();
     }
 
     @Override protected void onPause() {
         foreground=false;
+        if (documentImport.pause()) {
+            runtimeOpenButton.setText(R.string.cartridge_open);
+            message(getString(R.string.cartridge_backgrounded));
+        }
         if(BuildConfig.E4M_RUNTIME && supportsCoherentCheckpoint() && hostToken!=null) {
             if(!e4Switching || automaticQueued.get() || periodicStoppedForBackground || runtimeResumePending) {
                 stopForLifecycle();
@@ -2951,6 +2981,7 @@ public final class DsActivity extends Activity {
     }
 
     @Override protected void onDestroy() {
+        documentImport.close();
         if(BuildConfig.E4M_RUNTIME) {
             e4Destroyed=true;
             synchronized(automaticLifecycleGate) {

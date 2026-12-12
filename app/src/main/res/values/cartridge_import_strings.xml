@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="cartridge_open">Open</string>
+    <string name="cartridge_cancel">Cancel</string>
+    <string name="cartridge_checking">Reading cartridge…</string>
+    <string name="cartridge_canceled">Cartridge check canceled. The current game was kept.</string>
+    <string name="cartridge_backgrounded">Cartridge check canceled while away. Choose the file again.</string>
+    <string name="cartridge_reader_busy">The previous file check is still finishing. Try again shortly.</string>
+</resources>

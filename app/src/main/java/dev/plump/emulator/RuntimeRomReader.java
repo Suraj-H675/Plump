@@ -30,9 +30,20 @@ final class RuntimeRomReader {
 
     /** Only pass these messages to the UI, not provider paths or exceptions. */
     static byte[] readSelected(Cartridge cartridge, Document document) throws IOException {
-        try (InputStream input = document.open()) {
-            if (input == null) throw new IOException("Missing document stream");
-            return readChunks(input, cartridge.minimum, cartridge.limit, () -> false);
+        return readSelected(cartridge, document, () -> false);
+    }
+
+    static byte[] readSelected(Cartridge cartridge, Document document, BooleanSupplier cancelled)
+            throws IOException {
+        try {
+            byte[] bytes;
+            check(cancelled);
+            try (InputStream input = document.open()) {
+                if (input == null) throw new IOException("Missing document stream");
+                bytes = readChunks(input, cartridge.minimum, cartridge.limit, cancelled);
+            }
+            check(cancelled);
+            return bytes;
         } catch (OutOfMemoryError limited) {
             // Preserve the paused game. Report allocation failure here, after
             // the reader has unwound and its temporary chunks can be reclaimed.
