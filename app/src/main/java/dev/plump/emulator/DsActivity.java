@@ -2251,7 +2251,7 @@ public final class DsActivity extends Activity {
                             "ms p99Core=" + timings.percentileMillis(99) +
                             "ms audioUnderruns=" + audioUnderruns.get();
                     android.util.Log.i("PlumpDS", metrics);
-                    if (!BuildConfig.E4_SLICE) runOnUiThread(() -> {
+                    if (!BuildConfig.E4_SLICE && !"production".equals(BuildConfig.FLAVOR)) runOnUiThread(() -> {
                         if (sessionOwner.isCurrentRun(hostToken, token)) message("DS " + metrics);
                     });
                     timings.reset();

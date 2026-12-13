@@ -491,7 +491,8 @@ public final class MainActivity extends Activity {
                     String diagnostics = NativeCore.videoDiagnostics();
                     String consoleLabel = displayedCartridge.name();
                     android.util.Log.i("Plump", consoleLabel + " video " + diagnostics);
-                    runOnUiThread(() -> {
+                    // Keep the production status available for cartridge guidance.
+                    if (!"production".equals(BuildConfig.FLAVOR)) runOnUiThread(() -> {
                         if (sessionOwner.isCurrentRun(hostToken, token)) message(consoleLabel + " " + diagnostics);
                     });
                 }
