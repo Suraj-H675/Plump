@@ -2510,8 +2510,9 @@ public final class DsActivity extends Activity {
             long verifyStart=System.nanoTime();
             int size = NativeDs.saveSize();
             if (size == 0) {
-                // Homebrew virtual SD files are NOT cartridge SRAM.
-                timelineStore.assertWritable(activeIdentity, branchId, destination);
+                // Zero can also mean the core's SRAM is unavailable. It may
+                // skip capture only if the verified timeline has no native save.
+                timelineStore.assertNoNativeSave(activeIdentity, branchId, destination);
                 return true;
             }
             if (size < 0 || size > 1024 * 1024)

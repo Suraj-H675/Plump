@@ -51,6 +51,21 @@ public final class ActiveTimelineStoreTest {
                 DsCheckpointPair.FRONTEND, digest, "arm64-v8a", 1);
     }
 
+    @Test public void onlyVerifiedEmptyTimelineMaySkipAnUnavailableNativeSave() throws Exception {
+        Path root = temporary.newFolder().toPath();
+        GameSaveStore canonical = saves(root.resolve("native"));
+        ActiveTimelineStore timeline = timelines(root.resolve("timelines"));
+        HistoricalBranchStore history = branches(root.resolve("branches"));
+        assertTrue(coldWithInventory(timeline, ID, canonical, history, root).mayLoad());
+        timeline.assertNoNativeSave(ID, null, canonical);
+
+        timeline.flushNativeIfChanged(ID, null, canonical, NATIVE);
+        var before = contents(root);
+        assertThrows(IOException.class, () -> timeline.assertNoNativeSave(ID, null, canonical));
+        assertEquals(before, contents(root));
+        assertArrayEquals(NATIVE, timeline.verifiedCanonical(ID, canonical).bytes);
+    }
+
     @Test public void unpublishedDiskFullRetriesWithoutRiskingPreviouslyVerifiedProgress() throws Exception {
         Path root = temporary.newFolder().toPath();
         Path battery = root.resolve("native");

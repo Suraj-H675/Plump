@@ -472,10 +472,22 @@ final class ActiveTimelineStore {
     /** Called before any core save write. It proves the committed selector still owns the target journal. */
     synchronized void assertWritable(CheckpointStore.Identity identity, String branchId,
                                      GameSaveStore target) throws IOException {
+        verifiedActiveNative(identity, branchId, target);
+    }
+
+    synchronized void assertNoNativeSave(CheckpointStore.Identity identity, String branchId,
+                                         GameSaveStore target) throws IOException {
+        if (verifiedActiveNative(identity, branchId, target).generation != 0)
+            throw new IOException("Native save is unavailable; previously saved progress was kept");
+    }
+
+    // Callers hold this timeline's monitor while verifying the committed route and exact bytes.
+    private GameSaveStore.Recovery verifiedActiveNative(CheckpointStore.Identity identity, String branchId,
+                                                        GameSaveStore target) throws IOException {
         promotions.assertUnblocked(identity);
         Entry entry = requireCommitted(identity);
         requireTimeline(entry, branchId);
-        requireNative(target, identity, entry.nativeGeneration, entry.nativeSha256);
+        return requireNative(target, identity, entry.nativeGeneration, entry.nativeSha256);
     }
 
     /** Only a verified committed selector and its exact durable bytes may
