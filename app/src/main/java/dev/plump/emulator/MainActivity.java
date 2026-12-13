@@ -400,7 +400,8 @@ public final class MainActivity extends Activity {
                             android.util.Log.i("Plump", "Native SRAM restore readback VERIFIED: generation="
                                     + timeline[0].nativeGeneration + " bytes=" + timeline[0].nativeSave.length);
                         }
-                        activeRom = rom.clone();
+                        // The production reader hands off a private array; JNI only reads it.
+                        activeRom = "production".equals(BuildConfig.FLAVOR) ? rom : rom.clone();
                         gameId = identity;
                         framesRun = 0;
                         gameLoaded = true;

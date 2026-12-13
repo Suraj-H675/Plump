@@ -1700,7 +1700,8 @@ public final class DsActivity extends Activity {
                                     " restored="+(timeline[0].nativeSave!=null)+" generation="+timeline[0].nativeGeneration+
                                     (BuildConfig.E4M_RUNTIME?" branch="+(activeBranch==null?"canonical":activeBranch.id):""));
                         loaded = true;
-                        activeRom = BuildConfig.E4M_RUNTIME ? bytes : bytes.clone();
+                        // The production reader hands off a private array; JNI only reads it.
+                        activeRom = "production".equals(BuildConfig.FLAVOR) || BuildConfig.E4M_RUNTIME ? bytes : bytes.clone();
                         activeRuntime=runtime;
                         gameId = identity;
                         frames = 0;
