@@ -329,7 +329,16 @@ public final class MainActivity extends Activity {
     }
 
     private void openCartridge(byte[] rom) {
-        int nativeFormat = NativeCore.classifyRom(rom);
+        final int nativeFormat;
+        try {
+            nativeFormat = NativeCore.classifyRom(rom);
+        } catch (OutOfMemoryError exhausted) {
+            // JNI may need a separate copy before the current game can be replaced.
+            message(gameLoaded
+                    ? "Not enough memory to check this cartridge. Current game kept; save and reopen Plump to try again."
+                    : "Not enough memory to check this cartridge. Reopen Plump and try again.");
+            return;
+        }
         SessionReceiptStore.Console cartridge = cartridgeFor(nativeFormat);
         if (cartridge == null || (!"production".equals(BuildConfig.FLAVOR)
                 && cartridge != SessionReceiptStore.Console.GBA)) {
