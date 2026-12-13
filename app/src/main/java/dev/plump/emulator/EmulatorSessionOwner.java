@@ -512,23 +512,30 @@ final class EmulatorSessionOwner {
             Session old;
             synchronized (this) { old = sessions.get(token.console); }
             if (old != null) {
-                // Do not stop, flush, unload, or close a usable game for a known-bad replacement.
-                // The actual loader must still validate the incoming game after retirement.
-                String blocker;
-                try { blocker = loader.replacementBlocker(); }
-                catch (RuntimeException | OutOfMemoryError unavailable) {
-                    return new OpenResult(false, "Incoming game could not be checked; current game kept", prior);
-                }
-                if (blocker != null) return new OpenResult(false, blocker, prior);
-                if (!stopAndPublishPaused(entry, old))
-                    return new OpenResult(false, "Previous session did not stop, save and publish safely", prior);
-                if (!finalizeBeforeUnload(entry, old))
-                    return new OpenResult(false,
-                            "Previous game's storage could not be committed or cleaned up; switch blocked", prior);
-                try { entry.host.unloadGame(); }
-                catch (RuntimeException failure) {
-                    markRecovery(old, true);
-                    return new OpenResult(false, "Previous core unload failed", prior);
+                // A CLOSED receipt can fail after successful native unload.
+                // Retry that durable boundary without re-entering the retired game.
+                if (!old.gameUnloaded) {
+                    // Do not stop, flush, unload, or close a usable game for a known-bad replacement.
+                    // The actual loader must still validate the incoming game after retirement.
+                    String blocker;
+                    try { blocker = loader.replacementBlocker(); }
+                    catch (RuntimeException | OutOfMemoryError unavailable) {
+                        return new OpenResult(false, "Incoming game could not be checked; current game kept", prior);
+                    }
+                    if (blocker != null) return new OpenResult(false, blocker, prior);
+                    if (!stopAndPublishPaused(entry, old))
+                        return new OpenResult(false, "Previous session did not stop, save and publish safely", prior);
+                    if (!finalizeBeforeUnload(entry, old))
+                        return new OpenResult(false,
+                                "Previous game's storage could not be committed or cleaned up; switch blocked", prior);
+                    try {
+                        entry.host.unloadGame();
+                        old.gameUnloaded = true;
+                    }
+                    catch (RuntimeException failure) {
+                        markRecovery(old, true);
+                        return new OpenResult(false, "Previous core unload failed", prior);
+                    }
                 }
                 try { publish(old, SessionReceiptStore.State.CLOSED); }
                 catch (IOException publicationFailure) {

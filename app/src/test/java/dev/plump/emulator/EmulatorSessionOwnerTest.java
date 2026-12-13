@@ -676,6 +676,95 @@ public final class EmulatorSessionOwnerTest {
         }
     }
 
+    @Test public void gbaCanRetryReplacementCloseBeforeRename() throws Exception {
+        replacementCloseRetry(EmulatorSessionOwner.Console.GBA,
+                SessionReceiptStore.Failpoint.BEFORE_RENAME, SessionReceiptStore.State.PAUSED);
+    }
+
+    @Test public void gbaCanRetryReplacementCloseAfterRename() throws Exception {
+        replacementCloseRetry(EmulatorSessionOwner.Console.GBA,
+                SessionReceiptStore.Failpoint.BEFORE_DIRECTORY_FSYNC, SessionReceiptStore.State.CLOSED);
+    }
+
+    @Test public void dsCanRetryReplacementCloseBeforeRename() throws Exception {
+        replacementCloseRetry(EmulatorSessionOwner.Console.DS,
+                SessionReceiptStore.Failpoint.BEFORE_RENAME, SessionReceiptStore.State.PAUSED);
+    }
+
+    @Test public void dsCanRetryReplacementCloseAfterRename() throws Exception {
+        replacementCloseRetry(EmulatorSessionOwner.Console.DS,
+                SessionReceiptStore.Failpoint.BEFORE_DIRECTORY_FSYNC, SessionReceiptStore.State.CLOSED);
+    }
+
+    private void replacementCloseRetry(EmulatorSessionOwner.Console console,
+            SessionReceiptStore.Failpoint refusal, SessionReceiptStore.State observedBeforeRecovery)
+            throws Exception {
+        Path root = temporary.newFolder().toPath();
+        var storeConsole = SessionReceiptStore.Console.valueOf(console.name());
+        var host = new FakeHost();
+        var owner = new EmulatorSessionOwner();
+        var unavailable = new java.util.concurrent.atomic.AtomicBoolean(true);
+        var receipts = new SessionReceiptStore(root, point -> {
+            if (host.unloads.get() == 1 && unavailable.get() && point == refusal)
+                throw new IOException("synthetic close receipt storage refusal");
+        });
+        var token = owner.attach(console, host, receipts);
+        assertTrue(owner.initialize(token));
+        assertTrue(open(owner, token, GAME_A).opened);
+        assertTrue(owner.resume(token));
+        AtomicInteger preflights = new AtomicInteger();
+        AtomicInteger loads = new AtomicInteger();
+        long[] latestInterruptedGeneration = {0};
+        var loader = new EmulatorSessionOwner.GameLoader() {
+            @Override public String replacementBlocker() {
+                preflights.incrementAndGet();
+                // Both production hosts clear the previous cartridge identity after unload.
+                return host.unloads.get() == 0 ? null : "Previous native identity no longer exists";
+            }
+            @Override public String loadAndRestore() {
+                var boundary = receipts.read(storeConsole, GAME_A);
+                assertEquals(SessionReceiptStore.State.CLOSED, boundary.state);
+                assertTrue("A fresh durable publication was required after storage recovered",
+                        boundary.receipt.generation > latestInterruptedGeneration[0]);
+                loads.incrementAndGet();
+                return null;
+            }
+            @Override public void discardFailedLoad() { fail("no load failure expected"); }
+        };
+
+        var first = owner.open(token, GAME_B, loader);
+        assertFalse(first.opened);
+        assertTrue(first.error.contains("close receipt"));
+        var interrupted = receipts.read(storeConsole, GAME_A);
+        assertEquals(observedBeforeRecovery, interrupted.state);
+        assertFalse(owner.resume(token)); // It is not safe to resume the unloaded game.
+        var blockedRetry = owner.open(token, GAME_B, loader);
+        assertFalse(blockedRetry.opened); // Still unavailable.
+        assertEquals(1, host.stops.get());
+        assertEquals(1, host.unloads.get());
+        assertEquals(0, host.shutdowns.get());
+        assertEquals(0, loads.get());
+        assertEquals(SessionReceiptStore.State.UNKNOWN, receipts.read(storeConsole, GAME_B).state);
+        var stillInterrupted = receipts.read(storeConsole, GAME_A);
+        assertEquals(observedBeforeRecovery, stillInterrupted.state);
+        if (refusal == SessionReceiptStore.Failpoint.BEFORE_RENAME)
+            assertEquals(interrupted.receipt.generation, stillInterrupted.receipt.generation);
+        latestInterruptedGeneration[0] = stillInterrupted.receipt.generation;
+
+        unavailable.set(false);
+        var retry = owner.open(token, GAME_B, loader);
+        assertTrue(console + ": " + retry.error, retry.opened);
+        assertTrue(blockedRetry.error.contains("close receipt"));
+        assertEquals(1, preflights.get()); // Old-cartridge preflight cannot be reconstructed.
+        assertEquals(1, host.stops.get());
+        assertEquals(1, host.unloads.get());
+        assertEquals(0, host.shutdowns.get());
+        assertEquals(1, loads.get());
+        assertEquals(SessionReceiptStore.State.PAUSED, receipts.read(storeConsole, GAME_B).state);
+        assertTrue(owner.resume(token));
+        assertTrue(owner.closeHost(token));
+    }
+
     @Test public void failedNativeUnloadCannotBeRecordedAsCleanShutdown() throws Exception {
         Path root = temporary.newFolder().toPath();
         EmulatorSessionOwner owner = new EmulatorSessionOwner();
