@@ -483,10 +483,15 @@ static jstring loadCoreLocked(JNIEnv* env, jbyteArray bytes) {
     // the host input allocation after retro_load_game is redundant.
     std::vector<uint8_t>().swap(rom);
 #endif
-    if (!accepted) {
+    // The pinned core can accept content to show its error screen. That
+    // state exposes no system RAM, unlike a playable DS even without SRAM.
+    constexpr unsigned systemRamRegion = 2; // RETRO_MEMORY_SYSTEM_RAM
+    constexpr size_t dsMainRamBytes = 4u * 1024 * 1024;
+    if (!accepted || api.memorySize(systemRamRegion) != dsMainRamBytes) {
         api.unload(); // Clean up any partially loaded core tasks/console.
         unload();
-        return problem(env, "melonDS rejected DS ROM");
+        return problem(env, accepted ? "melonDS did not initialize a playable DS console"
+                                     : "melonDS rejected DS ROM");
     }
     loaded = true;
     AvInfo av{};

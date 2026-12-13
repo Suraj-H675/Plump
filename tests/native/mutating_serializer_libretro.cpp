@@ -42,7 +42,12 @@ extern "C" void retro_get_system_av_info(AvInfo* info) {
     info->timing = {60.0, 32768.0};
 }
 extern "C" void* retro_get_memory_data(unsigned type) { return type == 0 ? saveRam : nullptr; }
-extern "C" size_t retro_get_memory_size(unsigned type) { return type == 0 ? sizeof(saveRam) : 0; }
+extern "C" size_t retro_get_memory_size(unsigned type) {
+#ifndef PLUMP_TEST_MGBA_CLASSIFIER
+    if (type == 2) return 4u * 1024 * 1024; // Playable DS main RAM shape.
+#endif
+    return type == 0 ? sizeof(saveRam) : 0;
+}
 extern "C" size_t retro_serialize_size() {
     return std::getenv("PLUMP_TEST_OVERSIZED_STATE") ? 64 * 1024 * 1024 + 1 : 32;
 }

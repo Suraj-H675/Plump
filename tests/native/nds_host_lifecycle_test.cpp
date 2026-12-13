@@ -293,6 +293,7 @@ int main(int argc, char** argv) {
     assert(!Java_dev_plump_emulator_NativeDs_captureCheckpoint(env, nullptr));
 #endif
     load(env, input);                        // first game, callbacks and surfaces
+    assert(Java_dev_plump_emulator_NativeDs_saveSize(env, nullptr) == 0); // Licensed input fixture has no SRAM.
     frames(env, 90, true);
     Java_dev_plump_emulator_NativeDs_unload(env, nullptr);
     Java_dev_plump_emulator_NativeDs_unload(env, nullptr); // idempotent
