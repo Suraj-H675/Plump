@@ -591,7 +591,13 @@ public final class MainActivity extends Activity {
             if (activeIdentity == null || !gameId.equals(activeIdentity.romSha256) || timelineStore == null)
                 throw new IOException("Active timeline identity is unavailable; native write blocked");
             String branchId = activeBranch == null ? null : activeBranch.id;
-            byte[] data = NativeCore.snapshotSaveRam();
+            byte[] data;
+            try {
+                data = NativeCore.snapshotSaveRam();
+            } catch (OutOfMemoryError exhausted) {
+                // The JNI byte-array allocation failed before any journal or selector write.
+                throw new IOException("Insufficient memory for a complete cartridge SRAM snapshot");
+            }
             if (data == null) {
                 if (branchId == null && NativeCore.hasNoBattery()) {
                     GameSaveStore.Recovery verified = timelineStore.verifiedCanonical(activeIdentity, destination);
