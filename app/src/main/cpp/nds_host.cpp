@@ -478,9 +478,9 @@ static jstring loadCoreLocked(JNIEnv* env, jbyteArray bytes) {
     const GameInfo content{"plump-local.nds", rom.data(), rom.size(), nullptr};
     needsCoreReset = true; // A failed load may also leave partial core state.
     const bool accepted=api.load(&content);
-#ifdef PLUMP_E4M_RUNTIME
-    // Exact accepted frontend GameInfo owns its own deep copy. Retaining
-    // the host input allocation after retro_load_game is redundant.
+#if !defined(PLUMP_E3_DLDI_TEST) || defined(PLUMP_E4M_RUNTIME)
+    // The stock and E4M builds deep-copy the content in their own GameInfo.
+    // Unqualified older lab variants retain their existing input lifetime.
     std::vector<uint8_t>().swap(rom);
 #endif
     // The pinned core can accept content to show its error screen. That

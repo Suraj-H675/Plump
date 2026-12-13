@@ -35,48 +35,7 @@ extern "C" int ANativeWindow_lock(ANativeWindow* s, ANativeWindow_Buffer* b, voi
 }
 extern "C" int ANativeWindow_unlockAndPost(ANativeWindow* s) { ++s->posts; return 0; }
 extern "C" int __android_log_print(int, const char*, const char*, ...) { return 0; }
-// This linker wrapper sees allocations in the JNI frontend test binary only.
-// The pinned core owns and allocates its own copy inside its shared library.
-static size_t observedRomSize = 0;
-static void* observedRomAllocation = nullptr;
-static bool observedRomReleased = false;
-extern "C" void* __real__Znwm(size_t);
-extern "C" void __real__ZdlPv(void*) noexcept;
-extern "C" void __real__ZdlPvm(void*, size_t) noexcept;
-extern "C" void* __wrap__Znwm(size_t size) {
-    void* result = __real__Znwm(size);
-    if (observedRomSize != 0 && observedRomSize == size) {
-        assert(!observedRomAllocation && "one exact native frontend input allocation");
-        observedRomAllocation = result;
-    }
-    return result;
-}
-static void observeRelease(void* pointer) {
-    if (pointer && pointer == observedRomAllocation) {
-        observedRomReleased = true;
-        observedRomAllocation = nullptr;
-    }
-}
-extern "C" void __wrap__ZdlPv(void* pointer) noexcept {
-    observeRelease(pointer);
-    __real__ZdlPv(pointer);
-}
-extern "C" void __wrap__ZdlPvm(void* pointer, size_t size) noexcept {
-    observeRelease(pointer);
-    __real__ZdlPvm(pointer, size);
-}
-static void observeRomCopy(jsize bytes) {
-    assert(bytes >= 192 && !observedRomAllocation);
-    observedRomSize = static_cast<size_t>(bytes);
-    observedRomReleased = false;
-}
-static bool romCopyIsReleased() {
-    observedRomSize = 0;
-    if (observedRomReleased && !observedRomAllocation) return true;
-    std::fprintf(stderr, "frontend retained its redundant native ROM allocation after mGBA opened the cartridge\n");
-    return false;
-}
-
+#include "rom_allocation_probe.hpp"
 #include "plump_host.cpp"
 
 #define N(name) Java_dev_plump_emulator_NativeCore_##name

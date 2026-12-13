@@ -151,12 +151,20 @@ static std::pair<std::vector<uint8_t>, std::vector<uint8_t>> checkpointCapture(J
     return {std::move(arrays[0]), std::move(arrays[1])};
 }
 #endif
+#include "rom_allocation_probe.hpp"
+
 static void load(JNIEnv* env, const std::vector<uint8_t>& rom) {
     jbyteArray data = bytes(env, rom);
+#ifndef PLUMP_TEST_OLD_ADAPTER
+    observeRomCopy(env->GetArrayLength(data));
+#endif
     std::string error = consume(env, Java_dev_plump_emulator_NativeDs_load(env, nullptr, data));
     env->DeleteLocalRef(data);
     if (!error.empty()) std::fprintf(stderr, "DS load failed: %s\n", error.c_str());
     assert(error.empty());
+#ifndef PLUMP_TEST_OLD_ADAPTER
+    if (!romCopyIsReleased()) std::exit(1);
+#endif
 }
 static void reject(JNIEnv* env, const std::vector<uint8_t>& rom) {
     jbyteArray data = bytes(env, rom);

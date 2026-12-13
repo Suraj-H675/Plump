@@ -29,7 +29,7 @@ compiler=(g++ -std=c++17 -O2 -Wall -Wextra -Werror \
     -I"$root/tests/native/android-host-stubs" \
     -I"$root/app/src/main/cpp" \
     -I"$java_home/include" -I"$java_home/include/linux")
-libs=(-L"$java_home/lib/server" -Wl,-rpath,"$java_home/lib/server" -Wl,--export-dynamic -ldl -pthread -ljvm)
+libs=(-L"$java_home/lib/server" -Wl,-rpath,"$java_home/lib/server" -Wl,--export-dynamic,--wrap=_Znwm,--wrap=_ZdlPv,--wrap=_ZdlPvm -ldl -pthread -ljvm)
 "${compiler[@]}" "$root/tests/native/nds_host_lifecycle_test.cpp" \
     "${libs[@]}" -o "$work/nds_host_lifecycle_test"
 
