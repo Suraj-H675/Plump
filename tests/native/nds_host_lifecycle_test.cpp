@@ -178,15 +178,21 @@ static void frames(JNIEnv* env, int count, bool sound) {
     assert(topPosts - startTop >= static_cast<unsigned>(count - 1));
     assert(bottomPosts - startBottom >= static_cast<unsigned>(count - 1));
     if (sound) {
-        jshortArray output = env->NewShortArray(131072);
+        jshortArray output = env->NewShortArray(2048);
         assert(output);
-        const jint count = Java_dev_plump_emulator_NativeDs_drain(env, nullptr, output);
-        assert(count > 0);
-        std::vector<jshort> pcm(count);
-        env->GetShortArrayRegion(output, 0, count, pcm.data());
+        std::array<jshort, 2048> pcm;
+        bool nonzero = false;
+        jint total = 0;
+        while (const jint samples = Java_dev_plump_emulator_NativeDs_drain(env, nullptr, output)) {
+            assert(samples > 0 && samples <= static_cast<jint>(pcm.size()));
+            env->GetShortArrayRegion(output, 0, samples, pcm.data());
+            assert(!env->ExceptionCheck());
+            nonzero |= std::any_of(pcm.begin(), pcm.begin() + samples, [](jshort v) { return v != 0; });
+            total += samples;
+        }
         env->DeleteLocalRef(output);
-        assert(std::any_of(pcm.begin(), pcm.end(), [](jshort v) { return v != 0; }));
-        std::printf("Real callback audio: %d samples, nonzero PCM\n", count);
+        assert(total > 0 && nonzero);
+        std::printf("Real callback audio: %d samples, nonzero PCM\n", total);
     }
     std::printf("Real frame advancement: %d frames, both surfaces posted\n", count);
 }

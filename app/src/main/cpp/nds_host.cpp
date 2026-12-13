@@ -3,6 +3,7 @@
 #include <android/native_window_jni.h>
 #include <android/log.h>
 #include <dlfcn.h>
+#include "pcm_drain.hpp"
 #include "nds_pixels.hpp"
 #include "nds_cartridge_family.hpp"
 
@@ -831,21 +832,7 @@ Java_dev_plump_emulator_NativeDs_bottomSurface(JNIEnv* env, jclass, jobject surf
 }
 extern "C" JNIEXPORT jint JNICALL
 Java_dev_plump_emulator_NativeDs_drain(JNIEnv* env, jclass, jshortArray output) {
-    if (!output) return 0;
-    const size_t cap = env->GetArrayLength(output);
-    std::vector<int16_t> samples;
-    {
-        std::lock_guard<std::mutex> lock(audioMutex);
-        const size_t size = std::min(cap, audioCount) & ~static_cast<size_t>(1);
-        samples.reserve(size);
-        for (size_t i = 0; i < size; ++i) {
-            samples.push_back(audioBuffer[audioRead]);
-            audioRead = (audioRead + 1) % AUDIO_CAPACITY;
-        }
-        audioCount -= size;
-    }
-    if (!samples.empty()) env->SetShortArrayRegion(output, 0, samples.size(), samples.data());
-    return samples.size();
+    return plump::drainPcm(env, output, audioMutex, audioBuffer, audioRead, audioCount);
 }
 extern "C" JNIEXPORT void JNICALL
 Java_dev_plump_emulator_NativeDs_clearAudio(JNIEnv*, jclass) { emptyAudio(); }

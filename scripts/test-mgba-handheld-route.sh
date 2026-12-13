@@ -12,6 +12,17 @@ core="${PLUMP_MGBA_HOST_CORE:-}"
 java="${JAVA_HOME:-$(dirname "$(dirname "$(readlink -f "$(command -v javac)")")")}"
 cmake="${PLUMP_CMAKE:-$sdk/cmake/3.22.1/bin/cmake}"
 "$cmake" "-DPLUMP_MGBA_INCLUDE=$include" -P "$root/app/src/main/cpp/verify_mgba_rom_headers.cmake"
+# Exercise both real adapter drains with synthetic input and forced allocation refusal.
+# The fixture uses a small JNI table and no Android/audio device or loaded core.
+for adapter in mgba ds; do
+  extra=()
+  if [[ "$adapter" == ds ]]; then extra+=(-DPLUMP_TEST_DS_PCM); fi
+  "${CXX:-g++}" -std=c++17 -O2 -Wall -Wextra -Werror -isystem "$include" \
+    -I"$root/tests/native/android-host-stubs" -I"$root/app/src/main/cpp" -I"$java/include" \
+    -I"$java/include/linux" "$root/tests/native/pcm_drain_test.cpp" "${extra[@]}" \
+    -Wl,--wrap=_Znwm -ldl -pthread -o "$work/pcm-$adapter"
+  "$work/pcm-$adapter"
+done
 if [[ -z "$core" ]]; then
   # Use the pinned source prepared by the Android build, never the Android .so.
   # Keep the native test build private and disposable; do not fetch anything here.

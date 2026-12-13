@@ -3,6 +3,7 @@
 #include <android/native_window_jni.h>
 #include <android/log.h>
 #include <dlfcn.h>
+#include "pcm_drain.hpp"
 #include "rgb565_blit.hpp"
 #include <mgba/gb/interface.h>
 #include <mgba/gba/interface.h>
@@ -616,21 +617,7 @@ Java_dev_plump_emulator_NativeCore_videoDiagnostics(JNIEnv* env, jclass) {
 
 extern "C" JNIEXPORT jint JNICALL
 Java_dev_plump_emulator_NativeCore_drainAudio(JNIEnv* env, jclass, jshortArray samples) {
-    if (!samples) return 0;
-    const size_t max = static_cast<size_t>(env->GetArrayLength(samples));
-    std::vector<int16_t> copied;
-    {
-        std::lock_guard<std::mutex> lock(audioMutex);
-        size_t n = std::min(audioCount, max) & ~static_cast<size_t>(1);
-        copied.reserve(n);
-        for (size_t i = 0; i < n; ++i) {
-            copied.push_back(audioRing[audioHead]);
-            audioHead = (audioHead + 1) % AUDIO_CAPACITY;
-        }
-        audioCount -= n;
-    }
-    if (!copied.empty()) env->SetShortArrayRegion(samples, 0, static_cast<jsize>(copied.size()), copied.data());
-    return static_cast<jint>(copied.size());
+    return plump::drainPcm(env, samples, audioMutex, audioRing, audioHead, audioCount);
 }
 
 extern "C" JNIEXPORT void JNICALL
