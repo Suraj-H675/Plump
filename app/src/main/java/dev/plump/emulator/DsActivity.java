@@ -2423,8 +2423,13 @@ public final class DsActivity extends Activity {
                 if(BuildConfig.E4M_RUNTIME)E4JourneyEvidence.record(this,"E4R_AUDIO_STOP auto="+automaticQueued.get()+
                         " submitted="+submitted+" played="+Integer.toUnsignedLong(output.getPlaybackHeadPosition())+
                         " underruns="+output.getUnderrunCount());
-                output.pause(); output.flush(); output.release();
-            } catch (IllegalStateException ignored) { }
+                output.pause();
+                output.flush();
+            } catch (IllegalStateException ignored) {
+            } finally {
+                // An uninitialized or invalidated track can throw before it is flushed.
+                try { output.release(); } catch (IllegalStateException ignored) { }
+            }
         }
     }
 

@@ -557,7 +557,14 @@ public final class MainActivity extends Activity {
             sessionOwner.noteSaveFailure(hostToken, token);
         } finally {
             if (track != null) {
-                try { track.pause(); track.flush(); track.release(); } catch (IllegalStateException ignored) { }
+                try {
+                    track.pause();
+                    track.flush();
+                } catch (IllegalStateException ignored) {
+                } finally {
+                    // Still release when Android rejects pause on an uninitialized track.
+                    try { track.release(); } catch (IllegalStateException ignored) { }
+                }
             }
         }
     }
