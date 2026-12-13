@@ -519,7 +519,8 @@ public final class MainActivity extends Activity {
         audioThread = new Thread(() -> pumpAudio(token), "Plump-audio");
         audioThread.start();
         return true;
-        } catch (RuntimeException failure) {
+        } catch (RuntimeException | OutOfMemoryError failure) {
+            // Starting the second worker may fail after the first is running.
             running.set(false);
             GameplayThreads.joinCore(coreThread);
             GameplayThreads.joinAudio(audioThread);

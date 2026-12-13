@@ -2287,7 +2287,8 @@ public final class DsActivity extends Activity {
         audioThread = new Thread(() -> pumpAudio(token), "Plump-DS-audio");
         audioThread.start();
         return true;
-        } catch (RuntimeException failure) {
+        } catch (RuntimeException | OutOfMemoryError failure) {
+            // Starting the second worker may fail after the first is running.
             running.set(false);
             GameplayThreads.joinCore(emulatorThread);
             GameplayThreads.joinAudio(audioThread);
