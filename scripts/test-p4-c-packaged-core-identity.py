@@ -127,6 +127,30 @@ def production_outputs(build, variant, requested_apk=None):
     return apk, classes, stripped
 
 
+def require_16k_load_alignment(label, data):
+    """Check PT_LOAD alignment for ELF64 bytes already identified as AArch64."""
+    page_size = 16 * 1024
+    program_header = struct.Struct("<IIQQQQQQ")
+    start, = struct.unpack_from("<Q", data, 32)  # e_phoff
+    entry_size, count = struct.unpack_from("<HH", data, 54)  # e_phentsize, e_phnum
+    if (start < 64 or entry_size != program_header.size or count in (0, 0xffff)
+            or start + entry_size * count > len(data)):
+        raise VerificationError(f"{label}: invalid or unavailable ELF program headers")
+
+    loadable = False
+    for index in range(count):
+        kind, _, offset, address, _, _, _, alignment = program_header.unpack_from(
+            data, start + index * entry_size)
+        if kind != 1:  # PT_LOAD
+            continue
+        loadable = True
+        if (alignment < page_size or (alignment & (alignment - 1))
+                or (address - offset) % alignment):
+            raise VerificationError(f"{label}: PT_LOAD {index} is not aligned for 16 KiB Android pages")
+    if not loadable:
+        raise VerificationError(f"{label}: ELF has no PT_LOAD segment")
+
+
 def native_payloads(archive, variant, stripped_dir):
     names = archive.namelist()
     expected = {"lib/arm64-v8a/" + filename for filename in NATIVE_FILES}
@@ -143,6 +167,7 @@ def native_payloads(archive, variant, stripped_dir):
         if (len(data) < 64 or data[:7] != b"\x7fELF\x02\x01\x01"
                 or struct.unpack_from("<HHI", data, 16) != (3, 183, 1)):
             raise VerificationError(f"{variant}: {filename} is not an AArch64 ELF shared object")
+        require_16k_load_alignment(f"{variant}: {filename}", data)
         if regular_file(stripped_dir / filename).read_bytes() != data:
             raise VerificationError(f"{variant}: Gradle stripped ELF differs from APK: {filename}")
         payloads[filename] = data

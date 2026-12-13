@@ -15,11 +15,19 @@ HOSTS = ("libplump_host.so", "libplump_ds_host.so")
 
 
 def elf(label):
-    # An ELF64, little-endian AArch64 shared-object header suffices for offline fixtures.
-    header = bytearray(64)
+    # Synthetic ELF64/AArch64 with two load descriptors, not runnable code.
+    payload = label.encode()
+    header = bytearray(64 + 2 * 56)
     header[:7] = b"\x7fELF\x02\x01\x01"
     struct.pack_into("<HHI", header, 16, 3, 183, 1)
-    return bytes(header) + label.encode()
+    struct.pack_into("<Q", header, 32, 64)  # e_phoff
+    struct.pack_into("<HHH", header, 52, 64, 56, 2)  # e_ehsize, e_phentsize, e_phnum
+    size = len(header) + len(payload)
+    struct.pack_into("<IIQQQQQQ", header, 64, 1, 5, 0, 0, 0, size, size, 16384)
+    offset = len(header)
+    struct.pack_into("<IIQQQQQQ", header, 120, 1, 6, offset, 32768 + offset, 0,
+                     len(payload), len(payload), 16384)
+    return bytes(header) + payload
 
 SCRIPT = Path(__file__).resolve().parents[2] / "scripts/test-p4-c-packaged-core-identity.py"
 SPEC = importlib.util.spec_from_file_location("packaged_identity", SCRIPT)
@@ -190,6 +198,47 @@ class ProductionVariants(unittest.TestCase):
                         patch.object(verifier.subprocess, "check_output", side_effect=[badging, manifest]), \
                         self.assertRaisesRegex(verifier.VerificationError, "native inventory|AArch64 ELF|Gradle stripped ELF|non-regular native entry"):
                     verifier.verify_apk(apk, kind, "", False, self.root, "", "aapt", stripped)
+
+    def test_native_payloads_reject_incompatible_load_segment_geometry(self):
+        apk, _, stripped = self.outputs()
+        with ZipFile(apk) as archive:
+            pristine = {n: archive.read(n) for n in archive.namelist()}
+        label = "lib/arm64-v8a/" + HOSTS[0]
+        expected = pristine[label]
+        cases = (
+            ("4 KiB second PT_LOAD", "<Q", 120 + 48, 4096, "16 KiB"),
+            ("non-power-of-two alignment", "<Q", 120 + 48, 24576, "16 KiB"),
+            ("offset/address not congruent", "<Q", 120 + 16, 0x8100, "16 KiB"),
+            ("missing program table", "<H", 56, 0, "program headers"),
+            ("truncated program table", "<Q", 32, len(expected) - 8, "program headers"),
+            ("invalid program entry size", "<H", 54, 40, "program headers"),
+            ("missing PT_LOAD", "<I", 64, 4, "PT_LOAD"),
+        )
+        for reason, fmt, offset, value, text in cases:
+            payload = bytearray(expected)
+            struct.pack_into(fmt, payload, offset, value)
+            if reason == "missing PT_LOAD":
+                struct.pack_into("<I", payload, 120, 4)
+            with self.subTest(reason=reason):
+                # Even byte-identical APK and stripped output must refuse this shape.
+                self.write_native_variant(apk, stripped, pristine, label, bytes(payload))
+                with ZipFile(apk) as archive, self.assertRaisesRegex(verifier.VerificationError, text):
+                    verifier.native_payloads(archive, "debug", stripped)
+
+        # Greater valid alignment is compatible when offset/VA agree with it.
+        wider = bytearray(expected)
+        struct.pack_into("<Q", wider, 120 + 48, 32768)
+        self.write_native_variant(apk, stripped, pristine, label, bytes(wider))
+        with ZipFile(apk) as archive:
+            actual = verifier.native_payloads(archive, "debug", stripped)
+        self.assertEqual(actual[HOSTS[0]], bytes(wider))
+
+    @staticmethod
+    def write_native_variant(apk, stripped, original, mutated_name, changed):
+        with ZipFile(apk, "w") as archive:
+            for name, data in original.items():
+                archive.writestr(name, changed if name == mutated_name else data)
+        (stripped / Path(mutated_name).name).write_bytes(changed)
 
     def test_absent_apk_is_not_replaced_by_an_old_build_type(self):
         self.apks["debug"].unlink()
