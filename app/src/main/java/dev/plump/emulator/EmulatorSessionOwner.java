@@ -202,6 +202,7 @@ final class EmulatorSessionOwner {
     }
 
     private enum Phase { PAUSED, RUNNING, QUIESCING, RECOVERY_REQUIRED }
+    private enum FailureNotice { AUDIO, SAVE }
 
     private static final class Session {
         final long id;
@@ -217,11 +218,11 @@ final class EmulatorSessionOwner {
         StopResult finalizationResult;
         boolean gameUnloaded;
         boolean pauseUnresolved;
-        boolean audioFailureNoticePending;
+        FailureNotice pendingFailureNotice;
 
         // Caller holds the owner monitor. A later phase must not revive an old UI notice.
         void transitionTo(Phase next) {
-            audioFailureNoticePending = false;
+            pendingFailureNotice = null;
             phase = next;
         }
 
@@ -310,16 +311,22 @@ final class EmulatorSessionOwner {
         }
     }
 
-    /** Consumes the exact owner-admitted audio notice without reviving it after a transition. */
     boolean takeAudioFailureNotice(HostToken token, long runToken) {
-        synchronized (this) {
-            Session session = sessionFor(token);
-            if (session == null || !session.audioFailureNoticePending || session.runToken != runToken ||
-                    session.phase != Phase.RECOVERY_REQUIRED || exclusiveConsole != session.console)
-                return false;
-            session.audioFailureNoticePending = false;
-            return true;
-        }
+        return takeFailureNotice(token, runToken, FailureNotice.AUDIO);
+    }
+
+    boolean takeSaveFailureNotice(HostToken token, long runToken) {
+        return takeFailureNotice(token, runToken, FailureNotice.SAVE);
+    }
+
+    /** Consumes only the owner-admitted warning still owed to this exact run. */
+    private synchronized boolean takeFailureNotice(HostToken token, long runToken, FailureNotice kind) {
+        Session session = sessionFor(token);
+        if (session == null || session.pendingFailureNotice != kind || session.runToken != runToken ||
+                session.phase != Phase.RECOVERY_REQUIRED || exclusiveConsole != session.console)
+            return false;
+        session.pendingFailureNotice = null;
+        return true;
     }
 
     boolean hasLoadedGame(HostToken token) {
@@ -749,21 +756,21 @@ final class EmulatorSessionOwner {
     }
 
     boolean noteSaveFailure(HostToken token, long runToken) {
-        return noteRunFailure(token, runToken, false);
+        return noteRunFailure(token, runToken, FailureNotice.SAVE);
     }
 
     boolean noteAudioFailure(HostToken token, long runToken) {
-        return noteRunFailure(token, runToken, true);
+        return noteRunFailure(token, runToken, FailureNotice.AUDIO);
     }
 
-    private boolean noteRunFailure(HostToken token, long runToken, boolean audioNotice) {
+    private boolean noteRunFailure(HostToken token, long runToken, FailureNotice kind) {
         synchronized (this) {
             HostEntry host = token == null ? null : hosts.get(token.console);
             Session session = token == null ? null : sessions.get(token.console);
             if (host == null || host.token.value != token.value || session == null ||
                     session.phase != Phase.RUNNING || session.runToken != runToken) return false;
             session.transitionTo(Phase.RECOVERY_REQUIRED);
-            session.audioFailureNoticePending = audioNotice;
+            session.pendingFailureNotice = kind;
             exclusiveConsole = token.console;
             return true;
         }

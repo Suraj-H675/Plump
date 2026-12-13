@@ -931,6 +931,38 @@ public final class EmulatorSessionOwnerTest {
         assertTrue(owner.closeHost(token));
     }
 
+    @Test public void saveAndAudioWarningsRequireMatchingOwnerRunAndKind() throws Exception {
+        for (boolean save : new boolean[]{true, false}) {
+            var owner = new EmulatorSessionOwner();
+            var host = new FakeHost();
+            var token = attach(owner, temporary.newFolder().toPath(), EmulatorSessionOwner.Console.GBA, host);
+            assertTrue(owner.initialize(token));
+            assertTrue(open(owner, token, GAME_A).opened && owner.resume(token));
+            long run = host.lastRunToken;
+            assertTrue(save ? owner.noteSaveFailure(token, run) : owner.noteAudioFailure(token, run));
+            assertFalse(owner.takeSaveFailureNotice(token, run + 1));
+            assertFalse(save ? owner.takeAudioFailureNotice(token, run) : owner.takeSaveFailureNotice(token, run));
+            assertTrue(save ? owner.takeSaveFailureNotice(token, run) : owner.takeAudioFailureNotice(token, run));
+            assertFalse(owner.takeSaveFailureNotice(token, run));
+            assertFalse(owner.takeAudioFailureNotice(token, run));
+            assertTrue(owner.closeHost(token));
+        }
+    }
+
+    @Test public void completedPausePermanentlyFencesQueuedSaveWarningDespiteLaterFailedClose() throws Exception {
+        var owner = new EmulatorSessionOwner();
+        var host = new FakeHost();
+        var token = attach(owner, temporary.newFolder().toPath(), EmulatorSessionOwner.Console.DS, host);
+        assertTrue(owner.initialize(token));
+        assertTrue(open(owner, token, GAME_A).opened && owner.resume(token));
+        long run = host.lastRunToken;
+        assertTrue(owner.noteSaveFailure(token, run));
+        assertTrue(owner.pause(token));
+        host.failShutdown = true;
+        assertFalse(owner.closeHost(token));
+        assertFalse(owner.takeSaveFailureNotice(token, run));
+    }
+
     @Test public void failedNativeUnloadCannotBeRecordedAsCleanShutdown() throws Exception {
         Path root = temporary.newFolder().toPath();
         EmulatorSessionOwner owner = new EmulatorSessionOwner();

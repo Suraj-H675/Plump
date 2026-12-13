@@ -2567,16 +2567,12 @@ public final class DsActivity extends Activity {
         } catch (IOException failure) {
             if (writeAttempted && activeIdentity != null && timelineStore != null)
                 timelineStore.recordNativeFlushFailure(activeIdentity, branchId, destination, failure);
-            if (callbackRun != 0) sessionOwner.noteSaveFailure(hostToken, callbackRun);
+            boolean admitted = callbackRun != 0 && sessionOwner.noteSaveFailure(hostToken, callbackRun);
             if (report) message("DS cartridge SRAM NOT saved: " + failure.getMessage());
-            else {
-                String identity = gameId;
-                runOnUiThread(() -> {
-                    if (hostToken != null && sessionOwner.isCurrentHost(hostToken) &&
-                            identity != null && identity.equals(gameId))
-                        message("DS periodic cartridge save failed: " + failure.getMessage());
-                });
-            }
+            else if (admitted) runOnUiThread(() -> {
+                if (sessionOwner.takeSaveFailureNotice(hostToken, callbackRun))
+                    message("DS periodic cartridge save failed: " + failure.getMessage());
+            });
             return false;
         }
     }

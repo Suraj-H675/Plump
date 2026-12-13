@@ -626,16 +626,12 @@ public final class MainActivity extends Activity {
             timelineStore.flushNativeIfChanged(activeIdentity, branchId, destination, data);
             return true;
         } catch (IOException exception) {
-            if (callbackRun != 0) sessionOwner.noteSaveFailure(hostToken, callbackRun);
+            boolean admitted = callbackRun != 0 && sessionOwner.noteSaveFailure(hostToken, callbackRun);
             if (reportFailure) message("Native save NOT written: " + exception.getMessage());
-            else {
-                String identity = gameId;
-                runOnUiThread(() -> {
-                    if (hostToken != null && sessionOwner.isCurrentHost(hostToken) &&
-                            identity != null && identity.equals(gameId))
-                        message("Periodic native save failed: " + exception.getMessage());
-                });
-            }
+            else if (admitted) runOnUiThread(() -> {
+                if (sessionOwner.takeSaveFailureNotice(hostToken, callbackRun))
+                    message("Periodic native save failed: " + exception.getMessage());
+            });
             return false;
         }
     }
