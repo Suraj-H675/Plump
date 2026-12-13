@@ -210,6 +210,13 @@ final class EmulatorSessionOwner {
         StopResult finalizationResult;
         boolean gameUnloaded;
         boolean pauseUnresolved;
+        boolean audioFailureNoticePending;
+
+        // Caller holds the owner monitor. A later phase must not revive an old UI notice.
+        void transitionTo(Phase next) {
+            audioFailureNoticePending = false;
+            phase = next;
+        }
 
         Session(Console console, SessionReceiptStore.Console storageConsole, String gameId, Phase phase) {
             this.id = IDS.incrementAndGet();
@@ -296,6 +303,18 @@ final class EmulatorSessionOwner {
         }
     }
 
+    /** Consumes the exact owner-admitted audio notice without reviving it after a transition. */
+    boolean takeAudioFailureNotice(HostToken token, long runToken) {
+        synchronized (this) {
+            Session session = sessionFor(token);
+            if (session == null || !session.audioFailureNoticePending || session.runToken != runToken ||
+                    session.phase != Phase.RECOVERY_REQUIRED || exclusiveConsole != session.console)
+                return false;
+            session.audioFailureNoticePending = false;
+            return true;
+        }
+    }
+
     boolean hasLoadedGame(HostToken token) {
         synchronized (this) {
             HostEntry host = token == null ? null : hosts.get(token.console);
@@ -359,7 +378,7 @@ final class EmulatorSessionOwner {
                 synchronized (this) {
                     // The loaded core still contains the branch session's in-memory state.
                     // Retire this host without another save; a fresh cold-open must use canonical.
-                    session.phase = Phase.RECOVERY_REQUIRED;
+                    session.transitionTo(Phase.RECOVERY_REQUIRED);
                     entry.failedShutdown = true;
                     exclusiveConsole = token.console;
                 }
@@ -574,7 +593,7 @@ final class EmulatorSessionOwner {
             long runToken = IDS.incrementAndGet();
             synchronized (this) {
                 session.runToken = runToken;
-                session.phase = Phase.RUNNING;
+                session.transitionTo(Phase.RUNNING);
                 session.stopResult = null;
                 exclusiveConsole = token.console;
             }
@@ -615,7 +634,7 @@ final class EmulatorSessionOwner {
                 if (session.finalizationResult!=null) return true;
                 if (session.phase == Phase.PAUSED) return true;
                 session.pauseUnresolved = false;
-                session.phase = Phase.QUIESCING;
+                session.transitionTo(Phase.QUIESCING);
                 exclusiveConsole = token.console;
             }
             StopResult stopped = stopSession(entry, session);
@@ -631,7 +650,7 @@ final class EmulatorSessionOwner {
                 return false;
             }
             synchronized (this) {
-                session.phase = Phase.PAUSED;
+                session.transitionTo(Phase.PAUSED);
             }
             if(captureAuto)maybeCreateAutoCheckpoint(entry, session,reason);
             synchronized (this) { if (exclusiveConsole == token.console) exclusiveConsole = null; }
@@ -655,7 +674,7 @@ final class EmulatorSessionOwner {
                     if (!ownsActiveSlot) {
                         if (session.phase != Phase.PAUSED) return false;
                     } else {
-                        session.phase = Phase.QUIESCING;
+                        session.transitionTo(Phase.QUIESCING);
                         exclusiveConsole = token.console;
                     }
                 }
@@ -682,7 +701,7 @@ final class EmulatorSessionOwner {
                     synchronized (this) {
                         entry.failedShutdown = true;
                         exclusiveConsole = token.console;
-                        if (session != null) session.phase = Phase.RECOVERY_REQUIRED;
+                        if (session != null) session.transitionTo(Phase.RECOVERY_REQUIRED);
                     }
                     return false;
                 }
@@ -710,12 +729,21 @@ final class EmulatorSessionOwner {
     }
 
     boolean noteSaveFailure(HostToken token, long runToken) {
+        return noteRunFailure(token, runToken, false);
+    }
+
+    boolean noteAudioFailure(HostToken token, long runToken) {
+        return noteRunFailure(token, runToken, true);
+    }
+
+    private boolean noteRunFailure(HostToken token, long runToken, boolean audioNotice) {
         synchronized (this) {
             HostEntry host = token == null ? null : hosts.get(token.console);
             Session session = token == null ? null : sessions.get(token.console);
             if (host == null || host.token.value != token.value || session == null ||
                     session.phase != Phase.RUNNING || session.runToken != runToken) return false;
-            session.phase = Phase.RECOVERY_REQUIRED;
+            session.transitionTo(Phase.RECOVERY_REQUIRED);
+            session.audioFailureNoticePending = audioNotice;
             exclusiveConsole = token.console;
             return true;
         }
@@ -1113,7 +1141,7 @@ final class EmulatorSessionOwner {
                 session.captureSessionId=java.util.UUID.randomUUID().toString();
                 session.lastCheckpointFrame=session.lastAutoAttemptFrame=0;
                 session.branchId=target==null?null:target.id;
-                session.phase=Phase.PAUSED;
+                session.transitionTo(Phase.PAUSED);
                 session.stopResult=null;
             }
             return new RestoreResult(RestoreDisposition.RESTORED_PAUSED,session.branchId,null);
@@ -1143,7 +1171,7 @@ final class EmulatorSessionOwner {
                     session.captureSessionId=java.util.UUID.randomUUID().toString();
                     session.lastCheckpointFrame=session.lastAutoAttemptFrame=0;
                     session.branchId=null;
-                    session.phase=Phase.PAUSED;
+                    session.transitionTo(Phase.PAUSED);
                     session.stopResult=null;
                 }
                 return new RestoreResult(RestoreDisposition.CANONICAL_FALLBACK_PAUSED,null,
@@ -1184,7 +1212,7 @@ final class EmulatorSessionOwner {
                 if (session.phase != Phase.PAUSED || exclusiveConsole != null || session.branchId != null)
                     return new RestoreResult(RestoreDisposition.FAILED, null,
                             "Historical restore requires an exclusive paused canonical session");
-                session.phase = Phase.QUIESCING;
+                session.transitionTo(Phase.QUIESCING);
                 exclusiveConsole = token.console;
             }
 
@@ -1202,7 +1230,7 @@ final class EmulatorSessionOwner {
                 return new RestoreResult(RestoreDisposition.FAILED, null,
                         "Paused session receipt could not be made durable");
             }
-            synchronized (this) { session.phase = Phase.PAUSED; }
+            synchronized (this) { session.transitionTo(Phase.PAUSED); }
 
             HistoricalBranchStore branches;
             CheckpointStore checkpoints;
@@ -1256,7 +1284,7 @@ final class EmulatorSessionOwner {
                 }
                 synchronized (this) {
                     session.branchId = branch.id;
-                    session.phase = Phase.PAUSED;
+                    session.transitionTo(Phase.PAUSED);
                     if (exclusiveConsole == token.console) exclusiveConsole = null;
                 }
                 return new RestoreResult(disposition, branch.id, null);
@@ -1275,7 +1303,7 @@ final class EmulatorSessionOwner {
         synchronized (this) {
             if (session.finalizationResult!=null) return true;
             session.pauseUnresolved = false;
-            session.phase = Phase.QUIESCING;
+            session.transitionTo(Phase.QUIESCING);
             exclusiveConsole = session.console;
         }
         StopResult stopped = stopSession(entry, session);
@@ -1288,7 +1316,7 @@ final class EmulatorSessionOwner {
         try { publish(session, SessionReceiptStore.State.PAUSED); }
         catch (IOException failure) { markPauseFailure(session); return false; }
         synchronized (this) {
-            session.phase = Phase.PAUSED;
+            session.transitionTo(Phase.PAUSED);
         }
         maybeCreateAutoCheckpoint(entry, session,"switch");
         synchronized (this) { if (exclusiveConsole == session.console) exclusiveConsole = null; }
@@ -1401,7 +1429,7 @@ final class EmulatorSessionOwner {
     private void markRecovery(Session session, boolean exclusive) {
         synchronized (this) {
             session.pauseUnresolved = false;
-            session.phase = Phase.RECOVERY_REQUIRED;
+            session.transitionTo(Phase.RECOVERY_REQUIRED);
             if (exclusive) exclusiveConsole = session.console;
         }
     }

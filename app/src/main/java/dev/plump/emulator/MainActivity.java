@@ -265,7 +265,7 @@ public final class MainActivity extends Activity {
     private void message(String detail) { status.setText(detail); }
     private void postError(String detail, long callbackRun) {
         runOnUiThread(() -> {
-            if (hostToken != null && sessionOwner.isCurrentHost(hostToken) && runToken == callbackRun)
+            if (sessionOwner.takeAudioFailureNotice(hostToken, callbackRun))
                 message(detail);
         });
     }
@@ -552,9 +552,9 @@ public final class MainActivity extends Activity {
                 }
             }
         } catch (Exception exception) {
-            postError("Audio output unavailable: " + exception.getMessage(), token);
             running.set(false);
-            sessionOwner.noteSaveFailure(hostToken, token);
+            if (sessionOwner.noteAudioFailure(hostToken, token))
+                postError("Audio output unavailable: " + exception.getMessage(), token);
         } finally {
             if (track != null) {
                 try {

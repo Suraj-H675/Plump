@@ -192,7 +192,7 @@ public final class DsActivity extends Activity {
     }
     private void error(String message, long callbackRun) {
         runOnUiThread(() -> {
-            if (!e4Destroyed && hostToken != null && sessionOwner.isCurrentHost(hostToken) && runToken == callbackRun)
+            if (!e4Destroyed && sessionOwner.takeAudioFailureNotice(hostToken, callbackRun))
                 message(message);
         });
     }
@@ -2414,9 +2414,9 @@ public final class DsActivity extends Activity {
                 }
             }
         } catch (Exception failure) {
-            error("DS sound unavailable: " + failure.getMessage(), token);
             running.set(false);
-            sessionOwner.noteSaveFailure(hostToken, token);
+            if (sessionOwner.noteAudioFailure(hostToken, token))
+                error("DS sound unavailable: " + failure.getMessage(), token);
         } finally {
             if (output != null) try {
                 lastAudioStopNanos=System.nanoTime();
