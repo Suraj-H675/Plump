@@ -525,9 +525,11 @@ final class EmulatorSessionOwner {
                     if (blocker != null) return new OpenResult(false, blocker, prior);
                     if (!stopAndPublishPaused(entry, old))
                         return new OpenResult(false, "Previous session did not stop, save and publish safely", prior);
-                    if (!finalizeBeforeUnload(entry, old))
+                    if (!finalizeBeforeUnload(entry, old)) {
+                        markRecovery(old, true);
                         return new OpenResult(false,
                                 "Previous game's storage could not be committed or cleaned up; switch blocked", prior);
+                    }
                     try {
                         entry.host.unloadGame();
                         old.gameUnloaded = true;
@@ -640,6 +642,7 @@ final class EmulatorSessionOwner {
             synchronized (this) {
                 if (session.finalizationResult!=null) return true;
                 if (session.phase == Phase.PAUSED) return true;
+                if (exclusiveConsole != null && exclusiveConsole != token.console) return false;
                 session.pauseUnresolved = false;
                 session.transitionTo(Phase.QUIESCING);
                 exclusiveConsole = token.console;
@@ -674,10 +677,10 @@ final class EmulatorSessionOwner {
             if (entry == null) return false;
             if (entry.failedLoadCleanup || entry.failedShutdown) return false;
             Session session = sessionFor(token);
-            if (session != null) {
-                boolean ownsActiveSlot;
-                synchronized (this) {
-                    ownsActiveSlot = exclusiveConsole == null || exclusiveConsole == token.console;
+            final boolean ownsActiveSlot;
+            synchronized (this) {
+                ownsActiveSlot = exclusiveConsole == null || exclusiveConsole == token.console;
+                if (session != null) {
                     if (!ownsActiveSlot) {
                         if (session.phase != Phase.PAUSED) return false;
                     } else {
@@ -685,6 +688,8 @@ final class EmulatorSessionOwner {
                         exclusiveConsole = token.console;
                     }
                 }
+            }
+            if (session != null) {
                 boolean reusedTerminalStop = session.stopResult != null && session.stopResult.terminal;
                 StopResult stopped = stopSession(entry, session);
                 if (stopped == null || !stopped.permitsRetirement()) {
@@ -707,7 +712,7 @@ final class EmulatorSessionOwner {
                 catch (RuntimeException failure) {
                     synchronized (this) {
                         entry.failedShutdown = true;
-                        exclusiveConsole = token.console;
+                        if (ownsActiveSlot) exclusiveConsole = token.console;
                         if (session != null) session.transitionTo(Phase.RECOVERY_REQUIRED);
                     }
                     return false;
@@ -719,7 +724,7 @@ final class EmulatorSessionOwner {
             }
             if (session != null) {
                 try { publish(session, SessionReceiptStore.State.CLOSED); }
-                catch (IOException failure) { markRecovery(session, true); return false; }
+                catch (IOException failure) { markRecovery(session, ownsActiveSlot); return false; }
                 synchronized (this) {
                     sessions.remove(token.console);
                     if (exclusiveConsole == token.console) exclusiveConsole = null;
@@ -1359,13 +1364,10 @@ final class EmulatorSessionOwner {
                 result = new StopResult(VirtualSdGenerationStore.Outcome.RECOVERY_REQUIRED, false, true);
             session.finalizationResult = result;
         }
-        if (!result.quiesced || (result.outcome != null &&
-                result.outcome != VirtualSdGenerationStore.Outcome.COMMITTED &&
-                result.outcome != VirtualSdGenerationStore.Outcome.UNCHANGED)) {
-            markRecovery(session, true);
-            return false;
-        }
-        return true;
+        // The caller knows whether this transition owns the active slot.
+        return result.quiesced && (result.outcome == null ||
+                result.outcome == VirtualSdGenerationStore.Outcome.COMMITTED ||
+                result.outcome == VirtualSdGenerationStore.Outcome.UNCHANGED);
     }
 
     private void maybeCreateAutoCheckpoint(HostEntry entry, Session session,String reason) {

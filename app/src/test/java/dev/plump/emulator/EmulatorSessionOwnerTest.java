@@ -765,6 +765,99 @@ public final class EmulatorSessionOwnerTest {
         assertTrue(owner.closeHost(token));
     }
 
+    @Test public void inactiveEmptyHostShutdownFailureCannotEvictRunningConsole() throws Exception {
+        inactiveRetirementDoesNotEvict("empty-shutdown");
+    }
+
+    @Test public void inactivePausedHostShutdownFailureCannotEvictRunningConsole() throws Exception {
+        inactiveRetirementDoesNotEvict("shutdown");
+    }
+
+    @Test public void inactiveFinalizationFailureCannotEvictRunningConsole() throws Exception {
+        inactiveRetirementDoesNotEvict("finalize");
+    }
+
+    @Test public void inactiveClosedReceiptFailureCannotEvictRunningConsole() throws Exception {
+        inactiveRetirementDoesNotEvict("receipt");
+    }
+
+    @Test public void delayedPauseAfterInactiveCloseFailureCannotEvictRunningConsole() throws Exception {
+        inactiveRetirementDoesNotEvict("delayed-pause");
+    }
+
+    @Test public void ordinaryInactiveCloseKeepsTheRunningConsole() throws Exception {
+        inactiveRetirementDoesNotEvict("healthy");
+    }
+
+    private void inactiveRetirementDoesNotEvict(String scenario) throws Exception {
+        Path root = temporary.newFolder().toPath();
+        var failure = new AtomicReference<SessionReceiptStore.Failpoint>();
+        var receipts = new SessionReceiptStore(root, point -> {
+            if (failure.compareAndSet(point, null)) throw new IOException("synthetic CLOSED write refusal");
+        });
+        var retired = new TerminalHost();
+        var running = new FakeHost();
+        boolean initiallyEmpty = scenario.equals("empty-shutdown");
+        boolean healthy = scenario.equals("healthy");
+        var owner = new EmulatorSessionOwner();
+        var inactive = owner.attach(EmulatorSessionOwner.Console.DS, retired, receipts);
+        var active = owner.attach(EmulatorSessionOwner.Console.GBA, running, receipts);
+        assertTrue(owner.initialize(inactive));
+        assertTrue(owner.initialize(active));
+        if (!initiallyEmpty) {
+            assertTrue(open(owner, inactive, GAME_A).opened);
+            assertTrue(owner.resume(inactive));
+            assertTrue(owner.pause(inactive));
+        }
+        assertTrue(open(owner, active, GAME_B).opened);
+        assertTrue(owner.resume(active));
+        long run = running.lastRunToken;
+        var activeReceipt = receipts.read(SessionReceiptStore.Console.GBA, GAME_B).receipt;
+        assertEquals(SessionReceiptStore.State.RUNNING, activeReceipt.state);
+
+        switch (scenario) {
+            case "empty-shutdown": case "shutdown": retired.failShutdown = true; break;
+            case "finalize": retired.cleanupResolved = false; break;
+            case "receipt": failure.set(SessionReceiptStore.Failpoint.BEFORE_RENAME); break;
+            case "delayed-pause": retired.stopResult = false; break;
+            case "healthy": break;
+            default: fail("unknown fault");
+        }
+        assertEquals(healthy, owner.closeHost(inactive));
+        assertTrue("inactive retirement stole the incumbent run: " + scenario, owner.isCurrentRun(active, run));
+
+        if (scenario.equals("delayed-pause")) {
+            retired.stopResult = true;
+            int blockedStops = retired.stops.get();
+            assertFalse("a failed inactive session cannot acquire Pause while the incumbent runs",
+                    owner.pause(inactive));
+            assertEquals(blockedStops, retired.stops.get());
+            assertTrue(owner.isCurrentRun(active, run));
+        }
+        assertEquals(0, running.stops.get());
+        assertEquals(0, running.unloads.get());
+        assertEquals(1, running.starts.get());
+        assertEquals(activeReceipt.generation, receipts.read(SessionReceiptStore.Console.GBA, GAME_B).receipt.generation);
+        assertEquals(SessionReceiptStore.State.RUNNING, receipts.read(SessionReceiptStore.Console.GBA, GAME_B).state);
+        assertFalse(owner.resume(inactive));
+        assertEquals(healthy ? SessionReceiptStore.State.CLOSED :
+                        initiallyEmpty ? SessionReceiptStore.State.UNKNOWN : SessionReceiptStore.State.PAUSED,
+                receipts.read(SessionReceiptStore.Console.DS, GAME_A).state);
+
+        assertTrue(owner.pause(active));
+        if (scenario.equals("receipt")) {
+            assertTrue("old receipt can retry once incumbent has paused", owner.closeHost(inactive));
+            assertEquals(1, retired.unloads.get());
+            assertEquals(1, retired.shutdowns.get());
+            assertEquals(SessionReceiptStore.State.CLOSED, receipts.read(SessionReceiptStore.Console.DS, GAME_A).state);
+        }
+        if (scenario.endsWith("shutdown")) {
+            assertFalse("old shutdown failure remains quarantined", owner.closeHost(inactive));
+            assertFalse(owner.initialize(inactive));
+        }
+        assertTrue(owner.resume(active));
+    }
+
     @Test public void failedNativeUnloadCannotBeRecordedAsCleanShutdown() throws Exception {
         Path root = temporary.newFolder().toPath();
         EmulatorSessionOwner owner = new EmulatorSessionOwner();
