@@ -2511,7 +2511,13 @@ public final class DsActivity extends Activity {
             }
             if (size < 0 || size > 1024 * 1024)
                 throw new IOException("Unsupported DS SRAM size " + size + "; existing progress not flushed");
-            byte[] data = NativeDs.snapshot();
+            byte[] data;
+            try {
+                data = NativeDs.snapshot();
+            } catch (OutOfMemoryError exhausted) {
+                // The JNI byte-array allocation failed before either save store was touched.
+                throw new IOException("Insufficient memory for a complete DS cartridge SRAM snapshot");
+            }
             if (data == null || data.length != size)
                 throw new IOException("DS cartridge SRAM returned no complete snapshot");
             long extractEnd = System.nanoTime();
