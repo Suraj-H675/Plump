@@ -503,12 +503,26 @@ final class ActiveTimelineStore {
                 target.hasValidHistoryReceipt(identity.romSha256);
     }
 
+    enum NativeFlushResult { VERIFIED, RETRYABLE_UNPUBLISHED, UNRESOLVED }
+
     /** The session owns this journal and immutable snapshot until the flush returns.
      * Idle ticks and pauses must not rotate away the last distinct recovery copy. */
     void flushNativeIfChanged(CheckpointStore.Identity identity, String branchId,
                               GameSaveStore target, byte[] snapshot) throws IOException {
-        // This also verifies selector ownership before any attempted write.
-        if (matchesVerifiedNative(identity, branchId, target, snapshot)) return;
+        flushNativeIfChanged(identity, branchId, target, snapshot, () -> {}, false);
+    }
+
+    NativeFlushResult flushCanonicalNativeForWorker(CheckpointStore.Identity identity, GameSaveStore target,
+                                   byte[] snapshot, Runnable beforeWrite) throws IOException {
+        return flushNativeIfChanged(identity, null, target, snapshot, beforeWrite, true);
+    }
+
+    private NativeFlushResult flushNativeIfChanged(CheckpointStore.Identity identity, String branchId,
+                              GameSaveStore target, byte[] snapshot, Runnable beforeWrite,
+                              boolean forWorker) throws IOException {
+        // The caller must distinguish read-only failures from uncertain publication.
+        if (matchesVerifiedNative(identity, branchId, target, snapshot)) return NativeFlushResult.VERIFIED;
+        beforeWrite.run();
         try {
             target.write(identity.romSha256, snapshot);
             SelectionResult pointer = recordDurableSave(identity, branchId, target, snapshot);
@@ -516,24 +530,27 @@ final class ActiveTimelineStore {
                     !sha256(snapshot).equals(pointer.nativeSha256))
                 throw new IOException("Active timeline native generation failed post-write verification");
         } catch (IOException failure) {
-            recordNativeFlushFailure(identity, branchId, target, failure);
+            NativeFlushResult classified = recordNativeFlushFailure(identity, branchId, target, failure);
+            if (forWorker && classified == NativeFlushResult.RETRYABLE_UNPUBLISHED) return classified;
             throw failure;
         }
+        return NativeFlushResult.VERIFIED;
     }
 
     /** Keep a still-verified selector retryable only when neither a journal
      * publication nor its own temp cleanup is in doubt. */
-    synchronized void recordNativeFlushFailure(CheckpointStore.Identity identity, String branchId,
+    synchronized NativeFlushResult recordNativeFlushFailure(CheckpointStore.Identity identity, String branchId,
             GameSaveStore target, IOException failure) {
         if (failure instanceof GameSaveStore.SaveFailure save && save.isUnpublishedSpaceFailure()) {
             try {
                 assertWritable(identity, branchId, target);
-                return;
+                return NativeFlushResult.RETRYABLE_UNPUBLISHED;
             } catch (IOException | RuntimeException unverified) {
                 // The previous binding must still be exact; do not guess recovery.
             }
         }
         markAmbiguous(identity);
+        return NativeFlushResult.UNRESOLVED;
     }
 
     /** Called after every durable PLSV write; publishes and verifies the new selector generation. */

@@ -20,7 +20,7 @@ final class GameplayThreads {
         return awaitStop(audio);
     }
 
-    private static boolean awaitStop(Thread thread) {
+    static boolean awaitStop(Thread thread) {
         try {
             thread.join(1800);
         } catch (InterruptedException interrupted) {

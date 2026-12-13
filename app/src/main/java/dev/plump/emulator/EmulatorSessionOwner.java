@@ -75,15 +75,29 @@ final class EmulatorSessionOwner {
 
     }
 
+    enum StopWarning { AUTOSAVE_UNRESOLVED, SAVE_MEMORY_UNAVAILABLE }
+
     static final class StopResult {
+        static final StopResult AUTOSAVE_UNRESOLVED =
+                new StopResult(null, false, false, StopWarning.AUTOSAVE_UNRESOLVED);
+        static final StopResult SAVE_MEMORY_UNAVAILABLE =
+                new StopResult(null, false, false, StopWarning.SAVE_MEMORY_UNAVAILABLE);
+
         final VirtualSdGenerationStore.Outcome outcome;
         final boolean quiesced;
         final boolean terminal;
+        private final StopWarning warning;
 
         StopResult(VirtualSdGenerationStore.Outcome outcome, boolean quiesced, boolean terminal) {
+            this(outcome, quiesced, terminal, null);
+        }
+
+        private StopResult(VirtualSdGenerationStore.Outcome outcome, boolean quiesced, boolean terminal,
+                           StopWarning warning) {
             this.outcome = outcome;
             this.quiesced = quiesced;
             this.terminal = terminal;
+            this.warning = warning;
         }
 
         static StopResult legacy(boolean stopped) {
@@ -96,6 +110,20 @@ final class EmulatorSessionOwner {
             return quiesced && (outcome == null ||
                     outcome != VirtualSdGenerationStore.Outcome.RECOVERY_REQUIRED);
         }
+    }
+
+    static final class PauseDetails {
+        private final HostToken host;
+        private boolean saved;
+        private Session session;
+        private long revision;
+        private StopWarning warning;
+        private boolean consumed;
+
+        private PauseDetails(HostToken host) { this.host = host; }
+
+        boolean saved() { return saved; }
+        boolean hasStopWarning() { return warning != null; }
     }
 
     enum RestoreDisposition { RESTORED_PAUSED, CANONICAL_FALLBACK_PAUSED, FAILED }
@@ -212,6 +240,7 @@ final class EmulatorSessionOwner {
         final String gameId;
         Phase phase;
         long runToken;
+        long transitionRevision;
         long lastAutoAttemptFrame, lastCheckpointFrame;
         String branchId;
         StopResult stopResult;
@@ -223,6 +252,7 @@ final class EmulatorSessionOwner {
         // Caller holds the owner monitor. A later phase must not revive an old UI notice.
         void transitionTo(Phase next) {
             pendingFailureNotice = null;
+            transitionRevision++;
             phase = next;
         }
 
@@ -646,7 +676,29 @@ final class EmulatorSessionOwner {
         session.pauseUnresolved = true;
     }
 
+    PauseDetails pauseWithDetails(HostToken token, String reason) {
+        PauseDetails details = new PauseDetails(token);
+        details.saved = pauseInternal(token, reason, true, details);
+        return details;
+    }
+
+    /** Reports one failed owned transition, not a queued save or audio notice. */
+    synchronized StopWarning takePauseWarning(PauseDetails details) {
+        if (details == null || details.consumed || details.warning == null) return null;
+        details.consumed = true;
+        Session current = sessionFor(details.host);
+        if (current == null || current != details.session || current.transitionRevision != details.revision
+                || current.phase != Phase.RECOVERY_REQUIRED || exclusiveConsole != current.console
+                || !current.pauseUnresolved)
+            return null;
+        return details.warning;
+    }
+
     private boolean pauseInternal(HostToken token,String reason,boolean captureAuto) {
+        return pauseInternal(token, reason, captureAuto, null);
+    }
+
+    private boolean pauseInternal(HostToken token, String reason, boolean captureAuto, PauseDetails details) {
         transitions.lock();
         try {
             HostEntry entry = currentHost(token);
@@ -666,7 +718,14 @@ final class EmulatorSessionOwner {
             if (stopped == null || !stopped.permitsRetirement() ||
                     (stopped.outcome != null &&
                             stopped.outcome != VirtualSdGenerationStore.Outcome.COMMITTED)) {
-                markPauseFailure(session);
+                synchronized (this) {
+                    markPauseFailure(session);
+                    if (details != null && stopped != null && stopped.warning != null) {
+                        details.session = session;
+                        details.revision = session.transitionRevision;
+                        details.warning = stopped.warning;
+                    }
+                }
                 return false;
             }
             try { publish(session, SessionReceiptStore.State.PAUSED); }

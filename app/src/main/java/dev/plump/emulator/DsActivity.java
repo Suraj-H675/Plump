@@ -43,8 +43,11 @@ public final class DsActivity extends Activity {
     private static final int REQUEST_SAF_EXPORT = 64;
     private static final int REQUEST_SAF_IMPORT = 65;
     private final AtomicBoolean running = new AtomicBoolean();
+    private final DsPeriodicSave periodicSave = new DsPeriodicSave();
     private final AtomicInteger audioUnderruns = new AtomicInteger();
     private final EmulatorSessionOwner sessionOwner = EmulatorSessionOwner.process();
+    private static final RuntimeHostHandoff<Void> ORDINARY_HANDOFF = new RuntimeHostHandoff<>();
+    private DsHostRetirement ordinaryHost;
     private EmulatorSessionOwner.HostToken hostToken;
     private Thread emulatorThread, audioThread;
     private DsControlsView left, right;
@@ -173,6 +176,7 @@ public final class DsActivity extends Activity {
 
     private int dp(float value) { return (int) (getResources().getDisplayMetrics().density * value + .5f); }
     private void message(String message) {
+        if (e4Destroyed && !BuildConfig.E4_SLICE) return;
         long revision = BuildConfig.E4_SLICE ? e4MessageRevision.incrementAndGet() : 0;
         if (BuildConfig.E4_SLICE && Looper.myLooper() != Looper.getMainLooper())
             runOnUiThread(() -> {
@@ -298,6 +302,10 @@ public final class DsActivity extends Activity {
         Button open = new Button(this);
         open.setText(BuildConfig.E4_SLICE && !BuildConfig.E4M_RUNTIME ? "Games" : "Open");
         open.setOnClickListener(v -> {
+            if (ordinaryHost != null && !ordinaryHost.owns()) {
+                ordinaryHost.retry();
+                return;
+            }
             if(BuildConfig.E4M_RUNTIME) {
                 if(!RUNTIME_HANDOFF.owns(runtimeClient)) {
                     RUNTIME_HANDOFF.retry(runtimeClient);
@@ -481,7 +489,16 @@ public final class DsActivity extends Activity {
         });
 
         if(BuildConfig.E4M_RUNTIME)RUNTIME_HANDOFF.request(runtimeClient);
-        else initializeHost();
+        else if ("production".equals(BuildConfig.FLAVOR)) {
+            ordinaryHost = new DsHostRetirement(ORDINARY_HANDOFF, sessionOwner, periodicSave, this::runOnUiThread,
+                    () -> {
+                        runtimeOpenButton.setText(R.string.cartridge_open);
+                        initializeHost();
+                    },
+                    () -> message("Waiting for the previous DS game to finish saving."),
+                    () -> message("Previous save or close unresolved. Open retries without discarding progress."));
+            ordinaryHost.request();
+        } else initializeHost();
     }
 
     private void initializeHost() {
@@ -569,6 +586,9 @@ public final class DsActivity extends Activity {
                     return true;
                 }
                 @Override public boolean stopAndSave() { return DsActivity.this.stopAndSave(); }
+                @Override public EmulatorSessionOwner.StopResult stopAndSaveResult() {
+                    return DsActivity.this.stopAndSaveResult();
+                }
                 @Override public EmulatorSessionOwner.StopResult finalizeStorageBeforeUnload() {
                     if (!BuildConfig.E4_SLICE) return EmulatorSessionOwner.StopResult.legacy(true);
                     if (BuildConfig.E4L_GENERAL && e4Active==null) {
@@ -2167,15 +2187,19 @@ public final class DsActivity extends Activity {
         if (!userPaused || (ordinary && sessionOwner.needsPauseRetry(hostToken))) {
             userPaused = true;
             long pauseStart=SystemClock.elapsedRealtimeNanos();
-            boolean saved = sessionOwner.pause(hostToken);
+            final EmulatorSessionOwner.HostToken pauseHost = hostToken;
+            EmulatorSessionOwner.PauseDetails details = ordinary ? sessionOwner.pauseWithDetails(pauseHost, "pause") : null;
+            boolean saved = details != null ? details.saved() : sessionOwner.pause(pauseHost);
             pauseButton.setText(ordinary && !saved ? R.string.pause_retry : R.string.pause_resume);
             if(BuildConfig.E4M_RUNTIME) E4JourneyEvidence.record(this,"E4P_PAUSE success="+saved+" frames="+frames+" ms="+((SystemClock.elapsedRealtimeNanos()-pauseStart)/1000000));
             if (BuildConfig.E4_SLICE && (!BuildConfig.E4L_GENERAL || e4Active!=null))
                 e4Update(new E4JourneyStatus(saved ? E4JourneyStatus.State.PAUSED_UNSAVED :
                         E4JourneyStatus.State.RECOVERY_REQUIRED, e4GameName(gameId), 0, 0,
                         saved ? null : "Pause did not complete safely"));
-            else message(saved ? "DS paused — native save and session receipt flushed where available"
-                    : "DS pause unresolved — save or receipt failed; switching and resume are blocked");
+            else if (saved) message("DS paused — native save and session receipt flushed where available");
+            else if (ordinary) reportPauseFailure(pauseHost, details,
+                    "DS pause unresolved — save or receipt failed; switching and resume are blocked");
+            else message("DS pause unresolved — save or receipt failed; switching and resume are blocked");
         } else {
             if (!foreground) return;
             userPaused = false;
@@ -2188,6 +2212,21 @@ public final class DsActivity extends Activity {
                 userPaused = true;
                 message("DS resume blocked until stop, save and receipt are resolved");
             }
+        }
+    }
+
+    private void reportPauseFailure(EmulatorSessionOwner.HostToken pauseHost,
+                                    EmulatorSessionOwner.PauseDetails details, String fallback) {
+        if (e4Destroyed || hostToken != pauseHost || !sessionOwner.isCurrentHost(pauseHost)) return;
+        if (details == null || !details.hasStopWarning()) {
+            message(fallback);
+            return;
+        }
+        EmulatorSessionOwner.StopWarning warning = sessionOwner.takePauseWarning(details);
+        if (warning == null) return;
+        switch (warning) {
+            case AUTOSAVE_UNRESOLVED -> message("DS autosave is unresolved. Switching games and resume are blocked.");
+            case SAVE_MEMORY_UNAVAILABLE -> message("Not enough memory to verify the DS save. The game is still held.");
         }
     }
 
@@ -2270,10 +2309,24 @@ public final class DsActivity extends Activity {
                 }
                 if (now - previousSave >= 30_000 && !automaticQueued.get()) {
                     long flushStart=System.nanoTime();
-                    save(false, token);
+                    boolean submitted = true;
+                    if ("production".equals(BuildConfig.FLAVOR) && activeBranch == null &&
+                            activeSaveStore == saveStore) {
+                        final EmulatorSessionOwner.HostToken saveHost = hostToken;
+                        submitted = periodicSave.capture(activeIdentity, gameId, saveStore, timelineStore, () -> {
+                            if (sessionOwner.noteSaveFailure(saveHost, token))
+                                runOnUiThread(() -> {
+                                    if (!e4Destroyed && periodicSave.needsAttention() &&
+                                            sessionOwner.takeSaveFailureNotice(saveHost, token))
+                                        message(periodicSave.publicationUncertain() ?
+                                                "Save completion unknown. Switching games is blocked." :
+                                                "Autosave was not verified. Pause to retry with current progress.");
+                                });
+                        });
+                    } else save(false, token);
                     if(BuildConfig.E4M_RUNTIME&&testRollingRetention)
                         E4JourneyEvidence.record(this,"E4S_NATIVE_FLUSH us="+((System.nanoTime()-flushStart)/1000));
-                    previousSave = now;
+                    if (submitted) previousSave = now;
                     if(BuildConfig.E4M_RUNTIME && nativeProgressChanged && supportsCoherentCheckpoint() && activeBranch==null) {
                         previousAuto=now;
                         queueAutomatic(token,"native-progress");
@@ -2460,7 +2513,9 @@ public final class DsActivity extends Activity {
         }));
     }
 
-    private boolean stopAndSave() {
+    private boolean stopAndSave() { return stopAndSaveResult().permitsRetirement(); }
+
+    private EmulatorSessionOwner.StopResult stopAndSaveResult() {
         running.set(false);
         frameCheckpointMailbox.cancelPending();
         nextCaptureGapFrame=0;
@@ -2474,11 +2529,17 @@ public final class DsActivity extends Activity {
                 " frameJoinUs="+((coreDone-joinStart)/1000)+" audioJoinUs="+((System.nanoTime()-coreDone)/1000));
         if (!coreStopped || !audioStopped) {
             message("DS threads did not stop; save and core unload blocked");
-            return false;
+            return EmulatorSessionOwner.StopResult.legacy(false);
         }
         emulatorThread = audioThread = null;
+        if (!periodicSave.drain()) return EmulatorSessionOwner.StopResult.AUTOSAVE_UNRESOLVED;
         if (coreReady) NativeDs.clearAudio();
-        return save(true, 0);
+        final boolean saved;
+        try { saved = save(true, 0); }
+        catch (OutOfMemoryError unavailable) {
+            return EmulatorSessionOwner.StopResult.SAVE_MEMORY_UNAVAILABLE;
+        }
+        return EmulatorSessionOwner.StopResult.legacy(saved);
     }
 
     private boolean save(boolean report, long callbackRun) {
@@ -2923,9 +2984,17 @@ public final class DsActivity extends Activity {
                 stopForLifecycle();
                 if(!e4Switching)queueLifecyclePause(runtimePicker?"switch":"background");
             }
-        } else if (hostToken != null && !(BuildConfig.E4_SLICE && e4Switching) &&
-                !sessionOwner.pause(hostToken,runtimePicker?"switch":"background"))
-            message("DS background pause unresolved; core switch and resume are blocked");
+        } else if (hostToken != null && !(BuildConfig.E4_SLICE && e4Switching)) {
+            final EmulatorSessionOwner.HostToken pauseHost = hostToken;
+            String reason = runtimePicker ? "switch" : "background";
+            if ("production".equals(BuildConfig.FLAVOR)) {
+                EmulatorSessionOwner.PauseDetails details = sessionOwner.pauseWithDetails(pauseHost, reason);
+                if (!details.saved()) reportPauseFailure(pauseHost, details,
+                        "DS background pause unresolved; core switch and resume are blocked");
+            } else if (!sessionOwner.pause(pauseHost, reason)) {
+                message("DS background pause unresolved; core switch and resume are blocked");
+            }
+        }
         super.onPause();
     }
 
@@ -3014,6 +3083,9 @@ public final class DsActivity extends Activity {
                         android.util.Log.e("PlumpE4A", "E4A close unresolved; app restart must reconcile safely");
                 }, "Plump-E4A-close-worker").start();
             }
+        } else if (ordinaryHost != null) {
+            e4Destroyed = true;
+            ordinaryHost.destroy(hostToken);
         } else if (hostToken != null && !sessionOwner.closeHost(hostToken))
             android.util.Log.e("PlumpDS", "DS host close unresolved; retaining core ownership to prevent unsafe reuse");
         super.onDestroy();
