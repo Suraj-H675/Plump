@@ -9,10 +9,12 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -465,6 +467,102 @@ public final class EmulatorSessionOwnerTest {
         assertFalse(owner.needsPauseRetry(token));
         assertEquals(1, host.starts.get());
         assertFalse(owner.isCurrentRun(token, host.lastRunToken));
+    }
+
+    @Test public void dsReplacementWaitsForOriginalWriterJoinAndDurableClosedReceipt() throws Exception {
+        Path root = temporary.newFolder().toPath();
+        AtomicReference<SessionReceiptStore.Failpoint> failAtPoint = new AtomicReference<>();
+        SessionReceiptStore receipts = new SessionReceiptStore(root, point -> {
+            if (failAtPoint.compareAndSet(point, null)) throw new IOException("injected CLOSED receipt failure");
+        });
+        EmulatorSessionOwner owner = new EmulatorSessionOwner();
+        CountDownLatch release = new CountDownLatch(1);
+        Thread writer = new Thread(() -> {
+            try {
+                release.await();
+            } catch (InterruptedException failure) {
+                Thread.currentThread().interrupt();
+            }
+        }, "held synthetic DS save writer");
+        writer.setDaemon(true);
+
+        // The fake core owns no files. Its stop decision uses the real bounded join;
+        // the real owner and handoff still have to publish CLOSED before replacement.
+        FakeHost incumbent = new FakeHost() {
+            @Override public EmulatorSessionOwner.StopResult stopAndSaveResult() {
+                return GameplayThreads.awaitStop(writer)
+                        ? EmulatorSessionOwner.StopResult.legacy(super.stopAndSave())
+                        : EmulatorSessionOwner.StopResult.AUTOSAVE_UNRESOLVED;
+            }
+        };
+        var token = owner.attach(EmulatorSessionOwner.Console.DS, incumbent, receipts);
+        var queue = new RuntimeHostHandoff<Void>();
+        var main = new LinkedBlockingQueue<Runnable>();
+        var grants = new AtomicInteger();
+        var blocked = new AtomicInteger();
+        var previous = new DsHostRetirement(queue, owner, new DsPeriodicSave(), main::add,
+                () -> {}, () -> {}, () -> {});
+        var replacement = new DsHostRetirement(queue, owner, new DsPeriodicSave(), main::add, () -> {
+            assertFalse("a live writer cannot outlast the old host", writer.isAlive());
+            assertEquals(SessionReceiptStore.State.CLOSED,
+                    receipts.read(SessionReceiptStore.Console.DS, GAME_A).state);
+            assertFalse("old host must be retired before the replacement attaches", owner.isCurrentHost(token));
+            grants.incrementAndGet();
+        }, () -> {}, blocked::incrementAndGet);
+
+        try {
+            writer.start();
+            previous.request();
+            assertTrue(owner.initialize(token));
+            assertTrue(open(owner, token, GAME_A).opened);
+            assertTrue(owner.resume(token));
+            replacement.request();
+            assertFalse(replacement.owns());
+
+            previous.destroy(token);
+            runRetirementCompletion(main);
+            assertTrue("writer remains deliberately held", writer.isAlive());
+            assertEquals(1, blocked.get());
+            assertEquals(0, grants.get());
+            assertTrue(owner.isCurrentHost(token));
+            assertEquals(0, incumbent.unloads.get());
+            assertEquals(0, incumbent.shutdowns.get());
+            assertEquals(SessionReceiptStore.State.RUNNING, receipts.read(SessionReceiptStore.Console.DS, GAME_A).state);
+
+            release.countDown();
+            writer.join(5000);
+            assertFalse(writer.isAlive());
+            failAtPoint.set(SessionReceiptStore.Failpoint.BEFORE_RENAME);
+            replacement.retry();
+            runRetirementCompletion(main);
+            assertNull("CLOSED fault must be exercised", failAtPoint.get());
+            assertEquals(2, blocked.get());
+            assertEquals(0, grants.get());
+            assertTrue(owner.isCurrentHost(token));
+            assertEquals(1, incumbent.successfulSaves.get());
+            assertEquals(1, incumbent.unloads.get());
+            assertEquals(1, incumbent.shutdowns.get());
+            assertEquals(SessionReceiptStore.State.RUNNING, receipts.read(SessionReceiptStore.Console.DS, GAME_A).state);
+
+            replacement.retry();
+            runRetirementCompletion(main);
+            assertTrue(replacement.owns());
+            assertEquals(1, grants.get());
+            assertEquals(1, incumbent.successfulSaves.get());
+            assertEquals(1, incumbent.unloads.get());
+            assertEquals(1, incumbent.shutdowns.get());
+            assertTrue(main.isEmpty());
+        } finally {
+            release.countDown();
+            writer.join(5000);
+        }
+    }
+
+    private static void runRetirementCompletion(BlockingQueue<Runnable> main)
+            throws InterruptedException {
+        Runnable finished = main.poll(10, TimeUnit.SECONDS);
+        assertNotNull("expected one retirement result on the serial main executor", finished);
+        finished.run();
     }
 
     @Test public void committedStopOutcomeSurvivesPausedAndClosedReceiptFailures() throws Exception {

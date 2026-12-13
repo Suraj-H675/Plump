@@ -134,6 +134,63 @@ public final class ActiveTimelineStoreTest {
         }
     }
 
+    @Test public void dsWorkerRetriesOnlyAnUnpublishedFailureWithExactPreviousBinding() throws Exception {
+        for (String fault : new String[]{"unpublished", "record-renamed", "previous-binding-damaged"}) {
+            Path root = temporary.newFolder().toPath();
+            Path nativeRoot = root.resolve("native");
+            Path timelineRoot = root.resolve("timelines");
+            CheckpointStore.Identity ds = dsBuild(DS_CANDIDATE);
+            GameSaveStore canonical = saves(nativeRoot);
+            ActiveTimelineStore timeline = timelines(timelineRoot);
+            HistoricalBranchStore history = branches(root.resolve("branches"));
+            assertTrue(coldWithInventory(timeline, ds, canonical, history, root).mayLoad());
+
+            byte[] prior = bytes(8192, 17);
+            byte[] pending = bytes(8192, 29);
+            byte[] fresh = bytes(8192, 31);
+            timeline.flushNativeIfChanged(ds, null, canonical, prior);
+            Path priorSlot = nativeRoot.resolve(ROM + ".1.sav");
+            byte[] exactPriorSlot = Files.readAllBytes(priorSlot);
+            Map<String, String> previous = contents(root);
+            GameSaveStore failing = new GameSaveStore(nativeRoot.toFile(), ActiveTimelineStoreTest::syncSave, point -> {
+                if (fault.equals("record-renamed")) {
+                    if (point == GameSaveStore.WritePoint.AFTER_RECORD_MOVE) throw new IOException("ENOSPC");
+                } else if (point == GameSaveStore.WritePoint.RECORD_PARTIAL_WRITE) {
+                    if (fault.equals("previous-binding-damaged")) Files.write(priorSlot, new byte[]{7});
+                    throw new IOException("ENOSPC");
+                }
+            });
+
+            ActiveTimelineStore reopened = timelines(timelineRoot);
+            if (fault.equals("unpublished")) {
+                assertEquals(ActiveTimelineStore.NativeFlushResult.RETRYABLE_UNPUBLISHED,
+                        timeline.flushCanonicalNativeForWorker(ds, failing, pending, () -> {}));
+                assertEquals(previous, contents(root));
+                var unchanged = reopened.resolveExisting(ds, canonical, history);
+                assertEquals(1, unchanged.nativeGeneration);
+                assertArrayEquals(prior, unchanged.nativeSave);
+
+                assertEquals(ActiveTimelineStore.NativeFlushResult.VERIFIED,
+                        reopened.flushCanonicalNativeForWorker(ds, canonical, fresh, () -> {}));
+                var advanced = timelines(timelineRoot).resolveExisting(ds, canonical, history);
+                assertEquals(2, advanced.nativeGeneration);
+                assertArrayEquals(fresh, advanced.nativeSave);
+                assertArrayEquals(exactPriorSlot, Files.readAllBytes(priorSlot));
+            } else {
+                assertThrows(fault, IOException.class,
+                        () -> timeline.flushCanonicalNativeForWorker(ds, failing, pending, () -> {}));
+                var unavailable = reopened.resolveExisting(ds, canonical, history);
+                assertEquals(fault, ActiveTimelineStore.Classification.AMBIGUOUS, unavailable.classification);
+                assertFalse(fault, unavailable.mayLoad());
+                Map<String, String> ambiguous = contents(root);
+                assertThrows(fault, IOException.class,
+                        () -> reopened.flushCanonicalNativeForWorker(ds, canonical, fresh, () -> {}));
+                assertEquals(ambiguous, contents(root));
+                if (fault.equals("record-renamed")) assertArrayEquals(exactPriorSlot, Files.readAllBytes(priorSlot));
+            }
+        }
+    }
+
     @Test public void differentCoreNeverLoadsOrRebindsCanonicalOrBranchHistory() throws Exception {
         checkPriorBuild(ID, gbaBuild(repeat('c')));
     }
