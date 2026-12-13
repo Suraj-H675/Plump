@@ -72,7 +72,6 @@ std::mutex coreMutex;
 std::mutex windowMutex;
 std::mutex audioMutex;
 ANativeWindow* window = nullptr;
-std::vector<uint8_t> romBytes;
 std::atomic<uint32_t> heldButtons{0};
 enum class Cartridge : jint { Unknown=0, Gba=1, Gb=2, Gbc=3 };
 Cartridge loadedCartridge = Cartridge::Unknown; // protected by coreMutex
@@ -81,6 +80,7 @@ bool geometryReady = false;                       // protected by windowMutex
 unsigned frameWidth(Cartridge c) { return c == Cartridge::Gba ? 240 : 160; }
 unsigned frameHeight(Cartridge c) { return c == Cartridge::Gba ? 160 : 144; }
 bool gameLoaded = false;
+bool loadedWithoutBattery = false;                 // protected by coreMutex
 bool hasRunFrame = false;
 double targetFps = 59.7275;
 double sampleRate = 32768.0;
@@ -282,6 +282,7 @@ jstring error(JNIEnv* env, const char* message) {
 void releaseGame() {
     if (gameLoaded) core.unload();
     gameLoaded = false;
+    loadedWithoutBattery = false;
     loadedCartridge = Cartridge::Unknown;
     {
         std::lock_guard<std::mutex> lock(windowMutex);
@@ -289,7 +290,6 @@ void releaseGame() {
         geometryReady = false;
     }
     hasRunFrame = false;
-    romBytes.clear();
     heldButtons.store(0);
     clearAudio();
     receivedVideo = 0;
@@ -371,20 +371,23 @@ static jstring loadCartridge(JNIEnv* env, jbyteArray bytes, jint expected) {
     const Cartridge kind = classify(candidate.data(), candidate.size());
     if (kind == Cartridge::Unknown || static_cast<jint>(kind) != expected)
         return error(env, "Unrecognized or mismatched cartridge; current game kept");
+    const int expectedGbSram = kind == Cartridge::Gba ? -1 :
+            expectedGbSaveBytes(candidate.data(), candidate.size());
     releaseGame();
-    romBytes.swap(candidate);
-    const GameInfo game{nullptr, romBytes.data(), romBytes.size(), nullptr};
-    if (!core.load(&game)) { romBytes.clear(); return error(env, "mGBA rejected the ROM"); }
+    // The pinned mGBA retro_load_game copies game.data into its own mapping.
+    // Retain just the verified save type, not a duplicate ROM for the session.
+    const GameInfo game{nullptr, candidate.data(), candidate.size(), nullptr};
+    if (!core.load(&game)) return error(env, "mGBA rejected the ROM");
     AvInfo av{};
     core.avInfo(&av);
     if (av.geometry.baseWidth != frameWidth(kind) || av.geometry.baseHeight != frameHeight(kind) ||
         (kind != Cartridge::Gba && (core.memorySize(1) != 0 ||
-         core.memorySize(0) != static_cast<size_t>(expectedGbSaveBytes(romBytes.data(), romBytes.size()))))) {
+         core.memorySize(0) != static_cast<size_t>(expectedGbSram)))) {
         core.unload();
-        romBytes.clear();
         return error(env, "Unsupported cartridge video mode or save hardware");
     }
     loadedCartridge = kind;
+    loadedWithoutBattery = expectedGbSram == 0;
     {
         std::lock_guard<std::mutex> windowLock(windowMutex);
         windowCartridge = kind;
@@ -410,8 +413,7 @@ Java_dev_plump_emulator_NativeCore_loadClassifiedGame(JNIEnv* env, jclass, jbyte
 extern "C" JNIEXPORT jboolean JNICALL
 Java_dev_plump_emulator_NativeCore_hasNoBattery(JNIEnv*, jclass) {
     std::lock_guard<std::mutex> lock(coreMutex);
-    if (!gameLoaded || (loadedCartridge != Cartridge::Gb && loadedCartridge != Cartridge::Gbc) ||
-        expectedGbSaveBytes(romBytes.data(), romBytes.size()) != 0) return JNI_FALSE;
+    if (!gameLoaded || !loadedWithoutBattery) return JNI_FALSE;
     return core.memorySize(0) == 0 && core.memorySize(1) == 0 ? JNI_TRUE : JNI_FALSE;
 }
 

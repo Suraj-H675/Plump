@@ -42,5 +42,5 @@ python3 "$root/tests/roms/make-gbx-route-fixtures.py" "$work/roms"
 "${CXX:-g++}" -std=c++17 -O2 -Wall -Wextra -Werror -isystem "$include" \
   -I"$root/tests/native/android-host-stubs" -I"$root/app/src/main/cpp" -I"$java/include" \
   -I"$java/include/linux" "$root/tests/native/mgba_handheld_route_test.cpp" \
-  -L"$java/lib/server" -Wl,-rpath,"$java/lib/server" -Wl,--export-dynamic -ldl -pthread -ljvm -o "$work/test"
+  -L"$java/lib/server" -Wl,-rpath,"$java/lib/server" -Wl,--export-dynamic,--wrap=_Znwm,--wrap=_ZdlPv,--wrap=_ZdlPvm -ldl -pthread -ljvm -o "$work/test"
 LD_LIBRARY_PATH="$work${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" "$work/test" "$work/roms"

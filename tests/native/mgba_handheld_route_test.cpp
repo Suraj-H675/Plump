@@ -35,6 +35,48 @@ extern "C" int ANativeWindow_lock(ANativeWindow* s, ANativeWindow_Buffer* b, voi
 }
 extern "C" int ANativeWindow_unlockAndPost(ANativeWindow* s) { ++s->posts; return 0; }
 extern "C" int __android_log_print(int, const char*, const char*, ...) { return 0; }
+// This linker wrapper sees allocations in the JNI frontend test binary only.
+// The pinned core owns and allocates its own copy inside its shared library.
+static size_t observedRomSize = 0;
+static void* observedRomAllocation = nullptr;
+static bool observedRomReleased = false;
+extern "C" void* __real__Znwm(size_t);
+extern "C" void __real__ZdlPv(void*) noexcept;
+extern "C" void __real__ZdlPvm(void*, size_t) noexcept;
+extern "C" void* __wrap__Znwm(size_t size) {
+    void* result = __real__Znwm(size);
+    if (observedRomSize != 0 && observedRomSize == size) {
+        assert(!observedRomAllocation && "one exact native frontend input allocation");
+        observedRomAllocation = result;
+    }
+    return result;
+}
+static void observeRelease(void* pointer) {
+    if (pointer && pointer == observedRomAllocation) {
+        observedRomReleased = true;
+        observedRomAllocation = nullptr;
+    }
+}
+extern "C" void __wrap__ZdlPv(void* pointer) noexcept {
+    observeRelease(pointer);
+    __real__ZdlPv(pointer);
+}
+extern "C" void __wrap__ZdlPvm(void* pointer, size_t size) noexcept {
+    observeRelease(pointer);
+    __real__ZdlPvm(pointer, size);
+}
+static void observeRomCopy(jsize bytes) {
+    assert(bytes >= 192 && !observedRomAllocation);
+    observedRomSize = static_cast<size_t>(bytes);
+    observedRomReleased = false;
+}
+static bool romCopyIsReleased() {
+    observedRomSize = 0;
+    if (observedRomReleased && !observedRomAllocation) return true;
+    std::fprintf(stderr, "frontend retained its redundant native ROM allocation after mGBA opened the cartridge\n");
+    return false;
+}
+
 #include "plump_host.cpp"
 
 #define N(name) Java_dev_plump_emulator_NativeCore_##name
@@ -78,17 +120,29 @@ int main(int argc, char** argv) {
     N(setSurface)(e,nullptr,attached);
     assert(surface.configured==0);
     assert(N(classifyRom)(e,nullptr,gba)==1);
+    observeRomCopy(e->GetArrayLength(gba));
     assert(!N(loadGame)(e,nullptr,gba) && !N(hasNoBattery)(e,nullptr));
+    if (!romCopyIsReleased()) return 1;
     assert(surface.w==240 && surface.h==160);
     frames(e);
     const auto plain=file(root+"gb-plain.rom");
-    const auto gbaBytes=romBytes;
     const auto originalPosts=submittedVideo.load();
+    const auto originalPixels=surface.pixels;
+    const auto originalSramSize=core.memorySize(0);
+    const auto* originalSramAddress=static_cast<const uint8_t*>(core.memoryData(0));
+    assert(originalSramAddress && originalSramSize>0);
+    const Bytes originalSram(originalSramAddress, originalSramAddress+originalSramSize);
+    const auto originalGameIsIntact=[&] {
+        return gameLoaded && hasRunFrame && loadedCartridge==Cartridge::Gba &&
+                submittedVideo.load()==originalPosts && surface.pixels==originalPixels &&
+                core.memorySize(0)==originalSram.size() && core.memoryData(0)==originalSramAddress &&
+                std::memcmp(originalSramAddress,originalSram.data(),originalSram.size())==0;
+    };
     const auto reject=[&](const Bytes& bytes) {
         const auto b=array(e,bytes);
         assert(N(classifyRom)(e,nullptr,b)==0);
         for(int k=0;k<=3;++k) assert(N(loadClassifiedGame)(e,nullptr,b,k));
-        assert(gameLoaded && hasRunFrame && romBytes==gbaBytes && submittedVideo.load()==originalPosts);
+        assert(originalGameIsIntact());
     };
     reject(Bytes(16)); reject(Bytes(32768));
     { auto b=plain; b[3]=0xea; b[0xb2]=0x96; reject(b); } // both pinned recognizers match
@@ -110,13 +164,16 @@ int main(int argc, char** argv) {
     assert(!N(classifyRom)(e,nullptr,nullptr) && N(loadClassifiedGame)(e,nullptr,nullptr,2));
     auto d=array(e,plain);
     assert(N(loadGame)(e,nullptr,d) && N(loadClassifiedGame)(e,nullptr,d,3));
-    assert(gameLoaded && romBytes==gbaBytes && submittedVideo.load()==originalPosts);
+    assert(originalGameIsIntact());
+    frames(e); // The original core still advances after all refusals.
     for (int kind : {2,3}) {
         std::string console=kind==2 ? "gb" : "gbc";
         for (bool battery : {false,true}) {
             const auto b=array(e,file(root+console+(battery?"-battery.rom":"-plain.rom")));
             assert(N(classifyRom)(e,nullptr,b)==kind);
+            observeRomCopy(e->GetArrayLength(b));
             assert(!N(loadClassifiedGame)(e,nullptr,b,kind));
+            assert(romCopyIsReleased());
             assert(surface.w==160 && surface.h==144 && N(hasNoBattery)(e,nullptr)==!battery);
             assert(N(saveRamSize)(e,nullptr)==(battery?8192:0));
             assert(N(restoreSaveRamChecked)(e,nullptr,e->NewByteArray(32768))); // no GBA padding
@@ -127,7 +184,9 @@ int main(int argc, char** argv) {
                 assert(save && e->GetArrayLength(save)==8192);
                 jbyte first=0; e->GetByteArrayRegion(save,0,1,&first); assert(first==1);
                 N(unloadGame)(e,nullptr); assert(!N(hasNoBattery)(e,nullptr));
+                observeRomCopy(e->GetArrayLength(b));
                 assert(!N(loadClassifiedGame)(e,nullptr,b,kind));
+                assert(romCopyIsReleased());
                 assert(!N(restoreSaveRamChecked)(e,nullptr,save));
                 frames(e);
                 auto again=N(snapshotSaveRam)(e,nullptr);
