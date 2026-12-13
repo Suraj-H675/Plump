@@ -20,6 +20,7 @@ jobs:
     timeout-minutes: 25
     env:
       GIT_TERMINAL_PROMPT: '0'
+      PLUMP_REQUIRE_SOURCE_PROVENANCE: ${{ github.repository == 'Suraj-H675/Plump' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
     steps:
       - name: Check out the exact source
@@ -57,6 +58,11 @@ jobs:
             ${{ env.GRADLE_USER_HOME }}/caches/modules-2/metadata-2.107
           key: plump-gradle-modules-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('gradle/wrapper/gradle-wrapper.properties', 'gradle.properties', 'settings.gradle', 'build.gradle', 'app/build.gradle') }}
 
+      - name: Verify the fresh committed source before production build
+        if: env.PLUMP_REQUIRE_SOURCE_PROVENANCE == 'true'
+        shell: bash
+        run: python3 -B scripts/test-p4-c-packaged-core-identity.py --preflight-app-source "$GITHUB_SHA"
+
       - name: Build the exact native inputs
         shell: bash
         run: |
@@ -66,14 +72,24 @@ jobs:
       - name: Assemble and check both production variants
         shell: bash
         run: |
-          ./gradlew --no-daemon --no-build-cache --console=plain --max-workers=2 \
+          stamp=()
+          if [[ "$PLUMP_REQUIRE_SOURCE_PROVENANCE" == true ]]; then
+            # Keep the synthetic HTML diagnostics outside the sealed source
+            # inventory by not generating the optional report. Warnings stay.
+            stamp+=(--no-problems-report "-PplumpAppSourceRevision=${GITHUB_SHA:?missing exact build revision}")
+          fi
+          ./gradlew --no-daemon --no-build-cache --console=plain --max-workers=2 "${stamp[@]}" \
             :app:assembleProductionDebug :app:assembleProductionRelease \
             :app:testProductionDebugUnitTest :app:testProductionReleaseUnitTest :app:lintProductionDebug
 
       - name: Verify exact packaged native identities and rejection cases
         shell: bash
         run: |
-          python3 scripts/test-p4-c-packaged-core-identity.py --negative-test
+          expected=()
+          if [[ "$PLUMP_REQUIRE_SOURCE_PROVENANCE" == true ]]; then
+            expected+=(--verify-app-source "${GITHUB_SHA:?missing exact build revision}")
+          fi
+          python3 -B scripts/test-p4-c-packaged-core-identity.py --negative-test "${expected[@]}"
           python3 -m unittest discover -s tests/host -p 'test_*.py'
 
       - name: Run original Game Boy and Color fixtures on the pinned Linux core

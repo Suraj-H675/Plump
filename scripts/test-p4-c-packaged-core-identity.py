@@ -127,6 +127,96 @@ def production_outputs(build, variant, requested_apk=None):
     return apk, classes, stripped
 
 
+def require_app_source(expected, *, assembled):
+    """Verify the hosted checkout before any build and again before a receipt."""
+    if not re.fullmatch(r"[0-9a-f]{40}", expected) or expected == "0" * 40:
+        raise VerificationError("App source revision must be an exact nonzero Git SHA-1")
+
+    def git(*args):
+        return subprocess.check_output(["git", "--no-replace-objects", "-C", str(REPO), *args])
+
+    if (Path(os.fsdecode(git("rev-parse", "--show-toplevel").rstrip(b"\n"))) != REPO
+            or git("rev-parse", "--verify", "HEAD^{commit}").strip() != expected.encode("ascii")):
+        raise VerificationError("App source checkout does not match the expected commit")
+    if (git("status", "--porcelain=v1", "--untracked-files=no", "-z")
+            or any(not entry.startswith(b"H ") for entry in git("ls-files", "-v", "-z").split(b"\0") if entry)):
+        raise VerificationError("App source checkout has tracked changes or hidden index entries")
+
+    # Compare raw build inputs to Git's tree, independent of status stat caches,
+    # local filters or assume-clean flags. Only the documented Windows launcher
+    # has a checkout line-ending conversion.
+    tree = git("rev-parse", "HEAD^{tree}").strip().decode("ascii")
+    for entry in git("ls-tree", "-rz", "--full-tree", tree).split(b"\0")[:-1]:
+        metadata, name = entry.split(b"\t", 1)
+        mode, kind, digest = metadata.split()
+        if kind != b"blob" or mode not in (b"100644", b"100755"):
+            raise VerificationError("App source tree contains an unsupported Git entry")
+        checked = regular_file(REPO / os.fsdecode(name))
+        source = checked.read_bytes()
+        if name == b"gradlew.bat":
+            source = source.replace(b"\r\n", b"\n")
+        blob = hashlib.sha1(b"blob " + str(len(source)).encode("ascii") + b"\0" + source).hexdigest()
+        if blob.encode("ascii") != digest or bool(checked.stat().st_mode & stat.S_IXUSR) != (mode == b"100755"):
+            raise VerificationError(f"App source input differs from the Git tree: {os.fsdecode(name)}")
+
+    outputs = set(git("ls-files", "--others", "--directory", "--no-empty-directory", "-z").split(b"\0")) - {b""}
+    if assembled:
+        allowed = {b".gradle/", b".kotlin/", b"app/.cxx/", b"app/build/", b"app/src/main/jniLibs/"}
+        if outputs <= allowed:
+            native = REPO / "app/src/main/jniLibs"
+            if {path.name for path in native.iterdir()} != {"arm64-v8a"}:
+                raise VerificationError("Unexpected generated native input directory")
+            abi = native / "arm64-v8a"
+            if {path.name for path in abi.iterdir()} != {core[1] for core in CORES}:
+                raise VerificationError("Unexpected generated native inputs")
+            for _, filename, _ in CORES:
+                regular_file(abi / filename)
+            return tree
+    elif not outputs:
+        return tree
+    raise VerificationError("App source checkout has unexpected untracked or ignored inputs")
+
+
+def require_packaged_app_source(resources, expected):
+    """Read aapt --values output: one default, literal, fully qualified string."""
+    name = re.escape("dev.plump.emulator:string/plump_app_source_revision")
+    spec = re.compile(rf" +spec resource (0x[0-9a-f]{{8}}) {name}: flags=0x[0-9a-f]{{8}}")
+    row = re.compile(rf" +resource (0x[0-9a-f]{{8}}) {name}: (.+)")
+    literal = re.compile(r' +\(string(?:8|16)\) "git-([0-9a-f]{40})"')
+    lines = resources.splitlines()
+    specs, values = [], []
+    default = False
+    for i, line in enumerate(lines):
+        if line.lstrip().startswith(("type ", "Package ")):
+            default = False
+        if line.lstrip().startswith("config "):
+            default = bool(re.fullmatch(r" +config \(default\)(?: flags=0x[0-9a-f]+(?: \[sparse\])?)?:", line))
+        if match := spec.fullmatch(line):
+            specs.append(match[1])
+        if match := row.fullmatch(line):
+            value = literal.fullmatch(lines[i + 1]) if i + 1 < len(lines) else None
+            if not default or not match[2].startswith("t=0x03 ") or value is None:
+                raise VerificationError("Packaged app source is not a default literal string")
+            values.append((match[1], value[1]))
+    if len(specs) != 1 or values != [(specs[0], expected)]:
+        raise VerificationError("Packaged app source is missing, ambiguous or does not match the checkout")
+
+
+def app_source_receipt(expected, tree, outputs):
+    """Emit nothing until the two previously checked production outputs still match."""
+    if list(outputs) != ["debug", "release"]:
+        raise VerificationError("App source receipt requires both production variants")
+    for variant, (apk, digest) in outputs.items():
+        if sha256(regular_file(apk).read_bytes()) != digest:
+            raise VerificationError(f"{variant}: APK changed before app source receipt")
+    return {
+        "kind": "plump-production-app-source-v1",
+        "appSourceRevision": expected,
+        "gitTree": tree,
+        "apkSha256": {"production" + kind.capitalize(): digest for kind, (_, digest) in outputs.items()},
+    }
+
+
 def require_16k_load_alignment(label, data):
     """Check PT_LOAD alignment for ELF64 bytes already identified as AArch64."""
     page_size = 16 * 1024
@@ -174,11 +264,13 @@ def native_payloads(archive, variant, stripped_dir):
     return payloads
 
 
-def verify_apk(apk, variant, source, negative_test, scratch, classpath, aapt, stripped_dir):
+def verify_apk(apk, variant, source, negative_test, scratch, classpath, aapt, stripped_dir,
+               app_source_revision=None):
     if not apk.is_file():
         raise VerificationError(f"{variant}: assembled APK is missing: {apk}")
+    digest = sha256(apk.read_bytes())
     print(f"APK {variant}: {apk.relative_to(REPO) if apk.is_relative_to(REPO) else apk}"
-          f" SHA-256 {sha256(apk.read_bytes())}")
+          f" SHA-256 {digest}")
     badging = subprocess.check_output([str(aapt), "dump", "badging", str(apk)], text=True)
     if (re.findall(r"^package: name='([^']+)'", badging, re.MULTILINE) != ["dev.plump.emulator"]
             or re.findall(r"^launchable-activity: name='([^']+)'", badging, re.MULTILINE)
@@ -231,10 +323,15 @@ def verify_apk(apk, variant, source, negative_test, scratch, classpath, aapt, st
                 java_probe(classpath, changed_copy, "mgba-libretro", variant, "reject")
 
     # The ZIP entry paths may have been shortened by the resource optimizer.
-    resources = subprocess.check_output([str(aapt), "dump", "resources", str(apk)], text=True)
+    resources = subprocess.check_output(
+        [str(aapt), "dump", *(["--values"] if app_source_revision is not None else []), "resources", str(apk)],
+        text=True)
     if re.search(r"\bresource\s+0x[0-9a-fA-F]+\s+[^\s:]+:raw/", resources):
         raise VerificationError(f"{variant}: unexpected production payload in the compiled raw resource table")
+    if app_source_revision is not None:
+        require_packaged_app_source(resources, app_source_revision)
     print(f"PASS {variant} offline manifest and payload limits")
+    return digest
 
 
 def main():
@@ -245,8 +342,19 @@ def main():
                         help="Optional byte-identical copy of the recorded productionRelease output")
     parser.add_argument("--negative-test", action="store_true",
                         help="Check that one altered packaged mGBA byte is rejected per variant")
+    provenance = parser.add_mutually_exclusive_group()
+    provenance.add_argument("--preflight-app-source", metavar="SHA",
+                            help="Only verify the checkout is fresh and at the expected commit")
+    provenance.add_argument("--verify-app-source", metavar="SHA",
+                            help="Require the expected checkout and exact scalar in both production APKs")
     args = parser.parse_args()
     try:
+        if args.preflight_app_source is not None:
+            require_app_source(args.preflight_app_source, assembled=False)
+            return 0
+        revision = args.verify_app_source
+        if revision is not None:
+            require_app_source(revision, assembled=True)
         source = JAVA.read_text(encoding="utf-8")
         work = REPO / "app/build/p4-c-identity-review"
         work.mkdir(parents=True, exist_ok=True)
@@ -256,6 +364,7 @@ def main():
         aapt = android_sdk / "build-tools/35.0.0/aapt"
         if not android_jar.is_file() or not aapt.is_file():
             raise VerificationError("Configure Android SDK 35 before verifying runtime Java")
+        outputs = {}
         with tempfile.TemporaryDirectory(prefix="apk-identity-", dir=work) as scratch_name:
             scratch = Path(scratch_name)
             for variant, requested in (("debug", args.debug_apk), ("release", args.release_apk)):
@@ -265,7 +374,12 @@ def main():
                 classpath = os.pathsep.join((str(probe_classes), str(app_classes), str(android_jar)))
                 subprocess.run(["javac", "--release", "17", "-cp", classpath, "-d", str(probe_classes),
                                 str(REPO / "tests/identity/PackagedCheckpointIdentityProbe.java")], check=True)
-                verify_apk(apk, variant, source, args.negative_test, scratch, classpath, aapt, stripped)
+                digest = verify_apk(apk, variant, source, args.negative_test, scratch, classpath, aapt, stripped,
+                                    app_source_revision=revision)
+                outputs[variant] = (apk, digest)
+        if revision is not None:
+            tree = require_app_source(revision, assembled=True)
+            print("APP_SOURCE_RECEIPT " + json.dumps(app_source_receipt(revision, tree, outputs), sort_keys=True))
     except (OSError, subprocess.CalledProcessError, zipfile.BadZipFile, VerificationError) as error:
         print(f"FAIL packaged checkpoint identity: {error}", file=sys.stderr)
         return 1

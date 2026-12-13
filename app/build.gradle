@@ -27,6 +27,14 @@ if (!(e3DisposablePackage in ['dev.plump.emulator.e3interrupt',
     throw new GradleException('Unapproved E3 disposable package identity')
 }
 
+// Only the verified packager supplies this. The value is data, not a
+// feature flag or proof of which tool built an arbitrary installed APK.
+def appSourceRevision = providers.gradleProperty('plumpAppSourceRevision').orNull
+if (appSourceRevision != null &&
+        (!(appSourceRevision ==~ /[0-9a-f]{40}/) || appSourceRevision == ('0' * 40))) {
+    throw new GradleException('Invalid Plump app source revision')
+}
+
 android {
     namespace 'dev.plump.emulator'
     compileSdk 35
@@ -72,6 +80,9 @@ android {
         production {
             dimension 'mode'
             applicationId 'dev.plump.emulator'
+            if (appSourceRevision != null) {
+                resValue 'string', 'plump_app_source_revision', "git-" + appSourceRevision
+            }
         }
         e3test {
             dimension 'mode'

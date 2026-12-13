@@ -3,6 +3,7 @@ import importlib.util
 import json
 import stat
 import struct
+import subprocess
 import tempfile
 import warnings
 import unittest
@@ -33,6 +34,145 @@ SCRIPT = Path(__file__).resolve().parents[2] / "scripts/test-p4-c-packaged-core-
 SPEC = importlib.util.spec_from_file_location("packaged_identity", SCRIPT)
 verifier = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(verifier)
+
+
+class AppSourceProvenance(unittest.TestCase):
+    REV = "1" * 40
+    NAME = "dev.plump.emulator:string/plump_app_source_revision"
+
+    def dump(self, revision=None, config="(default)", code="t=0x03", kind="8"):
+        return (f"      spec resource 0x7f080001 {self.NAME}: flags=0x00000000\n"
+                f"      config {config}:\n"
+                f"        resource 0x7f080001 {self.NAME}: {code} d=0x00000027 (s=0x0008 r=0x00)\n"
+                f'          (string{kind}) "git-{self.REV if revision is None else revision}"\n')
+
+    def checkout(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name).resolve()
+
+        def git(*args):
+            return subprocess.check_output(
+                ["git", "-C", str(root), "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                 "-c", "commit.gpgSign=false", "-c", "core.hooksPath=/dev/null", *args], text=True).strip()
+
+        git("init", "-q")
+        (root / ".gitignore").write_text("app/build/\napp/src/main/jniLibs/\nlocal.properties\n")
+        (root / "tracked").write_text("original\n")
+        (root / "app/src/main").mkdir(parents=True)
+        (root / "app/src/main/fixture").write_text("app-shaped Git inventory\n")
+        git("add", ".gitignore", "tracked", "app/src/main/fixture")
+        git("commit", "-qm", "synthetic source")
+        return root, git, git("rev-parse", "HEAD"), git("rev-parse", "HEAD^{tree}")
+
+    def test_fresh_exact_commit_and_tree_required(self):
+        root, _, revision, tree = self.checkout()
+        with patch.object(verifier, "REPO", root):
+            self.assertEqual(verifier.require_app_source(revision, assembled=False), tree)
+            for invalid in ("", "0" * 40, "A" * 40, "f" * 40):
+                with self.subTest(invalid=invalid), self.assertRaises(verifier.VerificationError):
+                    verifier.require_app_source(invalid, assembled=False)
+
+    def test_dirty_or_locally_hidden_source_is_refused(self):
+        root, git, revision, _ = self.checkout()
+        with patch.object(verifier, "REPO", root):
+            git("update-index", "--assume-unchanged", "tracked")
+            (root / "tracked").write_text("same-size\n")
+            self.assertEqual(git("status", "--porcelain"), "")
+            with self.assertRaisesRegex(verifier.VerificationError, "hidden"):
+                verifier.require_app_source(revision, assembled=False)
+            git("update-index", "--no-assume-unchanged", "tracked")
+            with self.assertRaisesRegex(verifier.VerificationError, "tracked changes"):
+                verifier.require_app_source(revision, assembled=False)
+
+    def test_checkout_reads_blob_even_when_status_claims_clean(self):
+        root, _, revision, _ = self.checkout()
+        (root / "tracked").write_text("same-size\n")
+        actual = subprocess.check_output
+
+        def hide_status(args, *pos, **kwargs):
+            if "status" in args:
+                return b""
+            return actual(args, *pos, **kwargs)
+
+        with patch.object(verifier, "REPO", root), patch.object(verifier.subprocess, "check_output", hide_status):
+            with self.assertRaisesRegex(verifier.VerificationError, "differs from the Git tree"):
+                verifier.require_app_source(revision, assembled=False)
+
+    def test_existing_untracked_or_ignored_input_refuses_fresh_checkout(self):
+        root, _, revision, _ = self.checkout()
+        for name in ("injected", "local.properties", "app/build/old-output"):
+            with self.subTest(name=name), patch.object(verifier, "REPO", root):
+                child = root / name
+                child.parent.mkdir(parents=True, exist_ok=True)
+                child.write_text("stale fixture")
+                with self.assertRaisesRegex(verifier.VerificationError, "unexpected untracked or ignored"):
+                    verifier.require_app_source(revision, assembled=False)
+                child.unlink()
+
+    def test_only_exact_generated_native_inventory_is_allowed_later(self):
+        root, _, revision, tree = self.checkout()
+        abi = root / "app/src/main/jniLibs/arm64-v8a"
+        abi.mkdir(parents=True)
+        with patch.object(verifier, "REPO", root):
+            with self.assertRaisesRegex(verifier.VerificationError, "native inputs"):
+                verifier.require_app_source(revision, assembled=True)
+            for _, name, _ in verifier.CORES:
+                (abi / name).write_bytes(b"synthetic; digest checked by package verifier separately")
+            self.assertEqual(verifier.require_app_source(revision, assembled=True), tree)
+            extra = abi / "misplaced.so"
+            extra.write_bytes(b"extra")
+            with self.assertRaisesRegex(verifier.VerificationError, "native inputs"):
+                verifier.require_app_source(revision, assembled=True)
+            extra.unlink()
+            alias = abi / verifier.CORES[0][1]
+            alias.unlink()
+            alias.symlink_to(root / "tracked")
+            with self.assertRaisesRegex(verifier.VerificationError, "symlink"):
+                verifier.require_app_source(revision, assembled=True)
+
+    def test_postbuild_source_rejects_root_problems_report(self):
+        root, _, revision, _ = self.checkout()
+        abi = root / "app/src/main/jniLibs/arm64-v8a"
+        abi.mkdir(parents=True)
+        for _, name, _ in verifier.CORES:
+            (abi / name).write_bytes(b"synthetic core")
+        report = root / "build/reports/problems/problems-report.html"
+        report.parent.mkdir(parents=True)
+        report.write_text("<html>synthetic optional Gradle output</html>")
+        with patch.object(verifier, "REPO", root):
+            with self.assertRaisesRegex(verifier.VerificationError, "unexpected untracked or ignored"):
+                verifier.require_app_source(revision, assembled=True)
+
+    def test_single_literal_default_string_with_exact_revision(self):
+        for kind in ("8", "16"):
+            verifier.require_packaged_app_source(self.dump(kind=kind), self.REV)
+        cases = (self.dump(revision="2" * 40), "", self.dump(config="en-rIN"),
+                 self.dump(code="t=0x01"), self.dump() * 2,
+                 self.dump().replace(self.NAME, "other:" + self.NAME.split(":", 1)[1]),
+                 self.dump().replace('git-', ''), self.dump().replace("resource 0x7f080001", "resource 0x7f080002", 1))
+        for bad in cases:
+            with self.subTest(bad=bad), self.assertRaises(verifier.VerificationError):
+                verifier.require_packaged_app_source(bad, self.REV)
+
+    def test_receipt_requires_both_exact_same_files_at_the_end(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            artifacts = {}
+            for kind in ("debug", "release"):
+                apk = root / f"{kind}.apk-fixture"
+                apk.write_bytes(kind.encode("ascii"))
+                artifacts[kind] = (apk, verifier.sha256(apk.read_bytes()))
+            with self.assertRaisesRegex(verifier.VerificationError, "both production variants"):
+                verifier.app_source_receipt(self.REV, "2" * 40, {"debug": artifacts["debug"]})
+            receipt = verifier.app_source_receipt(self.REV, "2" * 40, artifacts)
+            self.assertEqual(receipt["appSourceRevision"], self.REV)
+            self.assertEqual(receipt["gitTree"], "2" * 40)
+            self.assertEqual(receipt["apkSha256"]["productionDebug"], artifacts["debug"][1])
+            self.assertEqual(receipt["apkSha256"]["productionRelease"], artifacts["release"][1])
+            artifacts["release"][0].write_bytes(b"changed")
+            with self.assertRaisesRegex(verifier.VerificationError, "changed"):
+                verifier.app_source_receipt(self.REV, "2" * 40, artifacts)
 
 
 class ProductionVariants(unittest.TestCase):
@@ -277,6 +417,21 @@ class ProductionVariants(unittest.TestCase):
                 verifier.verify_apk(apk, kind, "\n".join(pins), True, self.root, str(classes), "aapt", stripped)
                 self.assertEqual([c.args[-1] for c in java.call_args_list], ["accept", "reject", "reject", "accept"])
                 self.assertTrue(all(c.args[0] == str(classes) and c.args[3] == kind for c in java.call_args_list))
+            provenance = AppSourceProvenance()
+            with patch.object(verifier, "REPO", self.root), \
+                    patch.object(verifier.subprocess, "check_output",
+                                 side_effect=[badging, manifest, provenance.dump()]) as aapt, \
+                    patch.object(verifier, "java_probe"):
+                digest = verifier.verify_apk(apk, kind, "\n".join(pins), False, self.root, str(classes), "aapt",
+                                             stripped, app_source_revision=provenance.REV)
+                self.assertEqual(digest, verifier.sha256(apk.read_bytes()))
+                self.assertEqual(aapt.call_args.args[0], ["aapt", "dump", "--values", "resources", str(apk)])
+            with patch.object(verifier, "REPO", self.root), \
+                    patch.object(verifier.subprocess, "check_output", side_effect=[badging, manifest, resources]), \
+                    patch.object(verifier, "java_probe"), \
+                    self.assertRaisesRegex(verifier.VerificationError, "missing, ambiguous"):
+                verifier.verify_apk(apk, kind, "\n".join(pins), False, self.root, str(classes), "aapt", stripped,
+                                    app_source_revision=provenance.REV)
             # AAPT can shorten a raw file path, but the compiled type cannot be hidden by a name.
             raw_table = "  resource 0x7f020000 dev.plump.emulator:raw/test_fixture: t=0x03\n"
             with ZipFile(apk, "a") as archive:
