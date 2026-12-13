@@ -1737,6 +1737,12 @@ public final class DsActivity extends Activity {
                     }
                 });
         if (!opened.opened) {
+            if ("production".equals(BuildConfig.FLAVOR) && opened.awaitingPauseReceipt) {
+                userPaused = true;
+                pauseButton.setText(R.string.pause_retry);
+                message("Game loaded, but its pause record could not be verified. Tap Retry before playing.");
+                return;
+            }
             if(BuildConfig.E4L_GENERAL)
                 E4JourneyEvidence.record(this,"E4L_OPEN_REJECTED "+(opened.error==null?"unknown":opened.error));
             if (BuildConfig.E4_SLICE) {

@@ -858,6 +858,79 @@ public final class EmulatorSessionOwnerTest {
         assertTrue(owner.resume(active));
     }
 
+    @Test public void initialDsPauseReceiptBeforeRenameCanRetryWithoutReload() throws Exception {
+        firstPauseReceiptCanRetry(EmulatorSessionOwner.Console.DS, SessionReceiptStore.Console.DS,
+                SessionReceiptStore.Failpoint.BEFORE_RENAME, false);
+    }
+
+    @Test public void initialDsPauseReceiptAfterRenameCanRetryWithoutReload() throws Exception {
+        firstPauseReceiptCanRetry(EmulatorSessionOwner.Console.DS, SessionReceiptStore.Console.DS,
+                SessionReceiptStore.Failpoint.BEFORE_DIRECTORY_FSYNC, false);
+    }
+
+    @Test public void replacementGbcPauseReceiptBeforeRenameCanRetryWithoutReload() throws Exception {
+        firstPauseReceiptCanRetry(EmulatorSessionOwner.Console.GBA, SessionReceiptStore.Console.GBC,
+                SessionReceiptStore.Failpoint.BEFORE_RENAME, true);
+    }
+
+    @Test public void replacementGbcPauseReceiptAfterRenameCanRetryWithoutReload() throws Exception {
+        firstPauseReceiptCanRetry(EmulatorSessionOwner.Console.GBA, SessionReceiptStore.Console.GBC,
+                SessionReceiptStore.Failpoint.BEFORE_DIRECTORY_FSYNC, true);
+    }
+
+    private void firstPauseReceiptCanRetry(EmulatorSessionOwner.Console console, SessionReceiptStore.Console storage,
+            SessionReceiptStore.Failpoint failpoint, boolean replace) throws Exception {
+        var point = new AtomicReference<SessionReceiptStore.Failpoint>();
+        var receipts = new SessionReceiptStore(temporary.newFolder().toPath(), at -> {
+            if (point.get() == at) throw new IOException("synthetic initial pause receipt refusal");
+        });
+        var host = new FakeHost();
+        var owner = new EmulatorSessionOwner();
+        var token = owner.attach(console, host, receipts);
+        assertTrue(owner.initialize(token));
+        if (replace) {
+            assertTrue(open(owner, token, GAME_A).opened);
+            assertTrue(owner.resume(token));
+        }
+        var loadCalls = new AtomicInteger();
+        var opened = owner.open(token, storage, GAME_B, new EmulatorSessionOwner.GameLoader() {
+            @Override public String loadAndRestore() {
+                loadCalls.incrementAndGet();
+                point.set(failpoint);
+                return null;
+            }
+            @Override public void discardFailedLoad() { fail("valid native game must remain available for retry"); }
+        });
+        assertFalse("durability is still required before initial success", opened.opened);
+        assertTrue("new native attachment has an exact UI retry disposition", opened.awaitingPauseReceipt);
+        assertEquals(1, loadCalls.get());
+        assertTrue(owner.hasLoadedGame(token));
+        assertEquals(replace ? 1 : 0, host.unloads.get());
+        assertFalse(owner.resume(token));
+        assertEquals(replace ? 1 : 0, host.starts.get());
+        var before = receipts.read(storage, GAME_B);
+        assertEquals(failpoint == SessionReceiptStore.Failpoint.BEFORE_RENAME
+                ? SessionReceiptStore.State.UNKNOWN : SessionReceiptStore.State.PAUSED, before.state);
+
+        assertTrue("native-loaded but unverified first Pause needs retry", owner.needsPauseRetry(token));
+        assertFalse(owner.pause(token)); // Storage is still unavailable.
+        assertTrue(owner.needsPauseRetry(token));
+        assertEquals(1, loadCalls.get());
+        assertFalse(owner.resume(token));
+        point.set(null);
+        var interrupted = receipts.read(storage, GAME_B);
+        assertTrue(owner.pause(token));
+        assertFalse(owner.needsPauseRetry(token));
+        var completed = receipts.read(storage, GAME_B);
+        assertEquals(SessionReceiptStore.State.PAUSED, completed.state);
+        assertTrue(completed.receipt.generation > (interrupted.receipt == null ? 0 : interrupted.receipt.generation));
+        assertTrue(owner.resume(token));
+        assertEquals(replace ? 2 : 1, host.starts.get());
+        assertEquals(1, loadCalls.get());
+        assertEquals(replace ? 1 : 0, host.unloads.get());
+        assertTrue(owner.closeHost(token));
+    }
+
     @Test public void failedNativeUnloadCannotBeRecordedAsCleanShutdown() throws Exception {
         Path root = temporary.newFolder().toPath();
         EmulatorSessionOwner owner = new EmulatorSessionOwner();

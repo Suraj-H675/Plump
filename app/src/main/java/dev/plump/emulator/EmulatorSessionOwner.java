@@ -186,11 +186,18 @@ final class EmulatorSessionOwner {
         final boolean opened;
         final String error;
         final SessionReceiptStore.ReadResult previousReceipt;
+        final boolean awaitingPauseReceipt;
 
         private OpenResult(boolean opened, String error, SessionReceiptStore.ReadResult previousReceipt) {
+            this(opened, error, previousReceipt, false);
+        }
+
+        private OpenResult(boolean opened, String error, SessionReceiptStore.ReadResult previousReceipt,
+                           boolean awaitingPauseReceipt) {
             this.opened = opened;
             this.error = error;
             this.previousReceipt = previousReceipt;
+            this.awaitingPauseReceipt = awaitingPauseReceipt;
         }
     }
 
@@ -575,8 +582,9 @@ final class EmulatorSessionOwner {
             try {
                 publish(session, SessionReceiptStore.State.PAUSED);
             } catch (IOException publicationFailure) {
-                markRecovery(session, true);
-                return new OpenResult(false, "ROM loaded, but its session receipt could not be made durable", prior);
+                markPauseFailure(session);
+                return new OpenResult(false, "ROM loaded, but its session receipt could not be made durable",
+                        prior, true);
             }
             return new OpenResult(true, null, prior);
         } finally {

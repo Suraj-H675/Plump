@@ -423,13 +423,20 @@ public final class MainActivity extends Activity {
                         return timeline[0] == null || timeline[0].branch == null ? null : timeline[0].branch.id;
                     }
                 });
+        boolean retryOpen = "production".equals(BuildConfig.FLAVOR) && opened.awaitingPauseReceipt;
+        if (opened.opened || retryOpen) {
+            displayedCartridge = cartridge;
+            controls.setShoulderButtons(cartridge == SessionReceiptStore.Console.GBA);
+            screenView.requestLayout();
+        }
         if (!opened.opened) {
-            message("ROM was not opened: " + opened.error);
+            if (retryOpen) {
+                userPaused = true;
+                pauseButton.setText(R.string.pause_retry);
+                message("Game loaded, but its pause record could not be verified. Tap Retry before playing.");
+            } else message("ROM was not opened: " + opened.error);
             return;
         }
-        displayedCartridge = cartridge;
-        controls.setShoulderButtons(cartridge == SessionReceiptStore.Console.GBA);
-        screenView.requestLayout();
         pauseButton.setText("Pause");
         GameSaveStore.Recovery recovered = recovery[0];
         String ready = recovered == null || recovered.warning == null
