@@ -7,7 +7,7 @@ Plump is an offline Android handheld emulator in development. Its native cores r
 | System | Verified | Still open |
 | --- | --- | --- |
 | Game Boy Advance | Real mGBA gameplay, on-screen controls and audio on a bounded test set; a synthetic game’s 32 KiB cartridge save survives a cold restart. | Broader game, controller, sustained performance and upgrade coverage. |
-| Nintendo DS | The ordinary DS activity posted frames to both screens, and an original 8 KiB EEPROM save reopened and advanced after a process restart on an Android 15 virtual device with ARM64 translation. | Broader compatibility, current touch and audio coverage, and physical-device performance. The earlier Android 11 emulator load crash is a separate, unresolved result. |
+| Nintendo DS | Both screens and 8 KiB EEPROM cold reopen verified on translated Android 15. Separate iQOO QA builds also cold-restored the synthetic save ([test scope and limits](docs/STATUS.md#current-ds-milestone-asynchronous-autosave)). | Broad compatibility, touch and audio coverage, and sustained performance of the ordinary production APK. The earlier Android 11 emulator load crash remains unresolved. |
 | Game Boy and Game Boy Color | Two original GBX fixtures rendered at 160×144 in a virtual Android install and reopened their 8 KiB saves after a cold restart. | Raw GB/GBC files, other mappers or RTC, broader compatibility, and Android input/audio validation. |
 | DSi and 3DS/New 3DS | Product targets, not supported gameplay claims. | Native integration, appropriate layouts, controls and persistence. |
 

@@ -18,7 +18,29 @@ unsupported here. On-device sound, system picker interaction, broader
 game coverage, and physical performance were not tested for this milestone.
 Prior GBA-labeled records are not migrated into the GB/GBC save identities.
 
-## Current DS milestone: Android 15 virtual-device save and reopen
+## Current DS milestone: asynchronous autosave
+
+Periodic DS cartridge-save writes moved off the gameplay loop in
+[`a58fda4`](https://github.com/Suraj-H675/Plump/commit/a58fda47bed7019fe0bf15d579626e332f614e7f).
+Both production variants passed the
+[hosted Android build and tests](https://github.com/Suraj-H675/Plump/actions/runs/49148790928).
+That workflow did not run the production APK on a phone.
+
+One matched A/B run on an ARM64 iQOO running Android 14 used separate
+instrumented QA apps and an original synthetic DS cartridge with 8 KiB
+EEPROM. Both apps restored the exact second save in a fresh app process.
+With matched, deliberately induced save-write holds of about 740 ms each,
+the maximum gap between completed emulation frames in the measurement
+window fell from 885 ms in the synchronous arm to 24 ms in the asynchronous
+arm. During the holds, the synchronous arm completed no frames and the
+asynchronous arm completed 44.
+
+This measures core progress under one controlled storage delay, not
+displayed frame rate, sustained performance, or latency across games and
+devices. It neither verifies strict offline isolation of the phone nor
+proves legacy-save migration. Save Backup is still disabled.
+
+## Earlier DS milestone: Android 15 virtual-device save and reopen
 
 The ordinary DS activity handled a supplied file-picker result on a fresh
 offline Android 15 x86-64 virtual device with ARM64 native translation.
