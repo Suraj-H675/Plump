@@ -338,6 +338,43 @@ def verify_apk(apk, variant, source, negative_test, scratch, classpath, aapt, st
     return digest
 
 
+
+def verify_save_library_reopen(app_classes, android_jar, scratch):
+    """Exercise the built Java save stores in separate, bounded host JVMs."""
+    work = scratch.absolute() / "save-library-reopen"
+    classes = work / "classes"
+    fixture = work / "synthetic-app"
+    classes.mkdir(parents=True)
+    fixture.mkdir()
+    built = os.pathsep.join(str(path.absolute()) for path in (app_classes, android_jar))
+    runtime = os.pathsep.join((str(classes), built))
+
+    def run(*args):
+        try:
+            subprocess.run(args, cwd=work, check=True, timeout=15)
+        except subprocess.TimeoutExpired as error:
+            raise VerificationError("Synthetic save-library host check timed out") from error
+
+    def inventory():
+        result = {}
+        for path in fixture.rglob("*"):
+            name = path.relative_to(fixture)
+            if path.is_symlink() or not (path.is_dir() or path.is_file()):
+                raise VerificationError("Unexpected entry in synthetic save-library fixture")
+            result[name] = None if path.is_dir() else sha256(path.read_bytes())
+        return result
+
+    run("javac", "--release", "17", "-proc:none", "-implicit:none", "-cp", built, "-d", str(classes),
+        str(REPO / "tests/identity/SaveLibraryJournalProbe.java"))
+    probe = ("java", "-cp", runtime, "dev.plump.emulator.SaveLibraryJournalProbe")
+    run(*probe, "write", str(fixture))
+    before = inventory()
+    for phase in ("same", "changed", "same"):
+        run(*probe, phase, str(fixture))
+        if inventory() != before:
+            raise VerificationError(f"Synthetic save-library inventory changed after {phase}")
+    print("PASS separate host JVMs reopened unchanged DS/GBA saves; changed pins refused")
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--debug-apk", type=Path,
@@ -346,12 +383,16 @@ def main():
                         help="Optional byte-identical copy of the recorded productionRelease output")
     parser.add_argument("--negative-test", action="store_true",
                         help="Check that one altered packaged mGBA byte is rejected per variant")
+    parser.add_argument("--check-save-library-reopen", action="store_true",
+                        help="Check synthetic save-library reopening in the built release Java classes")
     provenance = parser.add_mutually_exclusive_group()
     provenance.add_argument("--preflight-app-source", metavar="SHA",
                             help="Only verify the checkout is fresh and at the expected commit")
     provenance.add_argument("--verify-app-source", metavar="SHA",
                             help="Require the expected checkout and exact scalar in both production APKs")
     args = parser.parse_args()
+    if args.preflight_app_source is not None and args.check_save_library_reopen:
+        parser.error("--check-save-library-reopen requires assembled production outputs")
     try:
         if args.preflight_app_source is not None:
             require_app_source(args.preflight_app_source, assembled=False)
@@ -381,6 +422,8 @@ def main():
                 digest = verify_apk(apk, variant, source, args.negative_test, scratch, classpath, aapt, stripped,
                                     app_source_revision=revision)
                 outputs[variant] = (apk, digest)
+                if args.check_save_library_reopen and variant == "release":
+                    verify_save_library_reopen(app_classes, android_jar, scratch)
         if revision is not None:
             tree = require_app_source(revision, assembled=True)
             print("APP_SOURCE_RECEIPT " + json.dumps(app_source_receipt(revision, tree, outputs), sort_keys=True))

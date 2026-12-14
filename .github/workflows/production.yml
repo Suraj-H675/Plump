@@ -89,7 +89,7 @@ jobs:
           if [[ "$PLUMP_REQUIRE_SOURCE_PROVENANCE" == true ]]; then
             expected+=(--verify-app-source "${GITHUB_SHA:?missing exact build revision}")
           fi
-          python3 -B scripts/test-p4-c-packaged-core-identity.py --negative-test "${expected[@]}"
+          python3 -B scripts/test-p4-c-packaged-core-identity.py --negative-test --check-save-library-reopen "${expected[@]}"
           python3 -m unittest discover -s tests/host -p 'test_*.py'
 
       - name: Run original Game Boy and Color fixtures on the pinned Linux core
