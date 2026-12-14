@@ -46,10 +46,9 @@ export TMPDIR="$output/tmp"
 
 # A repeatable new binary is not automatically the accepted binary. Compare
 # the pre-strip input pin, not the different Gradle-packaged checkpoint pin.
-plump_verify_mgba_build_input "$output/mgba_libretro.so" \
-  "$root/app/src/main/java/dev/plump/emulator/PinnedCheckpointIdentity.java"
 destination="$root/app/src/main/jniLibs/arm64-v8a"
-mkdir -p "$destination"
-install -m 0644 "$output/mgba_libretro.so" "$destination/libmgba_libretro.so"
+plump_publish_mgba_input "$output/mgba_libretro.so" \
+  "$root/app/src/main/java/dev/plump/emulator/PinnedCheckpointIdentity.java" \
+  "$destination/libmgba_libretro.so"
 echo "Built mGBA $sha for Android arm64-v8a (API 26)"
 sha256sum "$destination/libmgba_libretro.so"

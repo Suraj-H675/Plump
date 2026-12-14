@@ -114,22 +114,82 @@ class PinnedSourcesTest(unittest.TestCase):
         self.assertIn("generated source metadata differs", r.stderr)
         self.assertIn("unexpected", self.cmd("git", "-C", self.cache, "tag").stdout)
 
-    def test_mgba_prestrip_admission_requires_unique_matching_input_pin(self):
-        binary = self.root / "candidate"
-        source = self.root / "identity.java"
-        binary.write_bytes(b"fixture")
-        digest = hashlib.sha256(binary.read_bytes()).hexdigest()
+    def test_mgba_publication_requires_unique_matching_prestrip_pin(self):
+        candidate, identity = self.root / "candidate", self.root / "identity.java"
+        target = self.root / "production/input.so"
+        candidate.write_bytes(b"fixture")
+        digest = hashlib.sha256(candidate.read_bytes()).hexdigest()
         declaration = f'static final String MGBA_UNSTRIPPED_INPUT_SHA256 = "{digest}";\n'
-        source.write_text(declaration)
-        self.helper("plump_verify_mgba_build_input", binary, source)
-        binary.write_bytes(b"different")
-        r = self.helper("plump_verify_mgba_build_input", binary, source, check=False)
+        identity.write_text(declaration)
+        self.helper("plump_publish_mgba_input", candidate, identity, target)
+        self.assertEqual(target.read_bytes(), b"fixture")
+        candidate.write_bytes(b"different")
+        r = self.helper("plump_publish_mgba_input", candidate, identity, target, check=False)
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("Production input left untouched", r.stderr)
-        source.write_text(declaration * 2)
-        r = self.helper("plump_verify_mgba_build_input", binary, source, check=False)
+        self.assertEqual(target.read_bytes(), b"fixture")
+        identity.write_text(declaration * 2)
+        r = self.helper("plump_publish_mgba_input", candidate, identity, target, check=False)
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("missing or ambiguous", r.stderr)
+        self.assertEqual(target.read_bytes(), b"fixture")
+
+    def test_mgba_entry_preserves_pinned_input_on_short_or_corrupt_copy(self):
+        # Run the real entrypoint and publisher with an inert local Git donor,
+        # fake compiler output and an install fault confined to this fixture.
+        revision = self.git("rev-parse", "HEAD").stdout.strip()
+        helper = self.scripts / HELPER.name
+        text = helper.read_text()
+        changed = 0
+        rows = text.splitlines(keepends=True)
+        for index, row in enumerate(rows):
+            if row.startswith("plump_pinned_mgba="):
+                rows[index] = f"plump_pinned_mgba={revision}\n"
+                changed += 1
+        self.assertEqual(changed, 1)
+        helper.write_text("".join(rows))
+
+        payload = b"synthetic pinned mGBA input" * 512
+        candidate = self.root / "compiled fixture.bin"
+        candidate.write_bytes(payload)
+        digest = hashlib.sha256(payload).hexdigest()
+        project = self.scripts.parent
+        identity = project / "app/src/main/java/dev/plump/emulator/PinnedCheckpointIdentity.java"
+        identity.parent.mkdir(parents=True)
+        identity.write_text(f'static final String MGBA_UNSTRIPPED_INPUT_SHA256 = "{digest}";\n')
+        cmake = Path(self.env["ANDROID_SDK_ROOT"]) / "cmake/3.22.1/bin/cmake"
+        cmake.write_text('#!/bin/sh\nif [ "$1" = --build ]; then\n'
+                         '    cp -- "$FAKE_CMAKE_OUTPUT" "$2/mgba_libretro.so" || exit\nfi\n')
+        cmake.chmod(0o755)
+        install = self.root / "install"
+        install.write_text('#!/bin/bash\nset -eu\n'
+                           'case "$COPY_FAULT" in\n'
+                           '  short) ulimit -f 1; exec "$REAL_INSTALL" "$@" ;;\n'
+                           '  corrupt) printf "wrong copy" > "${!#}" ;;\n'
+                           '  none) exec "$REAL_INSTALL" "$@" ;;\n'
+                           '  *) exit 91 ;;\n'
+                           'esac\n')
+        install.chmod(0o755)
+        entry = self.scripts / ENTRIES[0]
+        target = project / "app/src/main/jniLibs/arm64-v8a/libmgba_libretro.so"
+        target.parent.mkdir(parents=True)
+        real_install = shutil.which("install")
+        self.assertIsNotNone(real_install)
+        env = dict(self.env, PATH=str(self.root) + os.pathsep + self.env["PATH"],
+                   PLUMP_MGBA_SOURCE=str(self.up), FAKE_CMAKE_OUTPUT=str(candidate), REAL_INSTALL=real_install)
+        for fault in ("short", "corrupt"):
+            with self.subTest(fault=fault):
+                target.write_bytes(payload)
+                result = self.cmd("bash", entry, env=dict(env, COPY_FAULT=fault), check=False)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(hashlib.sha256(target.read_bytes()).hexdigest(), digest)
+                self.assertEqual(list(target.parent.iterdir()), [target])
+
+        target.write_bytes(b"stale fixture")
+        installed = self.cmd("bash", entry, env=dict(env, COPY_FAULT="none"), check=False)
+        self.assertEqual(installed.returncode, 0, installed.stderr)
+        self.assertEqual(target.read_bytes(), payload)
+        self.assertEqual(list(target.parent.iterdir()), [target])
 
     def test_missing_or_wrong_ndk_revision_stops_both_entries_before_git(self):
         props = self.ndk / "source.properties"

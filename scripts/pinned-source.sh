@@ -92,17 +92,22 @@ plump_prepare_mgba_build_source() {
     fi
 }
 
-plump_verify_mgba_build_input() {
-    local binary=$1 identity=$2 expected actual
+plump_mgba_build_input_pin() {
+    local identity=$1 expected
     expected=$(sed -nE 's/^[[:space:]]*static final String MGBA_UNSTRIPPED_INPUT_SHA256 = "([0-9a-f]{64})";$/\1/p' "$identity") || return 1
     if [[ ! "$expected" =~ ^[0-9a-f]{64}$ ]]; then
-        printf 'mGBA: missing or ambiguous pre-strip input SHA-256 in %s\n' "$identity" >&2
+        printf 'mGBA: missing or ambiguous pre-strip input SHA-256 in %s.\n' "$identity" >&2
         return 1
     fi
+    printf '%s\n' "$expected"
+}
+
+plump_verify_input_digest() {
+    local binary=$1 expected=$2 label=$3 actual
     actual=$(sha256sum < "$binary") || return 1
     if [[ "${actual%% *}" != "$expected" ]]; then
-        printf 'mGBA: build input SHA-256 mismatch: expected %s, actual %s. Candidate: %s. Production input left untouched.\n' \
-            "$expected" "${actual%% *}" "$binary" >&2
+        printf '%s SHA-256 mismatch: expected %s, actual %s. Candidate: %s. Production input left untouched.\n' \
+            "$label" "$expected" "${actual%% *}" "$binary" >&2
         return 1
     fi
 }
@@ -129,25 +134,33 @@ plump_export_checkout() (
     fi
 )
 
-# DS JNI inputs are already stripped. Verify before touching production and
-# recheck the copy before atomic publication on the target filesystem.
-plump_publish_melonds_input() (
+# Verify the fixed build pin before touching the destination, then verify a
+# complete copy in its filesystem before replacing an existing accepted input.
+plump_publish_verified_input() (
     set -euo pipefail
-    local candidate=$1 identity=$2 target=$3 expected actual tmp
+    local candidate=$1 expected=$2 target=$3 label=$4 temp
+    plump_verify_input_digest "$candidate" "$expected" "$label" || return 1
+    mkdir -p -- "$(dirname -- "$target")" || return 1
+    temp=$(mktemp -- "$target.tmp.XXXXXXXX") || return 1
+    trap 'rm -f -- "$temp"' EXIT
+    install -m 0644 -- "$candidate" "$temp" || return 1
+    plump_verify_input_digest "$temp" "$expected" "$label" || return 1
+    mv -fT -- "$temp" "$target"
+)
+
+plump_publish_mgba_input() {
+    local candidate=$1 identity=$2 target=$3 expected
+    expected=$(plump_mgba_build_input_pin "$identity") || return 1
+    plump_publish_verified_input "$candidate" "$expected" "$target" 'mGBA: build input'
+}
+
+# DS JNI inputs are already stripped; still use the exact pre-Gradle input pin.
+plump_publish_melonds_input() {
+    local candidate=$1 identity=$2 target=$3 expected
     expected=$(sed -nE 's/^[[:space:]]*static final String MELONDS_UNSTRIPPED_INPUT_SHA256 = "([0-9a-f]{64})";$/\1/p' "$identity") || return 1
     if [[ ! "$expected" =~ ^[0-9a-f]{64}$ ]]; then
-        printf 'melonDS: missing or ambiguous JNI input pin.\n' >&2; return 1
-    fi
-    actual=$(sha256sum < "$candidate") || return 1
-    if [[ ${actual%% *} != "$expected" ]]; then
-        printf 'melonDS: JNI input SHA-256 mismatch: expected %s, actual %s. Production input left untouched.\n' "$expected" "${actual%% *}" >&2
+        printf 'melonDS: missing or ambiguous JNI input pin.\n' >&2
         return 1
     fi
-    mkdir -p -- "$(dirname -- "$target")" || return 1
-    tmp=$(mktemp -- "$target.tmp.XXXXXXXX") || return 1
-    trap 'rm -f -- "$tmp"' EXIT
-    install -m 0644 -- "$candidate" "$tmp" || return 1
-    actual=$(sha256sum < "$tmp") || return 1
-    [[ ${actual%% *} == "$expected" ]] || return 1
-    mv -fT -- "$tmp" "$target"
-)
+    plump_publish_verified_input "$candidate" "$expected" "$target" 'melonDS: JNI input'
+}
