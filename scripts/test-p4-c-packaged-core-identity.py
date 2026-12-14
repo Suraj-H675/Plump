@@ -218,7 +218,7 @@ def app_source_receipt(expected, tree, outputs):
 
 
 def require_16k_load_alignment(label, data):
-    """Check PT_LOAD alignment for ELF64 bytes already identified as AArch64."""
+    """Check PT_LOAD extents and alignment for ELF64 bytes identified as AArch64."""
     page_size = 16 * 1024
     program_header = struct.Struct("<IIQQQQQQ")
     start, = struct.unpack_from("<Q", data, 32)  # e_phoff
@@ -229,11 +229,15 @@ def require_16k_load_alignment(label, data):
 
     loadable = False
     for index in range(count):
-        kind, _, offset, address, _, _, _, alignment = program_header.unpack_from(
+        kind, _, offset, address, _, file_size, memory_size, alignment = program_header.unpack_from(
             data, start + index * entry_size)
         if kind != 1:  # PT_LOAD
             continue
         loadable = True
+        if file_size > memory_size:
+            raise VerificationError(f"{label}: PT_LOAD {index} file size exceeds memory size")
+        if file_size and offset + file_size > len(data):
+            raise VerificationError(f"{label}: PT_LOAD {index} exceeds ELF file bounds")
         if (alignment < page_size or (alignment & (alignment - 1))
                 or (address - offset) % alignment):
             raise VerificationError(f"{label}: PT_LOAD {index} is not aligned for 16 KiB Android pages")

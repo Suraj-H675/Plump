@@ -175,6 +175,40 @@ class AppSourceProvenance(unittest.TestCase):
                 verifier.app_source_receipt(self.REV, "2" * 40, artifacts)
 
 
+class LoadSegmentExtents(unittest.TestCase):
+    def second_load(self, *, offset=None, file_size=None, memory_size=None):
+        data = bytearray(elf("segment metadata only"))
+        original_size = len(data) - 176
+        if offset is None:
+            offset = 176
+        if file_size is None:
+            file_size = original_size
+        if memory_size is None:
+            memory_size = original_size
+        struct.pack_into("<IIQQQQQQ", data, 120, 1, 6, offset, 32768 + offset, 0,
+                         file_size, memory_size, 16384)
+        return bytes(data)
+
+    def test_second_aligned_load_must_fit_the_file(self):
+        file_length = len(elf("segment metadata only"))
+        for fault, data in (
+            ("one byte missing at end", self.second_load(file_size=file_length - 176 + 1, memory_size=file_length)),
+            ("nonempty range starts at EOF", self.second_load(offset=file_length, file_size=1)),
+        ):
+            with self.subTest(fault=fault), self.assertRaisesRegex(verifier.VerificationError, r"PT_LOAD 1.*file bounds"):
+                verifier.require_16k_load_alignment("synthetic ELF", data)
+
+    def test_second_aligned_load_cannot_put_more_bytes_in_file_than_memory(self):
+        with self.assertRaisesRegex(verifier.VerificationError, r"PT_LOAD 1.*memory size"):
+            verifier.require_16k_load_alignment("synthetic ELF", self.second_load(memory_size=1))
+
+    def test_memory_extent_can_extend_past_file_extent(self):
+        file_length = len(elf("segment metadata only"))
+        for data in (self.second_load(memory_size=16384),
+                     self.second_load(offset=file_length, file_size=0, memory_size=16384)):
+            verifier.require_16k_load_alignment("synthetic ELF", data)
+
+
 class ProductionVariants(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
