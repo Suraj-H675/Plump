@@ -72,6 +72,9 @@ public final class MainActivity extends Activity {
     private boolean nativeGameLoaded;
     private boolean userPaused;
     private boolean activityResumed;
+    private volatile boolean activityDestroyed;
+    private EmulatorSessionOwner.HostToken closeReceiptRetry;
+    private boolean closeReceiptWorker, attachOnResume;
     private volatile long runToken;
 
     private static int nativeFormatFor(SessionReceiptStore.Console cartridge) {
@@ -149,6 +152,10 @@ public final class MainActivity extends Activity {
                     NativeCore.setSurface(null);
             }
         });
+        initializeHost();
+    }
+
+    private void initializeHost() {
         final File privateFiles;
         try {
             privateFiles = ProductionSaveRoots.open(this);
@@ -249,6 +256,14 @@ public final class MainActivity extends Activity {
                 }
             }, sessionReceipts);
         } catch (IllegalStateException unavailable) {
+            if ("production".equals(BuildConfig.FLAVOR)) {
+                closeReceiptRetry = sessionOwner.pendingGameBoyCloseReceipt();
+                if (closeReceiptRetry != null) {
+                    openButton.setText(R.string.pause_retry);
+                    message("The previous Game Boy session stopped but its close is unverified. Tap Retry.");
+                    return;
+                }
+            }
             message("GBA session still needs recovery; this Activity cannot reattach safely");
             return;
         }
@@ -256,8 +271,8 @@ public final class MainActivity extends Activity {
             message("GBA core initialization failed or a previous host is unresolved");
             return;
         }
-        if (screen.getHolder().getSurface().isValid())
-            NativeCore.setSurface(screen.getHolder().getSurface());
+        if (screenView.getHolder().getSurface().isValid())
+            NativeCore.setSurface(screenView.getHolder().getSurface());
         message("Select a Game Boy-family ROM. After Activity or process recreation, native SRAM is the fallback; exact-frame resume is unavailable.");
     }
 
@@ -276,7 +291,52 @@ public final class MainActivity extends Activity {
             NativeCore.setButtons(mask);
     }
 
+    private void retryPreviousClose() {
+        if (!activityResumed || activityDestroyed || isFinishing() || closeReceiptWorker) return;
+        final EmulatorSessionOwner.HostToken ticket = closeReceiptRetry;
+        if (ticket == null) return;
+        closeReceiptWorker = true;
+        try {
+            new Thread(() -> {
+                boolean closed = false;
+                try {
+                    if (!activityDestroyed) closed = sessionOwner.retryGameBoyCloseReceipt(ticket);
+                } catch (RuntimeException unavailable) {
+                    // Keep the old owner fenced if private storage could not be checked.
+                }
+                final boolean verified = closed;
+                runOnUiThread(() -> finishCloseReceiptRetry(ticket, verified));
+            }, "Plump-GB-close-receipt").start();
+        } catch (RuntimeException | OutOfMemoryError unavailable) {
+            closeReceiptWorker = false;
+            message("Could not start the close check. Tap Retry.");
+        }
+    }
+
+    private void finishCloseReceiptRetry(EmulatorSessionOwner.HostToken ticket, boolean closed) {
+        if (activityDestroyed || isFinishing() || closeReceiptRetry != ticket) return;
+        closeReceiptWorker = false;
+        if (!closed) {
+            message("Could not verify the previous Game Boy close. Tap Retry or reopen Plump.");
+            return;
+        }
+        closeReceiptRetry = null;
+        attachOnResume = true;
+        attachAfterClosedReceipt();
+    }
+
+    private void attachAfterClosedReceipt() {
+        if (!attachOnResume || !activityResumed || activityDestroyed || isFinishing()) return;
+        attachOnResume = false;
+        openButton.setText(R.string.cartridge_open);
+        initializeHost();
+    }
+
     private void openRom() {
+        if (closeReceiptRetry != null) {
+            retryPreviousClose();
+            return;
+        }
         if (documentImport.cancel()) {
             openButton.setText(R.string.cartridge_open);
             message(getString(R.string.cartridge_canceled));
@@ -701,6 +761,7 @@ public final class MainActivity extends Activity {
     @Override protected void onResume() {
         super.onResume();
         activityResumed = true;
+        attachAfterClosedReceipt();
         if (gameLoaded && userPaused)
             pauseButton.setText(sessionOwner.needsPauseRetry(hostToken) ? R.string.pause_retry : R.string.pause_resume);
         if (gameLoaded && !userPaused && !sessionOwner.resume(hostToken))
@@ -720,6 +781,7 @@ public final class MainActivity extends Activity {
     }
 
     @Override protected void onDestroy() {
+        activityDestroyed = true;
         documentImport.close();
         if (hostToken != null && !sessionOwner.closeHost(hostToken))
             android.util.Log.e("Plump", "GBA host close unresolved; retaining core ownership to prevent unsafe reuse");

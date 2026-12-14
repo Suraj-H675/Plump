@@ -815,22 +815,57 @@ final class EmulatorSessionOwner {
                     entry.initialized = false;
                 }
             }
-            if (session != null) {
-                try { publish(session, SessionReceiptStore.State.CLOSED); }
-                catch (IOException failure) { markRecovery(session, ownsActiveSlot); return false; }
-                synchronized (this) {
-                    sessions.remove(token.console);
-                    if (exclusiveConsole == token.console) exclusiveConsole = null;
-                }
-            }
-            synchronized (this) {
-                entry.retired = true;
-                hosts.remove(token.console);
-            }
-            return true;
+            return publishClosedAndRetire(entry, session, ownsActiveSlot);
         } finally {
             transitions.unlock();
         }
+    }
+
+    /** Only a Game Boy host which completed native retirement may expose this retry. */
+    synchronized HostToken pendingGameBoyCloseReceipt() {
+        HostEntry entry = hosts.get(Console.GBA);
+        Session session = sessions.get(Console.GBA);
+        return entry != null && session != null && session.phase == Phase.RECOVERY_REQUIRED &&
+                session.gameUnloaded && entry.coreShutdown && !entry.failedShutdown && !entry.failedLoadCleanup
+                ? entry.token : null;
+    }
+
+    boolean retryGameBoyCloseReceipt(HostToken token) {
+        if (token == null || token.console != Console.GBA) return false;
+        transitions.lock();
+        try {
+            final HostEntry entry;
+            final Session session;
+            final boolean ownedSlot;
+            synchronized (this) {
+                if (pendingGameBoyCloseReceipt() != token ||
+                        (exclusiveConsole != null && exclusiveConsole != Console.GBA)) return false;
+                entry = hosts.get(Console.GBA);
+                session = sessions.get(Console.GBA);
+                ownedSlot = exclusiveConsole == Console.GBA;
+            }
+            // This worker is not allowed to reenter any native or save transition.
+            return publishClosedAndRetire(entry, session, ownedSlot);
+        } finally {
+            transitions.unlock();
+        }
+    }
+
+    private boolean publishClosedAndRetire(HostEntry entry, Session session, boolean ownsActiveSlot) {
+        if (session != null) {
+            try { publish(session, SessionReceiptStore.State.CLOSED); }
+            catch (IOException failure) { markRecovery(session, ownsActiveSlot); return false; }
+        }
+        synchronized (this) {
+            Console console = entry.token.console;
+            if (session != null) {
+                sessions.remove(console);
+                if (exclusiveConsole == console) exclusiveConsole = null;
+            }
+            entry.retired = true;
+            hosts.remove(console);
+        }
+        return true;
     }
 
     boolean noteSaveFailure(HostToken token, long runToken) {

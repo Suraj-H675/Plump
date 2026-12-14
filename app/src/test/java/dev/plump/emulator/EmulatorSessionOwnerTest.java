@@ -612,6 +612,116 @@ public final class EmulatorSessionOwnerTest {
         assertEquals(generation, receipt.receipt.generation);
     }
 
+    @Test public void retiredGameBoyHostOffersOnlyExactClosedReceiptRetry() throws Exception {
+        for (var storage : new SessionReceiptStore.Console[]{
+                SessionReceiptStore.Console.GB, SessionReceiptStore.Console.GBC, SessionReceiptStore.Console.GBA}) {
+            for (var point : new SessionReceiptStore.Failpoint[]{
+                    SessionReceiptStore.Failpoint.BEFORE_RENAME, SessionReceiptStore.Failpoint.BEFORE_DIRECTORY_FSYNC}) {
+                Path root = temporary.newFolder().toPath();
+                var fail = new AtomicReference<SessionReceiptStore.Failpoint>();
+                var store = failReceiptAt(root, fail);
+                var reader = new SessionReceiptStore(root);
+                var owner = new EmulatorSessionOwner();
+                var host = new FakeHost();
+                var old = owner.attach(EmulatorSessionOwner.Console.GBA, host, store);
+                assertTrue(owner.initialize(old));
+                assertTrue(owner.open(old, storage, GAME_A, new EmulatorSessionOwner.GameLoader() {
+                    @Override public String loadAndRestore() { return null; }
+                    @Override public void discardFailedLoad() { fail("no load failure"); }
+                }).opened);
+                assertTrue(owner.resume(old));
+                assertNull(owner.pendingGameBoyCloseReceipt());
+                assertFalse(owner.retryGameBoyCloseReceipt(old));
+                fail.set(point);
+                assertFalse(owner.closeHost(old));
+                assertNull(fail.get());
+                assertTrue(owner.isCurrentHost(old));
+                assertSame(old, owner.pendingGameBoyCloseReceipt());
+                assertThrows(IllegalStateException.class, () ->
+                        owner.attach(EmulatorSessionOwner.Console.GBA, new FakeHost(), store));
+                long afterFailure = point == SessionReceiptStore.Failpoint.BEFORE_RENAME ? 2 : 3;
+                assertReceipt(reader, storage, GAME_A, afterFailure == 2 ? SessionReceiptStore.State.RUNNING
+                        : SessionReceiptStore.State.CLOSED, afterFailure);
+                fail.set(SessionReceiptStore.Failpoint.BEFORE_RENAME);
+                assertFalse(owner.retryGameBoyCloseReceipt(old));
+                assertNull(fail.get());
+                assertSame(old, owner.pendingGameBoyCloseReceipt());
+                assertTrue(owner.retryGameBoyCloseReceipt(old));
+                assertReceipt(reader, storage, GAME_A, SessionReceiptStore.State.CLOSED, afterFailure + 1);
+                assertEquals(1, host.stops.get());
+                assertEquals(1, host.unloads.get());
+                assertEquals(1, host.shutdowns.get());
+                assertEquals(1, host.starts.get());
+                assertFalse(owner.isCurrentHost(old));
+                assertFalse(owner.retryGameBoyCloseReceipt(old));
+                assertNull(owner.pendingGameBoyCloseReceipt());
+                var replacement = owner.attach(EmulatorSessionOwner.Console.GBA, new FakeHost(), store);
+                assertTrue(owner.initialize(replacement));
+                assertFalse(owner.retryGameBoyCloseReceipt(old));
+                assertTrue(owner.isCurrentHost(replacement));
+            }
+        }
+    }
+
+    @Test public void unfinishedNativeRetirementDoesNotOfferClosedReceiptRetry() throws Exception {
+        for (int interrupted = 0; interrupted < 3; interrupted++) {
+            var owner = new EmulatorSessionOwner();
+            var host = new FakeHost();
+            var old = attach(owner, temporary.newFolder().toPath(), EmulatorSessionOwner.Console.GBA, host);
+            assertTrue(owner.initialize(old));
+            assertTrue(open(owner, old, GAME_A).opened);
+            assertTrue(owner.resume(old));
+            host.stopResult = interrupted != 0;
+            host.failUnload = interrupted == 1;
+            host.failShutdown = interrupted == 2;
+            assertFalse(owner.closeHost(old));
+            assertNull(owner.pendingGameBoyCloseReceipt());
+            assertFalse(owner.retryGameBoyCloseReceipt(old));
+            assertTrue(owner.isCurrentHost(old));
+            assertEquals(1, host.stops.get());
+            assertEquals(interrupted == 2 ? 1 : 0, host.unloads.get());
+            assertEquals(0, host.shutdowns.get());
+            assertEquals(SessionReceiptStore.State.RUNNING,
+                    owner.readReceipt(EmulatorSessionOwner.Console.GBA, GAME_A).state);
+        }
+    }
+
+    @Test public void gameBoyReceiptRetryCannotTouchAnIncumbentDsRun() throws Exception {
+        Path root = temporary.newFolder().toPath();
+        var fail = new AtomicReference<SessionReceiptStore.Failpoint>();
+        var store = failReceiptAt(root, fail);
+        var reader = new SessionReceiptStore(root);
+        var owner = new EmulatorSessionOwner();
+        var gameBoy = new FakeHost();
+        var ds = new FakeHost();
+        var retiring = owner.attach(EmulatorSessionOwner.Console.GBA, gameBoy, store);
+        var incumbent = owner.attach(EmulatorSessionOwner.Console.DS, ds, store);
+        assertTrue(owner.initialize(retiring));
+        assertTrue(owner.initialize(incumbent));
+        assertTrue(open(owner, retiring, GAME_A).opened);
+        assertTrue(open(owner, incumbent, GAME_B).opened);
+        assertTrue(owner.resume(incumbent));
+        long run = ds.lastRunToken;
+        fail.set(SessionReceiptStore.Failpoint.BEFORE_RENAME);
+        assertFalse(owner.closeHost(retiring));
+        assertNull(fail.get());
+        assertSame(retiring, owner.pendingGameBoyCloseReceipt());
+        assertFalse(owner.retryGameBoyCloseReceipt(incumbent));
+        assertFalse(owner.retryGameBoyCloseReceipt(retiring));
+        assertTrue(owner.isCurrentRun(incumbent, run));
+        assertEquals(0, ds.stops.get());
+        assertReceipt(reader, SessionReceiptStore.Console.DS, GAME_B, SessionReceiptStore.State.RUNNING, 2);
+        assertReceipt(reader, SessionReceiptStore.Console.GBA, GAME_A, SessionReceiptStore.State.PAUSED, 1);
+        assertTrue(owner.pause(incumbent));
+        assertTrue(owner.retryGameBoyCloseReceipt(retiring));
+        assertTrue(owner.isCurrentHost(incumbent));
+        assertReceipt(reader, SessionReceiptStore.Console.DS, GAME_B, SessionReceiptStore.State.PAUSED, 3);
+        assertReceipt(reader, SessionReceiptStore.Console.GBA, GAME_A, SessionReceiptStore.State.CLOSED, 2);
+        assertEquals(1, gameBoy.stops.get());
+        assertEquals(1, gameBoy.unloads.get());
+        assertEquals(1, gameBoy.shutdowns.get());
+    }
+
     @Test public void dsReplacementWaitsForOriginalWriterJoinAndDurableClosedReceipt() throws Exception {
         Path root = temporary.newFolder().toPath();
         AtomicReference<SessionReceiptStore.Failpoint> failAtPoint = new AtomicReference<>();
