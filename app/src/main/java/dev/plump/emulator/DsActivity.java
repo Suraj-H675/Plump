@@ -2210,6 +2210,8 @@ public final class DsActivity extends Activity {
             }
             else {
                 userPaused = true;
+                if (ordinary && sessionOwner.needsPauseRetry(hostToken))
+                    pauseButton.setText(R.string.pause_retry);
                 message("DS resume blocked until stop, save and receipt are resolved");
             }
         }

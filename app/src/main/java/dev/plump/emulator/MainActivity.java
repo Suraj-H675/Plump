@@ -483,6 +483,8 @@ public final class MainActivity extends Activity {
                 pauseButton.setText("Pause");
             } else {
                 userPaused = true;
+                if (sessionOwner.needsPauseRetry(hostToken))
+                    pauseButton.setText(R.string.pause_retry);
                 message("Resume blocked until the previous stop, save and receipt are resolved");
             }
         }
