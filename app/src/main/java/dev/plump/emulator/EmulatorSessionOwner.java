@@ -247,6 +247,7 @@ final class EmulatorSessionOwner {
         StopResult finalizationResult;
         boolean gameUnloaded;
         boolean pauseUnresolved;
+        boolean pausedReceiptUnresolved;
         FailureNotice pendingFailureNotice;
 
         // Caller holds the owner monitor. A later phase must not revive an old UI notice.
@@ -642,8 +643,14 @@ final class EmulatorSessionOwner {
                         session.finalizationResult != null) return false;
                 if (session.stopResult != null && session.stopResult.terminal) return false;
             }
-            try { publish(session, SessionReceiptStore.State.RUNNING); }
-            catch (IOException failure) { return false; }
+            var attempt = new SessionReceiptStore.PublishAttempt();
+            try { publish(session, SessionReceiptStore.State.RUNNING, attempt); }
+            catch (IOException failure) {
+                if (attempt.mayHavePublished()) {
+                    synchronized (this) { session.pausedReceiptUnresolved = true; }
+                }
+                return false;
+            }
             long runToken = IDS.incrementAndGet();
             synchronized (this) {
                 session.runToken = runToken;
@@ -668,7 +675,8 @@ final class EmulatorSessionOwner {
     /** UI hint only. A retry must still pass the entire pause transaction. */
     synchronized boolean needsPauseRetry(HostToken token) {
         Session current = sessionFor(token);
-        return current != null && current.phase == Phase.RECOVERY_REQUIRED && current.pauseUnresolved;
+        return current != null && (current.phase == Phase.RECOVERY_REQUIRED && current.pauseUnresolved ||
+                current.phase == Phase.PAUSED && current.pausedReceiptUnresolved);
     }
 
     private synchronized void markPauseFailure(Session session) {
@@ -706,13 +714,24 @@ final class EmulatorSessionOwner {
             if (entry == null) return false;
             if (entry.failedLoadCleanup || entry.failedShutdown) return false;
             if (session == null) return true;
+            final boolean receiptOnly;
             synchronized (this) {
                 if (session.finalizationResult!=null) return true;
-                if (session.phase == Phase.PAUSED) return true;
-                if (exclusiveConsole != null && exclusiveConsole != token.console) return false;
-                session.pauseUnresolved = false;
-                session.transitionTo(Phase.QUIESCING);
-                exclusiveConsole = token.console;
+                receiptOnly = session.phase == Phase.PAUSED;
+                if (receiptOnly) {
+                    if (!session.pausedReceiptUnresolved) return true;
+                } else {
+                    if (exclusiveConsole != null && exclusiveConsole != token.console) return false;
+                    session.pauseUnresolved = false;
+                    session.transitionTo(Phase.QUIESCING);
+                    exclusiveConsole = token.console;
+                }
+            }
+            if (receiptOnly) {
+                // Resume never started a core. Reconcile only its uncertain disk receipt.
+                // In particular, do not take the active slot from another console.
+                try { return publish(session, SessionReceiptStore.State.PAUSED); }
+                catch (IOException failure) { return false; }
             }
             StopResult stopped = stopSession(entry, session);
             if (stopped == null || !stopped.permitsRetirement() ||
@@ -1498,13 +1517,21 @@ final class EmulatorSessionOwner {
     }
 
     private boolean publish(Session session, SessionReceiptStore.State state) throws IOException {
+        return publish(session, state, null);
+    }
+
+    private boolean publish(Session session, SessionReceiptStore.State state,
+                            SessionReceiptStore.PublishAttempt attempt) throws IOException {
         SessionReceiptStore store;
         synchronized (this) { store = receipts; }
         if (store == null) throw new IOException("Session receipt storage unavailable");
         long start=System.nanoTime();
-        store.publish(session.storageConsole, session.gameId, state);
+        store.publish(session.storageConsole, session.gameId, state, attempt);
         HostEntry entry;
-        synchronized(this){entry=hosts.get(session.console);}
+        synchronized (this) {
+            session.pausedReceiptUnresolved = false;
+            entry = hosts.get(session.console);
+        }
         if(entry!=null)entry.host.checkpointProfile("receipt-"+state,microsSince(start));
         return true;
     }

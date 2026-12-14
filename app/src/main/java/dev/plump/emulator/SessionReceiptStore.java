@@ -50,6 +50,13 @@ final class SessionReceiptStore {
         void hit(Failpoint point) throws IOException;
     }
 
+    /** Attempt-local witness: once an atomic rename is attempted, an exception
+     * cannot by itself prove that the preceding receipt is still current. */
+    static final class PublishAttempt {
+        private boolean renameAttempted;
+        boolean mayHavePublished() { return renameAttempted; }
+    }
+
     static final FaultInjector NO_FAULTS = point -> { };
     private static final String MAGIC = "PLUMP_SESSION_RECEIPT";
     private static final int VERSION = 1;
@@ -177,15 +184,21 @@ final class SessionReceiptStore {
     }
 
     synchronized ReadResult publish(Console console, String gameId, State state) throws IOException {
+        return publish(console, gameId, state, null);
+    }
+
+    synchronized ReadResult publish(Console console, String gameId, State state, PublishAttempt publication)
+            throws IOException {
         if (ownership!=null)
             return ownership.run(VirtualSdGenerationStore.NO_CANCELLATION,() -> {
                 ownership.require(64*1024);
-                return publishOwned(console,gameId,state);
+                return publishOwned(console,gameId,state,publication);
             });
-        return publishOwned(console,gameId,state);
+        return publishOwned(console,gameId,state,publication);
     }
 
-    private ReadResult publishOwned(Console console,String gameId,State state) throws IOException {
+    private ReadResult publishOwned(Console console,String gameId,State state,PublishAttempt publication)
+            throws IOException {
         if (state == null || state == State.UNKNOWN) throw new IllegalArgumentException("Receipt state must be durable");
         validateIdentity(console, gameId);
         requireLibraryDirectory();
@@ -260,6 +273,7 @@ final class SessionReceiptStore {
                 faults.hit(Failpoint.AFTER_FILE_FSYNC);
             }
             faults.hit(Failpoint.BEFORE_RENAME);
+            if (publication != null) publication.renameAttempted = true;
             try {
                 Files.move(temporary, target, StandardCopyOption.ATOMIC_MOVE,
                         StandardCopyOption.REPLACE_EXISTING);

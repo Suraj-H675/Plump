@@ -469,6 +469,149 @@ public final class EmulatorSessionOwnerTest {
         assertFalse(owner.isCurrentRun(token, host.lastRunToken));
     }
 
+    @Test public void failedResumeOnlyReconcilesPauseReceiptWhenRenameMayHaveRun() throws Exception {
+        for (var console : EmulatorSessionOwner.Console.values()) {
+            var storageConsole = SessionReceiptStore.Console.valueOf(console.name());
+            for (var phase : SessionReceiptStore.Failpoint.values()) {
+                Path root = temporary.newFolder().toPath();
+                var fail = new AtomicReference<SessionReceiptStore.Failpoint>();
+                var writer = failReceiptAt(root, fail);
+                var reader = new SessionReceiptStore(root);
+                var owner = new EmulatorSessionOwner();
+                var host = new FakeHost();
+                var token = owner.attach(console, host, writer);
+                assertTrue(owner.initialize(token));
+                assertTrue(open(owner, token, GAME_A).opened);
+                assertReceipt(reader, storageConsole, GAME_A, SessionReceiptStore.State.PAUSED, 1);
+                fail.set(phase);
+                assertFalse(owner.resume(token));
+                assertNull("actual store must reach " + phase, fail.get());
+                assertEquals(0, host.starts.get());
+                boolean afterRename = switch (phase) {
+                    case AFTER_RENAME, BEFORE_DIRECTORY_FSYNC, DURING_DIRECTORY_FSYNC, AFTER_DIRECTORY_FSYNC -> true;
+                    default -> false;
+                };
+                assertReceipt(reader, storageConsole, GAME_A,
+                        afterRename ? SessionReceiptStore.State.RUNNING : SessionReceiptStore.State.PAUSED,
+                        afterRename ? 2 : 1);
+                assertTrue(owner.pauseWithDetails(token, "background").saved());
+                assertReceipt(reader, storageConsole, GAME_A, SessionReceiptStore.State.PAUSED,
+                        afterRename ? 3 : 1);
+                assertFalse(owner.needsPauseRetry(token));
+                assertTrue(owner.pause(token));
+                assertReceipt(reader, storageConsole, GAME_A, SessionReceiptStore.State.PAUSED,
+                        afterRename ? 3 : 1);
+                assertEquals(0, host.stops.get());
+                assertEquals(0, host.checkpointCaptures.get());
+                assertEquals(0, host.unloads.get());
+                assertEquals(0, host.shutdowns.get());
+            }
+        }
+    }
+
+    @Test public void visibleButUnprovenPauseRetryDoesNotStealTheOtherConsole() throws Exception {
+        Path root = temporary.newFolder().toPath();
+        var fail = new AtomicReference<SessionReceiptStore.Failpoint>();
+        var store = failReceiptAt(root, fail);
+        var reader = new SessionReceiptStore(root);
+        var owner = new EmulatorSessionOwner();
+        var ds = new FakeHost();
+        var gba = new FakeHost();
+        var paused = owner.attach(EmulatorSessionOwner.Console.DS, ds, store);
+        var running = owner.attach(EmulatorSessionOwner.Console.GBA, gba, store);
+        assertTrue(owner.initialize(paused));
+        assertTrue(owner.initialize(running));
+        assertTrue(open(owner, paused, GAME_A).opened);
+        assertTrue(open(owner, running, GAME_B).opened);
+        fail.set(SessionReceiptStore.Failpoint.AFTER_RENAME);
+        assertFalse(owner.resume(paused));
+        assertNull(fail.get());
+        assertTrue(owner.resume(running));
+        long otherRun = gba.lastRunToken;
+        fail.set(SessionReceiptStore.Failpoint.BEFORE_RENAME);
+        assertFalse(owner.pauseWithDetails(paused, "background").saved());
+        assertNull(fail.get());
+        assertTrue(owner.needsPauseRetry(paused));
+        assertReceipt(reader, SessionReceiptStore.Console.DS, GAME_A, SessionReceiptStore.State.RUNNING, 2);
+        fail.set(SessionReceiptStore.Failpoint.BEFORE_DIRECTORY_FSYNC);
+        assertFalse(owner.pauseWithDetails(paused, "pause").saved());
+        assertNull(fail.get());
+        assertTrue(owner.needsPauseRetry(paused));
+        assertReceipt(reader, SessionReceiptStore.Console.DS, GAME_A, SessionReceiptStore.State.PAUSED, 3);
+        assertTrue(owner.pauseWithDetails(paused, "pause").saved());
+        assertFalse(owner.needsPauseRetry(paused));
+        assertReceipt(reader, SessionReceiptStore.Console.DS, GAME_A, SessionReceiptStore.State.PAUSED, 4);
+        assertTrue(owner.isCurrentRun(running, otherRun));
+        assertReceipt(reader, SessionReceiptStore.Console.GBA, GAME_B, SessionReceiptStore.State.RUNNING, 2);
+        assertFalse(owner.resume(paused));
+        assertEquals(0, gba.stops.get());
+        assertEquals(0, ds.stops.get());
+        assertEquals(0, ds.starts.get());
+        assertEquals(0, ds.unloads.get());
+    }
+
+    @Test public void exactResumeRetryAndCloseResolveTheirOwnReceiptsWithoutAnExtraPause() throws Exception {
+        for (var console : EmulatorSessionOwner.Console.values()) {
+            var storageConsole = SessionReceiptStore.Console.valueOf(console.name());
+            Path root = temporary.newFolder().toPath();
+            var fail = new AtomicReference<SessionReceiptStore.Failpoint>();
+            var store = failReceiptAt(root, fail);
+            var reader = new SessionReceiptStore(root);
+            var owner = new EmulatorSessionOwner();
+            var host = new FakeHost();
+            var token = owner.attach(console, host, store);
+            assertTrue(owner.initialize(token));
+            assertTrue(open(owner, token, GAME_A).opened);
+            fail.set(SessionReceiptStore.Failpoint.AFTER_RENAME);
+            assertFalse(owner.resume(token));
+            assertNull(fail.get());
+            // An additional failed attempt before rename must not erase the previous attempt's uncertainty.
+            fail.set(SessionReceiptStore.Failpoint.BEFORE_RENAME);
+            assertFalse(owner.resume(token));
+            assertNull(fail.get());
+            assertTrue(owner.needsPauseRetry(token));
+            assertTrue(owner.resume(token));
+            assertFalse(owner.needsPauseRetry(token));
+            assertEquals(1, host.starts.get());
+            assertReceipt(reader, storageConsole, GAME_A, SessionReceiptStore.State.RUNNING, 3);
+            assertTrue(owner.pause(token));
+            assertReceipt(reader, storageConsole, GAME_A, SessionReceiptStore.State.PAUSED, 4);
+            assertEquals(1, host.successfulSaves.get());
+            fail.set(SessionReceiptStore.Failpoint.AFTER_DIRECTORY_FSYNC);
+            assertFalse(owner.resume(token));
+            assertNull(fail.get());
+            assertReceipt(reader, storageConsole, GAME_A, SessionReceiptStore.State.RUNNING, 5);
+            fail.set(SessionReceiptStore.Failpoint.BEFORE_RENAME);
+            assertFalse(owner.closeHost(token));
+            assertNull(fail.get());
+            assertTrue(owner.isCurrentHost(token));
+            assertReceipt(reader, storageConsole, GAME_A, SessionReceiptStore.State.RUNNING, 5);
+            assertTrue(owner.closeHost(token));
+            assertReceipt(reader, storageConsole, GAME_A, SessionReceiptStore.State.CLOSED, 6);
+            assertFalse(owner.pause(token));
+            assertFalse(owner.needsPauseRetry(token));
+            assertFalse(owner.isCurrentHost(token));
+            assertEquals(1, host.unloads.get());
+            assertEquals(1, host.shutdowns.get());
+            assertEquals(1, host.starts.get());
+        }
+    }
+
+    private static SessionReceiptStore failReceiptAt(Path root,
+            AtomicReference<SessionReceiptStore.Failpoint> fail) {
+        return new SessionReceiptStore(root, point -> {
+            if (fail.compareAndSet(point, null)) throw new IOException("injected " + point);
+        });
+    }
+
+    private static void assertReceipt(SessionReceiptStore store, SessionReceiptStore.Console console,
+            String gameId, SessionReceiptStore.State state, long generation) {
+        var receipt = store.read(console, gameId);
+        assertEquals(state, receipt.state);
+        assertNotNull(receipt.receipt);
+        assertEquals(generation, receipt.receipt.generation);
+    }
+
     @Test public void dsReplacementWaitsForOriginalWriterJoinAndDurableClosedReceipt() throws Exception {
         Path root = temporary.newFolder().toPath();
         AtomicReference<SessionReceiptStore.Failpoint> failAtPoint = new AtomicReference<>();
