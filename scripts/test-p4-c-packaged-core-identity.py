@@ -268,6 +268,69 @@ def native_payloads(archive, variant, stripped_dir):
     return payloads
 
 
+
+def require_packaged_backup_rules(apk, aapt, manifest, resources):
+    """Bind the compiled manifest's backup controls to exact packaged policy XML."""
+    manifest_lines = manifest.splitlines()
+    applications = [i for i, line in enumerate(manifest_lines)
+                    if re.fullmatch(r"    E: application \(line=\d+\)", line)]
+    if len(applications) != 1:
+        raise VerificationError("Backup policy requires one compiled application element")
+    attributes = {}
+    for line in manifest_lines[applications[0] + 1:]:
+        if not line.startswith("      A: "):
+            break
+        match = re.fullmatch(r"      A: android:(\w+)\(0x[0-9a-f]{8}\)=(.+)", line)
+        if match:
+            if match[1] in attributes:
+                raise VerificationError("Duplicate compiled application attribute")
+            attributes[match[1]] = match[2]
+    if attributes.get("allowBackup") != "(type 0x12)0x0" or "backupAgent" in attributes:
+        raise VerificationError("Backup policy requires explicit allowBackup=false and no backup agent")
+
+    exclude = ('E: exclude', '  A: domain="root" (Raw: "root")', '  A: path="." (Raw: ".")')
+    policies = (
+        ("fullBackupContent", "backup_exclusions",
+         ("E: full-backup-content", *("  " + line for line in exclude))),
+        ("dataExtractionRules", "data_extraction_rules",
+         ("E: data-extraction-rules", "  E: cloud-backup",
+          *("    " + line for line in exclude), "  E: device-transfer",
+          *("    " + line for line in exclude))),
+    )
+    used_paths = set()
+    resource_lines = resources.splitlines()
+    for attr, entry, expected in policies:
+        link = re.fullmatch(r"@(0x[0-9a-f]{8})", attributes.get(attr, ""))
+        if link is None:
+            raise VerificationError(f"Backup policy requires compiled {attr} reference")
+        resource = f"dev.plump.emulator:xml/{entry}"
+        specs, paths = [], []
+        default = False
+        for i, line in enumerate(resource_lines):
+            if line.lstrip().startswith(("type ", "Package ")):
+                default = False
+            if line.lstrip().startswith("config "):
+                default = bool(re.fullmatch(r" +config \(default\)(?: flags=0x[0-9a-f]+(?: \[sparse\])?)?:", line))
+            if spec := re.fullmatch(r" +spec resource (0x[0-9a-f]{8}) ([^ ]+): flags=0x[0-9a-f]{8}", line):
+                if spec[1] == link[1] or spec[2] == resource:
+                    specs.append((spec[1], spec[2]))
+            if row := re.fullmatch(r" +resource (0x[0-9a-f]{8}) ([^ ]+): (.+)", line):
+                if row[1] != link[1] and row[2] != resource:
+                    continue
+                literal = (re.fullmatch(r' +\(string(?:8|16)\) "(res/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-][A-Za-z0-9_.-]*\.xml)"',
+                                         resource_lines[i + 1]) if i + 1 < len(resource_lines) else None)
+                if not default or (row[1], row[2]) != (link[1], resource) or not row[3].startswith("t=0x03 ") or not literal:
+                    raise VerificationError(f"Backup policy has invalid or qualified {resource}")
+                paths.append(literal[1])
+        if specs != [(link[1], resource)] or len(paths) != 1 or paths[0] in used_paths:
+            raise VerificationError(f"Backup policy has missing, ambiguous or aliased {resource}")
+        used_paths.add(paths[0])
+        xml = subprocess.check_output([str(aapt), "dump", "xmltree", str(apk), paths[0]], text=True)
+        normalized = tuple(re.sub(r" \((?:line)=\d+\)$", "", line) if line.lstrip().startswith("E: ") else line
+                           for line in xml.splitlines())
+        if normalized != expected:
+            raise VerificationError(f"Backup policy XML differs from the expected {entry} exclusions")
+
 def verify_apk(apk, variant, source, negative_test, scratch, classpath, aapt, stripped_dir,
                app_source_revision=None):
     if not apk.is_file():
@@ -328,13 +391,13 @@ def verify_apk(apk, variant, source, negative_test, scratch, classpath, aapt, st
 
     # The ZIP entry paths may have been shortened by the resource optimizer.
     resources = subprocess.check_output(
-        [str(aapt), "dump", *(["--values"] if app_source_revision is not None else []), "resources", str(apk)],
-        text=True)
+        [str(aapt), "dump", "--values", "resources", str(apk)], text=True)
     if re.search(r"\bresource\s+0x[0-9a-fA-F]+\s+[^\s:]+:raw/", resources):
         raise VerificationError(f"{variant}: unexpected production payload in the compiled raw resource table")
     if app_source_revision is not None:
         require_packaged_app_source(resources, app_source_revision)
-    print(f"PASS {variant} offline manifest and payload limits")
+    require_packaged_backup_rules(apk, aapt, manifest, resources)
+    print(f"PASS {variant} offline manifest, backup exclusions and payload limits")
     return digest
 
 

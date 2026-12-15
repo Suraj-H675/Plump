@@ -36,6 +36,36 @@ verifier = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(verifier)
 
 
+def backup_dumps(*, debug):
+    manifest = (
+        '  E: manifest (line=1)\n'
+        '    E: application (line=11)\n'
+        '      A: android:extractNativeLibs(0x010104ea)=(type 0x12)0xffffffff\n'
+        '      A: android:allowBackup(0x01010280)=(type 0x12)0x0\n'
+        '      A: android:fullBackupContent(0x010104eb)=@0x7f020000\n'
+        '      A: android:dataExtractionRules(0x0101063e)=@0x7f020001\n'
+    )
+    if debug:
+        manifest += '      A: android:debuggable(0x0101000f)=(type 0x12)0xffffffff\n'
+    resources = (
+        '    type 1 configCount=1 entryCount=2\n'
+        '      spec resource 0x7f020000 dev.plump.emulator:xml/backup_exclusions: flags=0x00000000\n'
+        '      spec resource 0x7f020001 dev.plump.emulator:xml/data_extraction_rules: flags=0x00000000\n'
+        '      config (default):\n'
+        '        resource 0x7f020000 dev.plump.emulator:xml/backup_exclusions: t=0x03 d=0x00000001\n'
+        '          (string8) "res/Dw.xml"\n'
+        '        resource 0x7f020001 dev.plump.emulator:xml/data_extraction_rules: t=0x03 d=0x00000000\n'
+        '          (string8) "res/4j.xml"\n'
+    )
+    exclude = ('E: exclude (line=4)\n', '  A: domain="root" (Raw: "root")\n',
+               '  A: path="." (Raw: ".")\n')
+    legacy = 'E: full-backup-content (line=2)\n' + ''.join('  ' + line for line in exclude)
+    modern = ('E: data-extraction-rules (line=2)\n' +
+              ''.join(f'  E: {transport} (line=3)\n' + ''.join('    ' + line for line in exclude)
+                      for transport in ('cloud-backup', 'device-transfer')))
+    return manifest, resources, legacy, modern
+
+
 class AppSourceProvenance(unittest.TestCase):
     REV = "1" * 40
     NAME = "dev.plump.emulator:string/plump_app_source_revision"
@@ -429,9 +459,7 @@ class ProductionVariants(unittest.TestCase):
         badging = "package: name='dev.plump.emulator' versionCode='8'\nlaunchable-activity: name='dev.plump.emulator.MainActivity'\n"
         for kind in ("debug", "release"):
             apk, classes, stripped = self.outputs(kind)
-            manifest = "A: android:extractNativeLibs(0x010104ea)=(type 0x12)0xffffffff"
-            if kind == "debug":
-                manifest += "\nA: android:debuggable(0x0101000f)=(type 0x12)0xffffffff"
+            manifest, resources, legacy, modern = backup_dumps(debug=kind == "debug")
             pins = []
             with ZipFile(apk, "w") as archive:
                 for filename in HOSTS:
@@ -444,9 +472,9 @@ class ProductionVariants(unittest.TestCase):
                     archive.writestr("lib/arm64-v8a/" + filename, packed)
                     pins.extend((f'static final String {prefix}_UNSTRIPPED_INPUT_SHA256 = "{verifier.sha256(raw)}";',
                                  f'static final String {prefix}_{kind.upper()}_PACKAGED_SHA256 = "{verifier.sha256(packed)}";'))
-            resources = "  resource 0x7f010000 dev.plump.emulator:xml/backup_exclusions: t=0x03\n"
             with self.subTest(kind=kind), patch.object(verifier, "REPO", self.root), \
-                    patch.object(verifier.subprocess, "check_output", side_effect=[badging, manifest, resources]), \
+                    patch.object(verifier.subprocess, "check_output",
+                                 side_effect=[badging, manifest, resources, legacy, modern]), \
                     patch.object(verifier, "java_probe") as java:
                 verifier.verify_apk(apk, kind, "\n".join(pins), True, self.root, str(classes), "aapt", stripped)
                 self.assertEqual([c.args[-1] for c in java.call_args_list], ["accept", "reject", "reject", "accept"])
@@ -454,12 +482,16 @@ class ProductionVariants(unittest.TestCase):
             provenance = AppSourceProvenance()
             with patch.object(verifier, "REPO", self.root), \
                     patch.object(verifier.subprocess, "check_output",
-                                 side_effect=[badging, manifest, provenance.dump()]) as aapt, \
+                                 side_effect=[badging, manifest, resources + provenance.dump(), legacy, modern]) as aapt, \
                     patch.object(verifier, "java_probe"):
                 digest = verifier.verify_apk(apk, kind, "\n".join(pins), False, self.root, str(classes), "aapt",
                                              stripped, app_source_revision=provenance.REV)
                 self.assertEqual(digest, verifier.sha256(apk.read_bytes()))
-                self.assertEqual(aapt.call_args.args[0], ["aapt", "dump", "--values", "resources", str(apk)])
+                self.assertEqual([call.args[0] for call in aapt.call_args_list[-3:]], [
+                    ["aapt", "dump", "--values", "resources", str(apk)],
+                    ["aapt", "dump", "xmltree", str(apk), "res/Dw.xml"],
+                    ["aapt", "dump", "xmltree", str(apk), "res/4j.xml"],
+                ])
             with patch.object(verifier, "REPO", self.root), \
                     patch.object(verifier.subprocess, "check_output", side_effect=[badging, manifest, resources]), \
                     patch.object(verifier, "java_probe"), \
@@ -482,6 +514,44 @@ class ProductionVariants(unittest.TestCase):
                     patch.object(verifier, "java_probe"):
                 with self.assertRaisesRegex(verifier.VerificationError, "Gradle stripped ELF"):
                     verifier.verify_apk(apk, kind, "\n".join(pins), False, self.root, str(classes), "aapt", stripped)
+
+    def check_backup_dump(self, kind, manifest, resources, legacy, modern):
+        apk, _, stripped = self.outputs(kind)
+        badging = "package: name='dev.plump.emulator'\nlaunchable-activity: name='dev.plump.emulator.MainActivity'\n"
+        # This case isolates the final APK policy gate, not native/package pin verification.
+        with patch.object(verifier, "CORES", ()), patch.object(verifier, "native_payloads"), \
+                patch.object(verifier.subprocess, "check_output",
+                             side_effect=[badging, manifest, resources, legacy, modern]):
+            verifier.verify_apk(apk, kind, "", False, self.root, "", "aapt", stripped)
+
+    def test_backup_requires_explicit_off_and_both_exact_references(self):
+        for kind in ("debug", "release"):
+            m, r, legacy, modern = backup_dumps(debug=kind == "debug")
+            for changed in (
+                    m.replace("      A: android:allowBackup(0x01010280)=(type 0x12)0x0\n", ""),
+                    m.replace("allowBackup(0x01010280)=(type 0x12)0x0", "allowBackup(0x01010280)=(type 0x12)0xffffffff"),
+                    m.replace("dataExtractionRules(0x0101063e)=@0x7f020001",
+                              "dataExtractionRules(0x0101063e)=@0x7f020000"),
+                    m + "      A: android:backupAgent(0x0101027f)=.Alternate\n",
+            ):
+                with self.subTest(kind=kind, manifest=changed), \
+                        self.assertRaisesRegex(verifier.VerificationError, "Backup policy"):
+                    self.check_backup_dump(kind, changed, r, legacy, modern)
+
+    def test_backup_requires_unqualified_original_exclusions_in_both_formats(self):
+        m, r, legacy, modern = backup_dumps(debug=False)
+        for resources, old, new in (
+                (r.replace("res/4j.xml", "res/Dw.xml"), legacy, modern),
+                (r.replace("(default)", "es"), legacy, modern),
+                (r + r[r.index("      config"):].replace("(default)", "en"), legacy, modern),
+                (r.replace("res/4j.xml", "res/../4j.xml"), legacy, modern),
+                (r, legacy.replace('path="."', 'path="pictures"'), modern),
+                (r, legacy, modern[:modern.index("  E: device-transfer")]),
+                (r, legacy, modern + "  E: include (line=9)\n"),
+        ):
+            with self.subTest(resources=resources, legacy=old, modern=new), \
+                    self.assertRaisesRegex(verifier.VerificationError, "Backup policy"):
+                self.check_backup_dump("release", m, resources, old, new)
 
     def test_production_rejects_runtime_permissions_and_instrumentation(self):
         apk, _, stripped = self.outputs()
