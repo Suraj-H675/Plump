@@ -34,9 +34,11 @@ final class FreshSaveLibrary {
                 !legacy.getFileName().toString().equals("files") ||
                 !noBackup.equals(legacy.resolveSibling("no_backup")) ||
                 application==null || !application.matches("[A-Za-z0-9_]+(\\.[A-Za-z0-9_]+)+") ||
-                installed<=0 || updated<=0 || updated<installed ||
+                installed<=0 || updated<=0 ||
                 gba==null || !gba.matches("[0-9a-f]{64}") || ds==null || !ds.matches("[0-9a-f]{64}"))
             throw new IOException("Cannot verify the local save location or installed core set.");
+        // Android records both times using its wall clock. Its direction says
+        // nothing about the existing marker; unequal times still forbid enrollment.
         this.legacy=legacy; this.noBackup=noBackup; this.sync=sync; this.looksNew=installed==updated;
         record=("Plump local save library v1\n"+application+"\n"+installed+"\n"+gba+"\n"+ds+"\n")
                 .getBytes(StandardCharsets.US_ASCII);

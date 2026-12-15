@@ -3,6 +3,8 @@ package dev.plump.emulator;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.junit.Rule;
 import org.junit.Test;
@@ -36,6 +38,39 @@ public final class FreshSaveLibraryTest {
         setup(); Path root=fresh().create(); Path save=root.resolve("fixture");Files.write(save,new byte[]{9});
         assertEquals(root,gate(10,55,D,p->{}).open());assertEquals(root,fresh().create());
         assertArrayEquals(new byte[]{9},Files.readAllBytes(save));assertEquals(0,files.toFile().list().length);
+    }
+    @Test public void backwardsUpdateClockReopensOnlyMatchingDurableLibrary() throws Exception {
+        setup();
+        Path root=fresh().create(), cohort=root.getParent(), marker=cohort.resolve("created");
+        byte[] enrolled=Files.readAllBytes(marker);
+        Path save=Files.write(root.resolve("fixture"),new byte[]{9,3,7});
+        List<Path> synced=new ArrayList<>();
+        assertEquals(root,gate(10,9,D,p->synced.add(p)).open());
+        assertEquals(List.of(cohort,noBackup),synced);
+        assertArrayEquals(enrolled,Files.readAllBytes(marker));
+        assertArrayEquals(new byte[]{9,3,7},Files.readAllBytes(save));
+
+        denies(()->gate(11,9,D,p->fail("foreign install reached directory sync")).open());
+        denies(()->gate(10,9,G,p->fail("foreign core reached directory sync")).open());
+        denies(()->gate(10,0,D,p->fail("invalid time reached directory sync")).open());
+        denies(()->gate(10,9,D,p->{if(p.equals(noBackup))throw new IOException("sync failed");}).open());
+        assertArrayEquals(enrolled,Files.readAllBytes(marker));
+        assertArrayEquals(new byte[]{9,3,7},Files.readAllBytes(save));
+        assertEquals(0,files.toFile().list().length);
+
+        byte[] damaged=enrolled.clone();
+        damaged[0]^=1;
+        Files.write(marker,damaged);
+        denies(()->gate(10,9,D,p->fail("corrupt marker reached directory sync")).create());
+        assertArrayEquals(damaged,Files.readAllBytes(marker));
+        assertArrayEquals(new byte[]{9,3,7},Files.readAllBytes(save));
+    }
+    @Test public void backwardsUpdateClockCannotEnrollAnEmptyLibrary() throws Exception {
+        setup();
+        denies(()->gate(10,9,D,p->fail("updated app reached enrollment sync")).open());
+        denies(()->gate(10,9,D,p->fail("updated app reached enrollment sync")).create());
+        assertEquals(0,noBackup.toFile().list().length);
+        assertEquals(0,files.toFile().list().length);
     }
     @Test public void anUnenrolledOrdinaryUpdateCannotStartEvenWithEmptyOldFolders() throws Exception {
         setup();denies(()->gate(10,55,D,p->{}).create());assertEquals(0,noBackup.toFile().list().length);
