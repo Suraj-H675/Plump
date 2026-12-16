@@ -1518,4 +1518,106 @@ public final class ActiveTimelineStoreTest {
         assertEquals(3,timeline.verifiedCanonical(ds,normal).generation);
         assertEquals(before.get("native/"+ROM+".0.sav"),contents(root).get("native/"+ROM+".0.sav"));
     }
+
+    @Test public void gbaPauseRetryRequiresTheSameVerifiedSave() throws Exception {
+        gbaPauseReadRefusal(false);
+    }
+
+    @Test public void gbaPauseRetryDoesNotWriteWhenTheJournalBindingChanged() throws Exception {
+        gbaPauseReadRefusal(true);
+    }
+
+    private void gbaPauseReadRefusal(boolean changedBinding) throws Exception {
+        Path root = temporary.newFolder().toPath();
+        Path journal = root.resolve("native"), selectors = root.resolve("timelines");
+        var timeline = timelines(selectors);
+        var normal = saves(journal);
+        var history = branches(root.resolve("branches"));
+        assertTrue(coldWithInventory(timeline, ID, normal, history, root).mayLoad());
+        byte[] first = bytes(32768, 11), second = bytes(32768, 22), snapshot = bytes(32768, 33);
+        timeline.flushNativeIfChanged(ID, null, normal, first);
+        timeline.flushNativeIfChanged(ID, null, normal, second);
+        assertEquals(2, timeline.verifiedCanonical(ID, normal).generation);
+        assertArrayEquals(second, timeline.verifiedCanonical(ID, normal).bytes);
+
+        String committedLeaf = ROM + ".0.sav";
+        var currentSlotScans = new java.util.concurrent.atomic.AtomicInteger();
+        var moves = new java.util.concurrent.atomic.AtomicInteger();
+        var failing = new GameSaveStore(journal.toFile(), ActiveTimelineStoreTest::syncSave,
+                point -> {
+                    if (point == GameSaveStore.WritePoint.BEFORE_RECORD_MOVE) moves.incrementAndGet();
+                }, false, slot -> {
+                    if (slot.getName().equals(committedLeaf) && currentSlotScans.incrementAndGet() == 2)
+                        throw new IOException("synthetic prepublication GBA rescan refusal");
+                    return new java.io.FileInputStream(slot);
+                });
+        var stopAuthority = new java.util.ArrayList<Boolean>();
+        var receipts = new SessionReceiptStore(root.resolve("receipts"));
+        var owner = new EmulatorSessionOwner();
+        var token = owner.attach(EmulatorSessionOwner.Console.GBA, new EmulatorSessionOwner.Host() {
+            @Override public boolean initializeCore() { return true; }
+            @Override public boolean startLoops(long run) { return true; }
+            @Override public boolean stopAndSave() { return stopAndSaveResult(false).permitsRetirement(); }
+            @Override public EmulatorSessionOwner.StopResult stopAndSaveResult(boolean explicitRetry) {
+                // The GBA host's normal save boundary, with synthetic SRAM instead of a JNI core.
+                stopAuthority.add(explicitRetry);
+                try {
+                    timeline.checkSaveAdmission(ID, failing, explicitRetry);
+                    timeline.flushNativeIfChanged(ID, null, failing, snapshot, explicitRetry);
+                    return EmulatorSessionOwner.StopResult.legacy(true);
+                } catch (ActiveTimelineStore.SaveReadRefused blocked) {
+                    return EmulatorSessionOwner.StopResult.SAVE_READ_UNAVAILABLE;
+                } catch (ActiveTimelineStore.SavePublicationUnresolved blocked) {
+                    return EmulatorSessionOwner.StopResult.SAVE_PUBLICATION_UNCERTAIN;
+                } catch (IOException blocked) {
+                    return EmulatorSessionOwner.StopResult.legacy(false);
+                }
+            }
+            @Override public void unloadGame() { fail("a refused GBA stop must not unload"); }
+            @Override public void shutdownCore() { fail("a refused GBA stop must not shut down"); }
+        }, receipts);
+        assertTrue(owner.initialize(token));
+        var gba = SessionReceiptStore.Console.GBA;
+        assertTrue(owner.open(token, gba, ROM, new EmulatorSessionOwner.GameLoader() {
+            @Override public String loadAndRestore() { return null; }
+            @Override public void discardFailedLoad() { fail("fixture load should not have failed"); }
+        }).opened);
+        assertTrue(owner.resume(token));
+        var initial = contents(root);
+        var refused = owner.pauseFromButton(token);
+        assertFalse(refused.saved());
+        assertEquals(EmulatorSessionOwner.StopWarning.SAVE_READ_UNAVAILABLE, owner.takePauseWarning(refused));
+        assertEquals(2, currentSlotScans.get()); // a valid precheck, then the failed write rescan
+        assertTrue(owner.needsPauseRetry(token));
+        assertFalse(owner.pause(token)); // MainActivity.onPause
+        assertFalse(owner.closeHost(token)); // MainActivity.onDestroy
+        assertEquals(java.util.List.of(false, false, false), stopAuthority);
+        assertEquals(2, currentSlotScans.get());
+        assertEquals(0, moves.get());
+        assertEquals(initial, contents(root));
+        assertEquals(SessionReceiptStore.State.RUNNING, receipts.read(gba, ROM).state);
+
+        if (changedBinding) {
+            // Model an independently changed on-disk journal without changing the committed selector.
+            normal.write(ROM, bytes(32768, 44));
+            assertEquals(3, normal.load(ROM).generation);
+            var changed = contents(root);
+            assertFalse(owner.pauseFromButton(token).saved());
+            assertEquals(java.util.List.of(false, false, false, true), stopAuthority);
+            assertEquals(0, moves.get());
+            assertEquals(changed, contents(root));
+            assertEquals(SessionReceiptStore.State.RUNNING, receipts.read(gba, ROM).state);
+        } else {
+            assertTrue(owner.pauseFromButton(token).saved());
+            assertEquals(java.util.List.of(false, false, false, true), stopAuthority);
+            assertFalse(owner.needsPauseRetry(token));
+            assertEquals(1, moves.get());
+            assertEquals(SessionReceiptStore.State.PAUSED, receipts.read(gba, ROM).state);
+            var reopened = timelines(selectors).resolveExisting(ID, normal, history);
+            assertTrue(reopened.mayLoad());
+            assertEquals(3, reopened.nativeGeneration);
+            assertArrayEquals(snapshot, reopened.nativeSave);
+            assertEquals(initial.get("native/" + committedLeaf), contents(root).get("native/" + committedLeaf));
+        }
+    }
 }
