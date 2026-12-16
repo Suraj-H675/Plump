@@ -1751,4 +1751,71 @@ public final class EmulatorSessionOwnerTest {
             }
         }
     }
+
+    @Test public void onlyTheRetryButtonCanAdmitAnUnpublishedReadRetry() throws Exception {
+        Path root=temporary.newFolder().toPath();
+        var owner=new EmulatorSessionOwner();
+        var instructions=new java.util.ArrayList<Boolean>();
+        var admitted=new java.util.concurrent.atomic.AtomicBoolean();
+        var host=new FakeHost(){
+            @Override public EmulatorSessionOwner.StopResult stopAndSaveResult(boolean explicitRetry) {
+                instructions.add(explicitRetry);
+                stopResult=!admitted.get() || explicitRetry;
+                if (!stopResult) {
+                    stopAndSave();
+                    return EmulatorSessionOwner.StopResult.SAVE_READ_UNAVAILABLE;
+                }
+                return super.stopAndSaveResult();
+            }
+        };
+        var token=attach(owner,root,EmulatorSessionOwner.Console.GBA,host);
+        assertTrue(owner.initialize(token));
+        assertTrue(open(owner,token,GAME_A).opened);
+        assertTrue(owner.resume(token));
+        // The first ordinary tap is not an explicit retry.
+        assertTrue(owner.pauseFromButton(token).saved());
+        assertTrue(owner.resume(token));
+        instructions.clear();
+        admitted.set(true);
+        assertTrue(owner.noteSaveFailure(token,host.lastRunToken,true));
+        assertTrue(owner.needsPauseRetry(token));
+        assertFalse(owner.resume(token));
+        assertFalse(owner.pauseWithDetails(token,"background").saved());
+        assertFalse(owner.closeHost(token));
+        assertEquals(0,host.unloads.get());
+        assertTrue(owner.needsPauseRetry(token));
+        assertTrue(owner.pauseFromButton(token).saved());
+        assertEquals(java.util.List.of(false,false,true),instructions);
+        assertFalse(owner.needsPauseRetry(token));
+    }
+
+    @Test public void uncertainPublicationReplacesTheDefinitelyUnwrittenStopResult() throws Exception {
+        Path root=temporary.newFolder().toPath();
+        var owner=new EmulatorSessionOwner();
+        var explicitCalls=new AtomicInteger();
+        var host=new FakeHost() {
+            @Override public EmulatorSessionOwner.StopResult stopAndSaveResult(boolean explicit) {
+                if (explicit) explicitCalls.incrementAndGet();
+                return explicitCalls.get()==0 ? EmulatorSessionOwner.StopResult.SAVE_READ_UNAVAILABLE :
+                        EmulatorSessionOwner.StopResult.SAVE_PUBLICATION_UNCERTAIN;
+            }
+        };
+        var token=attach(owner,root,EmulatorSessionOwner.Console.GBA,host);
+        assertTrue(owner.initialize(token));
+        assertTrue(open(owner,token,GAME_A).opened);
+        assertTrue(owner.resume(token));
+        var readRefusal=owner.pauseFromButton(token);
+        assertFalse(readRefusal.saved());
+        assertEquals(EmulatorSessionOwner.StopWarning.SAVE_READ_UNAVAILABLE,owner.takePauseWarning(readRefusal));
+        assertTrue(owner.needsPauseRetry(token));
+        var manual=owner.pauseFromButton(token);
+        assertFalse(manual.saved());
+        assertEquals(EmulatorSessionOwner.StopWarning.SAVE_PUBLICATION_UNCERTAIN,owner.takePauseWarning(manual));
+        assertFalse(owner.needsPauseRetry(token));
+        assertFalse(owner.pauseFromButton(token).saved());
+        assertFalse(owner.closeHost(token));
+        assertFalse(owner.resume(token));
+        assertEquals(1,explicitCalls.get());
+        assertEquals(0,host.unloads.get());
+    }
 }

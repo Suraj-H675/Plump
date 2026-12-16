@@ -243,6 +243,22 @@ final class ActiveTimelineStore {
     private final FaultInjector faults;
     private final NativeSavePromotionStore promotions;
     private CheckpointStore.Identity recoveryIdentity;
+    // This store belongs to one live game host. A read refusal retains its original selector
+    // and exact journal object until the owner explicitly retries that same game.
+    private record ReadRetry(Entry entry, GameSaveStore target, boolean attemptedPublication) {}
+    private ReadRetry readRetry;
+
+    static final class SaveReadRefused extends IOException {
+        SaveReadRefused() {
+            super("Save not written. Could not verify the existing cartridge save; neither copy was overwritten.");
+        }
+    }
+
+    static final class SavePublicationUnresolved extends IOException {
+        SavePublicationUnresolved(Throwable cause) {
+            super("Save completion could not be verified. The game is held for recovery.",cause);
+        }
+    }
 
     ActiveTimelineStore(Path directory, DirectorySync directorySync) {
         this(directory, directorySync, NO_FAULTS, null);
@@ -477,8 +493,18 @@ final class ActiveTimelineStore {
 
     synchronized void assertNoNativeSave(CheckpointStore.Identity identity, String branchId,
                                          GameSaveStore target) throws IOException {
-        if (verifiedActiveNative(identity, branchId, target).generation != 0)
-            throw new IOException("Native save is unavailable; previously saved progress was kept");
+        // A missing snapshot is never an explicit Retry, even when reached from its button.
+        checkSaveAdmission(identity,target,false);
+        promotions.assertUnblocked(identity);
+        Entry current=requireCommitted(identity);
+        requireTimeline(current,branchId);
+        try {
+            if (requireNative(target,identity,current.nativeGeneration,current.nativeSha256).generation != 0)
+                throw new IOException("Native save is unavailable; previously saved progress was kept");
+        } catch (GameSaveStore.SaveFailure refusal) {
+            if (refusal.reason == GameSaveStore.FailureReason.SLOT_UNREADABLE) throw holdRead(current,target);
+            throw refusal;
+        }
     }
 
     // Callers hold this timeline's monitor while verifying the committed route and exact bytes.
@@ -497,10 +523,14 @@ final class ActiveTimelineStore {
         promotions.assertUnblocked(identity);
         Entry current=requireCommitted(identity);
         requireTimeline(current,branchId);
-        GameSaveStore.Recovery durable=requireNative(target,identity,current.nativeGeneration,current.nativeSha256);
+        return matchesVerifiedNative(current,target,candidate);
+    }
+
+    private static boolean matchesVerifiedNative(Entry current,GameSaveStore target,byte[] candidate) throws IOException {
+        GameSaveStore.Recovery durable=requireNative(target,current.identity,current.nativeGeneration,current.nativeSha256);
         return current.nativeGeneration>0 && durable.bytes!=null && candidate!=null &&
                 MessageDigest.isEqual(durable.bytes,candidate) &&
-                target.hasValidHistoryReceipt(identity.romSha256);
+                target.hasValidHistoryReceipt(current.identity.romSha256);
     }
 
     enum NativeFlushResult { VERIFIED, RETRYABLE_UNPUBLISHED, UNRESOLVED }
@@ -509,31 +539,112 @@ final class ActiveTimelineStore {
      * Idle ticks and pauses must not rotate away the last distinct recovery copy. */
     void flushNativeIfChanged(CheckpointStore.Identity identity, String branchId,
                               GameSaveStore target, byte[] snapshot) throws IOException {
-        flushNativeIfChanged(identity, branchId, target, snapshot, () -> {}, false);
+        flushNativeIfChanged(identity, branchId, target, snapshot, false);
+    }
+
+    void flushNativeIfChanged(CheckpointStore.Identity identity, String branchId,
+                              GameSaveStore target, byte[] snapshot, boolean explicitRetry) throws IOException {
+        flushNativeIfChanged(identity, branchId, target, snapshot, () -> {}, false, explicitRetry);
     }
 
     NativeFlushResult flushCanonicalNativeForWorker(CheckpointStore.Identity identity, GameSaveStore target,
                                    byte[] snapshot, Runnable beforeWrite) throws IOException {
-        return flushNativeIfChanged(identity, null, target, snapshot, beforeWrite, true);
+        return flushNativeIfChanged(identity, null, target, snapshot, beforeWrite, true, false);
+    }
+
+    synchronized boolean needsManualSaveReadRetry(CheckpointStore.Identity identity, GameSaveStore target) {
+        return readRetry != null && !readRetry.attemptedPublication &&
+                readRetry.target == target && readRetry.entry.identity.sameAs(identity);
+    }
+
+    synchronized void checkSaveAdmission(CheckpointStore.Identity identity, GameSaveStore target,
+                                         boolean explicitRetry) throws IOException {
+        if (readRetry == null) return;
+        if (readRetry.attemptedPublication) throw new SavePublicationUnresolved(null);
+        if (!explicitRetry || readRetry.target != target || !readRetry.entry.identity.sameAs(identity))
+            throw new SaveReadRefused();
+    }
+
+    private synchronized SaveReadRefused holdRead(Entry entry, GameSaveStore target) {
+        if (readRetry == null) readRetry = new ReadRetry(entry,target,false);
+        return new SaveReadRefused();
+    }
+
+    private synchronized void finishReadAttempt(ReadRetry attempt, ReadRetry next) {
+        if (attempt != null && readRetry == attempt) readRetry = next;
     }
 
     private NativeFlushResult flushNativeIfChanged(CheckpointStore.Identity identity, String branchId,
                               GameSaveStore target, byte[] snapshot, Runnable beforeWrite,
-                              boolean forWorker) throws IOException {
-        // The caller must distinguish read-only failures from uncertain publication.
-        if (matchesVerifiedNative(identity, branchId, target, snapshot)) return NativeFlushResult.VERIFIED;
+                              boolean forWorker, boolean explicitRetry) throws IOException {
+        final Entry current;
+        final ReadRetry retry;
+        final ReadRetry attempt;
+        synchronized (this) {
+            checkSaveAdmission(identity,target,explicitRetry);
+            retry = readRetry;
+            promotions.assertUnblocked(identity);
+            current=requireCommitted(identity);
+            requireTimeline(current,branchId);
+            if (retry != null && (retry.entry.generation != current.generation || !sameSelection(retry.entry,current)))
+                throw new IOException("The prior save binding changed; an ordinary retry was refused");
+            try {
+                if (matchesVerifiedNative(current,target,snapshot)) {
+                    finishReadAttempt(retry,null);
+                    return NativeFlushResult.VERIFIED;
+                }
+            } catch (GameSaveStore.SaveFailure refusal) {
+                if (refusal.reason == GameSaveStore.FailureReason.SLOT_UNREADABLE) throw holdRead(current,target);
+                throw refusal;
+            }
+            // Spend the unreadable-slot permission before handing control to the writer.
+            // Disk ambiguity marking is only best effort; the exact live host stays fenced.
+            attempt=retry==null ? null : new ReadRetry(retry.entry,retry.target,true);
+            if (attempt != null) readRetry=attempt;
+        }
         beforeWrite.run();
         try {
-            target.write(identity.romSha256, snapshot);
+            if (retry != null)
+                target.writeBound(identity.romSha256,snapshot,current.nativeGeneration,current.nativeSha256);
+            else target.write(identity.romSha256, snapshot);
+        } catch (GameSaveStore.SaveFailure refusal) {
+            if (refusal.isUnpublishedSlotReadFailure()) {
+                finishReadAttempt(attempt,retry);
+                throw holdRead(current,target);
+            }
+            if (refusal.isUnpublishedBindingChange()) {
+                finishReadAttempt(attempt,retry);
+                throw refusal;
+            }
+            NativeFlushResult classified = recordNativeFlushFailure(identity, branchId, target, refusal);
+            if (classified == NativeFlushResult.RETRYABLE_UNPUBLISHED) {
+                finishReadAttempt(attempt,retry);
+                if (forWorker) return classified;
+            } else if (attempt != null) throw new SavePublicationUnresolved(refusal);
+            throw refusal;
+        } catch (IOException failure) {
+            recordNativeFlushFailure(identity, branchId, target, failure);
+            if (attempt != null) throw new SavePublicationUnresolved(failure);
+            throw failure;
+        } catch (RuntimeException | OutOfMemoryError failure) {
+            if (attempt != null) throw new SavePublicationUnresolved(failure);
+            throw failure;
+        }
+        try {
             SelectionResult pointer = recordDurableSave(identity, branchId, target, snapshot);
             if (!pointer.committed || pointer.nativeGeneration <= 0 ||
                     !sha256(snapshot).equals(pointer.nativeSha256))
                 throw new IOException("Active timeline native generation failed post-write verification");
         } catch (IOException failure) {
-            NativeFlushResult classified = recordNativeFlushFailure(identity, branchId, target, failure);
-            if (forWorker && classified == NativeFlushResult.RETRYABLE_UNPUBLISHED) return classified;
+            // A read problem here is post-write. It cannot restore the pre-write Retry permission.
+            recordNativeFlushFailure(identity, branchId, target, failure);
+            if (attempt != null) throw new SavePublicationUnresolved(failure);
+            throw failure;
+        } catch (RuntimeException | OutOfMemoryError failure) {
+            if (attempt != null) throw new SavePublicationUnresolved(failure);
             throw failure;
         }
+        finishReadAttempt(attempt,null);
         return NativeFlushResult.VERIFIED;
     }
 
@@ -1001,6 +1112,8 @@ final class ActiveTimelineStore {
         if (store.hasUnsafePaths(identity.romSha256))
             throw new IOException("Native PLSV target contains a symlink or non-regular path");
         GameSaveStore.Recovery result = store.load(identity.romSha256);
+        if (result.status == GameSaveStore.Status.UNREADABLE)
+            throw new GameSaveStore.SaveFailure(GameSaveStore.FailureReason.SLOT_UNREADABLE, result.warning);
         if (result.warning != null || result.status == GameSaveStore.Status.CORRUPT ||
                 result.status == GameSaveStore.Status.KNOWN_MISSING)
             throw new IOException("Native PLSV target is corrupt, missing-known, or ambiguous");

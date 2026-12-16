@@ -1141,4 +1141,381 @@ public final class ActiveTimelineStoreTest {
         Arrays.fill(chars, value);
         return new String(chars);
     }
+
+    @Test public void transientCurrentSlotReadFailureDuringWriteRescanCannotPublish() throws Exception {
+        Path root = temporary.newFolder().toPath();
+        Path nativeRoot = root.resolve("native");
+        Path timelineRoot = root.resolve("timelines");
+        CheckpointStore.Identity ds = dsBuild(DS_CANDIDATE);
+        ActiveTimelineStore timeline = timelines(timelineRoot);
+        HistoricalBranchStore history = branches(root.resolve("branches"));
+        GameSaveStore normal = saves(nativeRoot);
+        assertTrue(coldWithInventory(timeline, ds, normal, history, root).mayLoad());
+        byte[] one = bytes(8192, 17), two = bytes(8192, 37), three = bytes(8192, 53);
+        timeline.flushNativeIfChanged(ds, null, normal, one);
+        timeline.flushNativeIfChanged(ds, null, normal, two);
+        assertEquals(2, timeline.verifiedCanonical(ds, normal).generation);
+        assertArrayEquals(two, timeline.verifiedCanonical(ds, normal).bytes);
+        Map<String, String> before = contents(root);
+        java.util.concurrent.atomic.AtomicBoolean arm = new java.util.concurrent.atomic.AtomicBoolean();
+        java.util.concurrent.atomic.AtomicInteger fault = new java.util.concurrent.atomic.AtomicInteger();
+        java.util.concurrent.atomic.AtomicInteger publication = new java.util.concurrent.atomic.AtomicInteger();
+        GameSaveStore failing = new GameSaveStore(nativeRoot.toFile(), ActiveTimelineStoreTest::syncSave,
+                point -> {
+                    if (point == GameSaveStore.WritePoint.BEFORE_RECORD_MOVE) publication.incrementAndGet();
+                }, false, slot -> {
+                    if (slot.getName().equals(ROM + ".0.sav") && arm.compareAndSet(true, false)) {
+                        fault.incrementAndGet();
+                        throw new IOException("inert selected-slot read unavailable");
+                    }
+                    return new java.io.FileInputStream(slot);
+                });
+        assertThrows(ActiveTimelineStore.SaveReadRefused.class,
+                () -> timeline.flushCanonicalNativeForWorker(ds, failing, three, () -> arm.set(true)));
+        assertEquals("fault only in the second scan", 1, fault.get());
+        assertEquals("unreadable is not disposable", 0, publication.get());
+        assertEquals(before, contents(root));
+        assertArrayEquals(two, timeline.verifiedCanonical(ds, normal).bytes);
+        assertTrue(timeline.needsManualSaveReadRetry(ds, failing));
+        assertThrows(ActiveTimelineStore.SaveReadRefused.class,
+                () -> timeline.flushCanonicalNativeForWorker(ds, failing, three, () -> fail("no automatic retry")));
+        assertThrows(ActiveTimelineStore.SaveReadRefused.class,
+                () -> timeline.flushNativeIfChanged(ds, null, failing, three));
+        assertThrows(ActiveTimelineStore.SaveReadRefused.class,
+                () -> timeline.flushNativeIfChanged(ds, null, normal, three, true));
+        assertEquals(before, contents(root));
+        assertEquals(0,publication.get());
+
+        timeline.flushNativeIfChanged(ds,null,failing,three,true);
+        assertEquals(1,publication.get());
+        assertFalse(timeline.needsManualSaveReadRetry(ds,failing));
+        var fresh = timelines(timelineRoot).resolveExisting(ds,normal,history);
+        assertTrue(fresh.mayLoad());
+        assertArrayEquals(three,fresh.nativeSave);
+        assertEquals(3,fresh.nativeGeneration);
+        assertEquals(before.get("native/"+ROM+".0.sav"),contents(root).get("native/"+ROM+".0.sav"));
+    }
+
+    @Test public void manualReadRetryRefusesAChangedVerifiedBindingAndPostPublicationFault() throws Exception {
+        for (boolean beforePublication : new boolean[]{true,false}) {
+            Path root = temporary.newFolder().toPath();
+            Path bat = root.resolve("native");
+            Path sels = root.resolve("timelines");
+            var ds = dsBuild(DS_CANDIDATE);
+            var timeline = timelines(sels);
+            var history = branches(root.resolve("branches"));
+            var normal = saves(bat);
+            assertTrue(coldWithInventory(timeline,ds,normal,history,root).mayLoad());
+            timeline.flushNativeIfChanged(ds,null,normal,bytes(8192,7));
+            timeline.flushNativeIfChanged(ds,null,normal,bytes(8192,9));
+            var arm = new java.util.concurrent.atomic.AtomicBoolean();
+            var fault = new java.util.concurrent.atomic.AtomicInteger();
+            var moves = new java.util.concurrent.atomic.AtomicInteger();
+            var failing = new GameSaveStore(bat.toFile(), ActiveTimelineStoreTest::syncSave, point -> {
+                if (point==GameSaveStore.WritePoint.BEFORE_RECORD_MOVE) moves.incrementAndGet();
+                if (!beforePublication && point==GameSaveStore.WritePoint.AFTER_RECORD_MOVE) arm.set(true);
+            }, false, slot -> {
+                if (arm.compareAndSet(true,false)) {
+                    fault.incrementAndGet();
+                    throw new IOException("inert selected-slot read unavailable");
+                }
+                return new java.io.FileInputStream(slot);
+            });
+            byte[] advance=bytes(8192,11);
+            assertThrows(IOException.class, () -> timeline.flushCanonicalNativeForWorker(ds,failing,advance,
+                    () -> { if (beforePublication) arm.set(true); }));
+            assertEquals(1,fault.get());
+            assertEquals(beforePublication ? 0 : 1,moves.get());
+            assertEquals(beforePublication,timeline.needsManualSaveReadRetry(ds,failing));
+            if (beforePublication) {
+                // Independent synthetic generation/selector advance before the caller's manual retry.
+                timelines(sels).flushNativeIfChanged(ds,null,normal,bytes(8192,13));
+                assertEquals(3,timelines(sels).verifiedCanonical(ds,normal).generation);
+            } else {
+                assertFalse(timelines(sels).resolveExisting(ds,normal,history).mayLoad());
+            }
+            var unchanged = contents(root);
+            assertThrows(IOException.class, () -> timeline.flushNativeIfChanged(ds,null,failing,advance,true));
+            assertEquals(unchanged,contents(root));
+            assertEquals(beforePublication ? 0 : 1,moves.get());
+        }
+    }
+
+    @Test public void lastBindingIsRecheckedAgainInManualWriteScan() throws Exception {
+        Path root=temporary.newFolder().toPath(), shadow=temporary.newFolder().toPath();
+        Path bat=root.resolve("native"), sels=root.resolve("timelines");
+        var ds=dsBuild(DS_CANDIDATE);
+        var timeline=timelines(sels);
+        var history=branches(root.resolve("branches"));
+        var normal=saves(bat);
+        assertTrue(coldWithInventory(timeline,ds,normal,history,root).mayLoad());
+        timeline.flushNativeIfChanged(ds,null,normal,bytes(8192,1));
+        timeline.flushNativeIfChanged(ds,null,normal,bytes(8192,2));
+        var other=saves(shadow);
+        other.write(ROM,bytes(8192,1));
+        other.write(ROM,bytes(8192,99));
+        byte[] alternateValidGenTwo=Files.readAllBytes(shadow.resolve(ROM+".0.sav"));
+        var arm=new java.util.concurrent.atomic.AtomicBoolean();
+        var substitute=new java.util.concurrent.atomic.AtomicInteger();
+        var moves=new java.util.concurrent.atomic.AtomicInteger();
+        var failing=new GameSaveStore(bat.toFile(),ActiveTimelineStoreTest::syncSave,point->{
+            if(point==GameSaveStore.WritePoint.BEFORE_RECORD_MOVE) moves.incrementAndGet();
+        },false,slot->{
+            if(slot.getName().equals(ROM+".0.sav")){
+                if(arm.compareAndSet(true,false)) throw new IOException("inert initial read error");
+                if(substitute.get()>0 && substitute.decrementAndGet()==0)
+                    return new java.io.ByteArrayInputStream(alternateValidGenTwo);
+            }
+            return new java.io.FileInputStream(slot);
+        });
+        byte[] advance=bytes(8192,3);
+        assertThrows(ActiveTimelineStore.SaveReadRefused.class,
+                ()->timeline.flushCanonicalNativeForWorker(ds,failing,advance,()->arm.set(true)));
+        var unchanged=contents(root);
+        substitute.set(2); // Exact precheck first; different but valid same-generation data only in rescan.
+        GameSaveStore.SaveFailure refusal=assertThrows(GameSaveStore.SaveFailure.class,
+                ()->timeline.flushNativeIfChanged(ds,null,failing,advance,true));
+        assertTrue(refusal.isUnpublishedBindingChange());
+        assertEquals(0,moves.get());
+        assertEquals(unchanged,contents(root));
+        assertTrue(timeline.needsManualSaveReadRetry(ds,failing));
+    }
+
+    private record UncertainReadRetry(Path root, ActiveTimelineStore owner,
+            HistoricalBranchStore branches, GameSaveStore normal, GameSaveStore sameJournal,
+            CheckpointStore.Identity ds, byte[] advance, java.util.concurrent.atomic.AtomicInteger moves) {}
+
+    private UncertainReadRetry readRetryThenPublicationFailure(boolean markerUnavailable,
+            GameSaveStore.WritePoint faultPoint) throws Exception {
+        Path root=temporary.newFolder().toPath();
+        Path journal=root.resolve("native"), selectors=root.resolve("timelines");
+        var blockMarker=new java.util.concurrent.atomic.AtomicBoolean();
+        var markerAttempts=new java.util.concurrent.atomic.AtomicInteger();
+        var timeline=new ActiveTimelineStore(selectors, ActiveTimelineStoreTest::sync, point->{
+            if (point==ActiveTimelineStore.FaultPoint.BEFORE_TEMP_WRITE && blockMarker.get()) {
+                markerAttempts.incrementAndGet();
+                throw new IOException("synthetic ambiguity marker could not persist");
+            }
+        });
+        var history=branches(root.resolve("branches"));
+        var ds=dsBuild(DS_CANDIDATE);
+        var normal=saves(journal);
+        assertTrue(coldWithInventory(timeline,ds,normal,history,root).mayLoad());
+        timeline.flushNativeIfChanged(ds,null,normal,bytes(8192,1));
+        timeline.flushNativeIfChanged(ds,null,normal,bytes(8192,2));
+        var readFault=new java.util.concurrent.atomic.AtomicBoolean();
+        var writeFault=new java.util.concurrent.atomic.AtomicBoolean();
+        var moves=new java.util.concurrent.atomic.AtomicInteger();
+        var sameJournal=new GameSaveStore(journal.toFile(),ActiveTimelineStoreTest::syncSave,point->{
+            if(point==GameSaveStore.WritePoint.BEFORE_RECORD_MOVE) moves.incrementAndGet();
+            if(point==faultPoint && writeFault.compareAndSet(true,false)) {
+                blockMarker.set(markerUnavailable);
+                throw new IOException("synthetic publication outcome unresolved");
+            }
+        },false,file->{
+            if(file.getName().equals(ROM+".0.sav") && readFault.compareAndSet(true,false))
+                throw new IOException("synthetic one-shot prior-slot read error");
+            return new java.io.FileInputStream(file);
+        });
+        byte[] advance=bytes(8192,3);
+        var initial=contents(root);
+        assertThrows(ActiveTimelineStore.SaveReadRefused.class,()->timeline.flushCanonicalNativeForWorker(
+                ds,sameJournal,advance,()->readFault.set(true)));
+        assertTrue(timeline.needsManualSaveReadRetry(ds,sameJournal));
+        assertEquals(initial,contents(root));
+        assertEquals(0,moves.get());
+        writeFault.set(true);
+        var uncertain=assertThrows(ActiveTimelineStore.SavePublicationUnresolved.class,
+                ()->timeline.flushNativeIfChanged(ds,null,sameJournal,advance,true));
+        assertFalse(uncertain.getMessage().contains("not written"));
+        assertEquals(1,moves.get());
+        assertEquals(markerUnavailable ? 1 : 0,markerAttempts.get());
+        blockMarker.set(false); // The original failed publication must still fence later calls.
+        return new UncertainReadRetry(root,timeline,history,normal,sameJournal,ds,advance,moves);
+    }
+
+    @Test public void oldReadRetryCannotSurviveAnActualRenameWithDurableAmbiguity() throws Exception {
+        var f=readRetryThenPublicationFailure(false,GameSaveStore.WritePoint.AFTER_RECORD_MOVE);
+        assertEquals(3,f.normal.load(ROM).generation);
+        assertArrayEquals(f.advance,f.normal.load(ROM).bytes);
+        assertEquals(ActiveTimelineStore.Classification.AMBIGUOUS,
+                f.owner.resolveExisting(f.ds,f.normal,f.branches).classification);
+        var retained=contents(f.root);
+        assertThrows(ActiveTimelineStore.SavePublicationUnresolved.class,
+                ()->f.owner.flushNativeIfChanged(f.ds,null,f.sameJournal,f.advance,true));
+        assertThrows(ActiveTimelineStore.SavePublicationUnresolved.class,
+                ()->f.owner.assertNoNativeSave(f.ds,null,f.sameJournal));
+        assertEquals(retained,contents(f.root));
+        assertEquals(1,f.moves.get());
+        assertFalse("possibly published must not surface as definitely unwritten",
+                f.owner.needsManualSaveReadRetry(f.ds,f.sameJournal));
+    }
+
+    @Test public void oldReadRetryCannotRunAgainWhenAmbiguityCouldNotPersist() throws Exception {
+        var f=readRetryThenPublicationFailure(true,GameSaveStore.WritePoint.BEFORE_RECORD_MOVE);
+        assertEquals(2,f.normal.load(ROM).generation);
+        assertTrue("durable marker injection leaves prior disk binding seemingly unchanged",
+                f.owner.resolveExisting(f.ds,f.normal,f.branches).mayLoad());
+        var retained=contents(f.root);
+        assertThrows("uncertain publication must never reuse earlier pre-write Retry",
+                ActiveTimelineStore.SavePublicationUnresolved.class,
+                ()->f.owner.flushNativeIfChanged(f.ds,null,f.sameJournal,f.advance,true));
+        assertThrows(ActiveTimelineStore.SavePublicationUnresolved.class,
+                ()->f.owner.flushNativeIfChanged(f.ds,null,f.sameJournal,f.advance));
+        assertEquals(1,f.moves.get());
+        assertEquals(retained,contents(f.root));
+        assertFalse(f.owner.needsManualSaveReadRetry(f.ds,f.sameJournal));
+    }
+
+    @Test public void zeroSaveReadFaultDoesNotPermitLifecycleWrite() throws Exception {
+        Path root=temporary.newFolder().toPath(), journal=root.resolve("native"), selectors=root.resolve("timelines");
+        var timeline=timelines(selectors);
+        var history=branches(root.resolve("branches"));
+        var ds=dsBuild(DS_CANDIDATE);
+        var normal=saves(journal);
+        assertTrue(coldWithInventory(timeline,ds,normal,history,root).mayLoad());
+        timeline.flushNativeIfChanged(ds,null,normal,bytes(8192,1));
+        timeline.flushNativeIfChanged(ds,null,normal,bytes(8192,2));
+        var readFault=new java.util.concurrent.atomic.AtomicBoolean(true);
+        var moves=new java.util.concurrent.atomic.AtomicInteger();
+        var reads=new java.util.concurrent.atomic.AtomicInteger();
+        var journalWithReadFault=new GameSaveStore(journal.toFile(),ActiveTimelineStoreTest::syncSave,point->{
+            if (point==GameSaveStore.WritePoint.BEFORE_RECORD_MOVE) moves.incrementAndGet();
+        },false,file->{
+            if (file.getName().equals(ROM+".0.sav") && readFault.compareAndSet(true,false)) {
+                reads.incrementAndGet();
+                throw new IOException("synthetic read failure while native SRAM is unavailable");
+            }
+            return new java.io.FileInputStream(file);
+        });
+        var run=new java.util.concurrent.atomic.AtomicLong();
+        var unloads=new java.util.concurrent.atomic.AtomicInteger();
+        var snapshotAvailable=new java.util.concurrent.atomic.AtomicBoolean();
+        byte[] laterSnapshot=bytes(8192,3);
+        var owner=new EmulatorSessionOwner();
+        var token=owner.attach(EmulatorSessionOwner.Console.DS,new EmulatorSessionOwner.Host() {
+            @Override public boolean initializeCore() { return true; }
+            @Override public boolean startLoops(long id) { run.set(id); return true; }
+            @Override public boolean stopAndSave() { return stopAndSaveResult(false).permitsRetirement(); }
+            @Override public EmulatorSessionOwner.StopResult stopAndSaveResult(boolean explicitRetry) {
+                try {
+                    if (snapshotAvailable.get())
+                        timeline.flushNativeIfChanged(ds,null,journalWithReadFault,laterSnapshot,explicitRetry);
+                    else timeline.assertNoNativeSave(ds,null,journalWithReadFault);
+                    return EmulatorSessionOwner.StopResult.legacy(true);
+                } catch (ActiveTimelineStore.SaveReadRefused blocked) {
+                    return EmulatorSessionOwner.StopResult.SAVE_READ_UNAVAILABLE;
+                } catch (ActiveTimelineStore.SavePublicationUnresolved blocked) {
+                    return EmulatorSessionOwner.StopResult.SAVE_PUBLICATION_UNCERTAIN;
+                } catch (IOException blocked) {
+                    return EmulatorSessionOwner.StopResult.legacy(false);
+                }
+            }
+            @Override public void unloadGame() { unloads.incrementAndGet(); }
+            @Override public void shutdownCore() {}
+        },new SessionReceiptStore(root.resolve("receipts")));
+        assertTrue(owner.initialize(token));
+        assertTrue(owner.open(token,SessionReceiptStore.Console.DS,ROM,new EmulatorSessionOwner.GameLoader() {
+            @Override public String loadAndRestore() { return null; }
+            @Override public void discardFailedLoad() { fail("fixture load should not have failed"); }
+        }).opened);
+        assertTrue(owner.resume(token));
+        // Actual stock zero-SRAM storage verification and callback ownership; no JNI.
+        assertThrows(IOException.class,()->timeline.assertNoNativeSave(ds,null,journalWithReadFault));
+        assertEquals(1,reads.get());
+        assertTrue(owner.noteSaveFailure(token,run.get(),timeline.needsManualSaveReadRetry(ds,journalWithReadFault)));
+        var before=contents(root);
+        // No usable SRAM cannot become a success even via Retry. Later reappearance is not authority.
+        assertFalse(owner.pauseFromButton(token).saved());
+        snapshotAvailable.set(true);
+        assertFalse("background stop must not retry after a zero-SRAM read fault",
+                owner.pauseWithDetails(token,"background").saved());
+        assertFalse(owner.closeHost(token));
+        assertEquals(0,moves.get());
+        assertEquals(0,unloads.get());
+        assertEquals(before,contents(root));
+        assertTrue(owner.pauseFromButton(token).saved());
+        assertEquals(1,moves.get());
+        assertEquals(3,timeline.verifiedCanonical(ds,normal).generation);
+        assertEquals(before.get("native/"+ROM+".0.sav"),contents(root).get("native/"+ROM+".0.sav"));
+    }
+
+    @Test public void publishedRecordWithFailedSelectorWriteFencesTheEarlierReadRetry() throws Exception {
+        Path root=temporary.newFolder().toPath(), journal=root.resolve("native"), selectors=root.resolve("timelines");
+        var blockSelector=new java.util.concurrent.atomic.AtomicBoolean();
+        var selectorFailures=new java.util.concurrent.atomic.AtomicInteger();
+        var timeline=new ActiveTimelineStore(selectors,ActiveTimelineStoreTest::sync,point->{
+            if (blockSelector.get() && point==ActiveTimelineStore.FaultPoint.BEFORE_TEMP_WRITE) {
+                selectorFailures.incrementAndGet();
+                throw new IOException("synthetic journal selector write failure");
+            }
+        });
+        var history=branches(root.resolve("branches"));
+        var ds=dsBuild(DS_CANDIDATE);
+        var normal=saves(journal);
+        assertTrue(coldWithInventory(timeline,ds,normal,history,root).mayLoad());
+        timeline.flushNativeIfChanged(ds,null,normal,bytes(8192,1));
+        timeline.flushNativeIfChanged(ds,null,normal,bytes(8192,2));
+        var armed=new java.util.concurrent.atomic.AtomicBoolean();
+        var moves=new java.util.concurrent.atomic.AtomicInteger();
+        var same=new GameSaveStore(journal.toFile(),ActiveTimelineStoreTest::syncSave,point->{
+            if (point==GameSaveStore.WritePoint.BEFORE_RECORD_MOVE) moves.incrementAndGet();
+            if (point==GameSaveStore.WritePoint.AFTER_RECORD_MOVE) blockSelector.set(true);
+        },false,file->{
+            if(file.getName().equals(ROM+".0.sav") && armed.compareAndSet(true,false))
+                throw new IOException("synthetic initial read error");
+            return new java.io.FileInputStream(file);
+        });
+        byte[] advance=bytes(8192,3);
+        assertThrows(ActiveTimelineStore.SaveReadRefused.class,
+                ()->timeline.flushCanonicalNativeForWorker(ds,same,advance,()->armed.set(true)));
+        assertTrue(timeline.needsManualSaveReadRetry(ds,same));
+        assertThrows(ActiveTimelineStore.SavePublicationUnresolved.class,
+                ()->timeline.flushNativeIfChanged(ds,null,same,advance,true));
+        assertTrue(selectorFailures.get()>=1);
+        assertEquals(3,normal.load(ROM).generation);
+        assertArrayEquals(advance,normal.load(ROM).bytes);
+        blockSelector.set(false);
+        var uncertainContents=contents(root);
+        assertFalse(timeline.needsManualSaveReadRetry(ds,same));
+        assertThrows(ActiveTimelineStore.SavePublicationUnresolved.class,
+                ()->timeline.flushNativeIfChanged(ds,null,same,advance,true));
+        assertEquals(1,moves.get());
+        assertEquals(uncertainContents,contents(root));
+    }
+
+    @Test public void verifiedUnpublishedEnospcKeepsOnlyTheExistingManualReadRetry() throws Exception {
+        Path root=temporary.newFolder().toPath(), journal=root.resolve("native"), selectors=root.resolve("timelines");
+        var timeline=timelines(selectors);
+        var history=branches(root.resolve("branches"));
+        var ds=dsBuild(DS_CANDIDATE);
+        var normal=saves(journal);
+        assertTrue(coldWithInventory(timeline,ds,normal,history,root).mayLoad());
+        timeline.flushNativeIfChanged(ds,null,normal,bytes(8192,1));
+        timeline.flushNativeIfChanged(ds,null,normal,bytes(8192,2));
+        var armed=new java.util.concurrent.atomic.AtomicBoolean();
+        var diskFull=new java.util.concurrent.atomic.AtomicBoolean();
+        var same=new GameSaveStore(journal.toFile(),ActiveTimelineStoreTest::syncSave,point->{
+            if (point==GameSaveStore.WritePoint.RECORD_PARTIAL_WRITE && diskFull.compareAndSet(true,false))
+                throw new IOException("ENOSPC");
+        },false,file->{
+            if(file.getName().equals(ROM+".0.sav") && armed.compareAndSet(true,false))
+                throw new IOException("synthetic initial read error");
+            return new java.io.FileInputStream(file);
+        });
+        byte[] advance=bytes(8192,3);
+        assertThrows(ActiveTimelineStore.SaveReadRefused.class,
+                ()->timeline.flushCanonicalNativeForWorker(ds,same,advance,()->armed.set(true)));
+        diskFull.set(true);
+        var before=contents(root);
+        var full=assertThrows(GameSaveStore.SaveFailure.class,()->timeline.flushNativeIfChanged(ds,null,same,advance,true));
+        assertTrue(full.isUnpublishedSpaceFailure());
+        assertTrue(timeline.needsManualSaveReadRetry(ds,same));
+        assertEquals(before,contents(root));
+        assertThrows(ActiveTimelineStore.SaveReadRefused.class,
+                ()->timeline.flushNativeIfChanged(ds,null,same,advance));
+        timeline.flushNativeIfChanged(ds,null,same,advance,true);
+        assertEquals(3,timeline.verifiedCanonical(ds,normal).generation);
+        assertEquals(before.get("native/"+ROM+".0.sav"),contents(root).get("native/"+ROM+".0.sav"));
+    }
 }

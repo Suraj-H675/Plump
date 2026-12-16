@@ -14,9 +14,11 @@ import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.FileSystemException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.Arrays;
@@ -42,7 +44,7 @@ public final class GameSaveStore {
     public interface DirectorySync { void sync(File directory) throws IOException; }
     public interface FailureInjector { void at(WritePoint point) throws IOException; }
 
-    public enum Status { AVAILABLE, KNOWN_MISSING, UNKNOWN, CORRUPT }
+    public enum Status { AVAILABLE, KNOWN_MISSING, UNKNOWN, CORRUPT, UNREADABLE }
     public enum WritePoint {
         RECORD_PARTIAL_WRITE,
         RECORD_FILE_SYNC,
@@ -58,6 +60,8 @@ public final class GameSaveStore {
         INVALID_LENGTH,
         RECOVERY_REQUIRED,
         KNOWN_HISTORY_MISSING,
+        SLOT_UNREADABLE,
+        WRITE_BINDING_CHANGED,
         GENERATION_EXHAUSTED,
         INTERRUPTED,
         STORAGE_FULL,
@@ -84,6 +88,14 @@ public final class GameSaveStore {
             super(message, cause);
             this.reason = reason;
             this.unpublishedRecord = unpublishedRecord;
+        }
+
+        boolean isUnpublishedSlotReadFailure() {
+            return unpublishedRecord && reason == FailureReason.SLOT_UNREADABLE;
+        }
+
+        boolean isUnpublishedBindingChange() {
+            return unpublishedRecord && reason == FailureReason.WRITE_BINDING_CHANGED;
         }
 
         boolean isUnpublishedSpaceFailure() {
@@ -138,23 +150,28 @@ public final class GameSaveStore {
         }
     }
 
+    private record SlotRead(Record record, boolean present, IOException unreadable) {
+        private static final SlotRead ABSENT = new SlotRead(null, false, null);
+        private static final SlotRead INVALID = new SlotRead(null, true, null);
+    }
+
     private static final class Scan {
-        final File firstFile;
-        final File secondFile;
+        final SlotRead firstRead;
+        final SlotRead secondRead;
         final Record first;
         final Record second;
 
-        Scan(File firstFile, File secondFile, Record first, Record second) {
-            this.firstFile = firstFile;
-            this.secondFile = secondFile;
-            this.first = first;
-            this.second = second;
+        Scan(SlotRead first, SlotRead second) {
+            firstRead = first;
+            secondRead = second;
+            this.first = first.record;
+            this.second = second.record;
         }
 
-        boolean hasFiles() { return firstFile.exists() || secondFile.exists(); }
+        boolean hasFiles() { return firstRead.present || secondRead.present; }
+        IOException unreadable() { return firstRead.unreadable != null ? firstRead.unreadable : secondRead.unreadable; }
         boolean hasInvalidFile() {
-            return (firstFile.exists() && first == null) ||
-                    (secondFile.exists() && second == null);
+            return (firstRead.present && first == null) || (secondRead.present && second == null);
         }
         Record newest() throws SaveFailure {
             if (first == null) return second;
@@ -169,6 +186,8 @@ public final class GameSaveStore {
 
     private final File directory;
     private final DirectorySync directorySync;
+    interface SlotReader { java.io.InputStream open(File slot) throws IOException; }
+    private final SlotReader slotReader;
     private final FailureInjector failureInjector;
     private final ThreadLocal<FailureInjector> writeObserver = new ThreadLocal<>();
 
@@ -188,6 +207,13 @@ public final class GameSaveStore {
 
     private GameSaveStore(File directory, DirectorySync directorySync, FailureInjector failureInjector,
                           boolean create) throws IOException {
+        this(directory, directorySync, failureInjector, create,
+                slot -> Files.newInputStream(slot.toPath(), LinkOption.NOFOLLOW_LINKS));
+    }
+
+    GameSaveStore(File directory, DirectorySync directorySync, FailureInjector failureInjector,
+                  boolean create, SlotReader slotReader) throws IOException {
+        this.slotReader = slotReader;
         this.directory = directory;
         this.directorySync = directorySync;
         this.failureInjector = failureInjector;
@@ -317,30 +343,39 @@ public final class GameSaveStore {
     }
 
     private Scan scan(String gameId) {
-        File first = slot(gameId, 0);
-        File second = slot(gameId, 1);
-        return new Scan(first, second, readRecord(first, gameId, 0),
-                readRecord(second, gameId, 1));
+        return new Scan(readRecord(slot(gameId, 0), gameId, 0), readRecord(slot(gameId, 1), gameId, 1));
     }
 
-    private static Record readRecord(File file, String gameId, int index) {
-        if (!file.isFile() || file.length() > MAX_LENGTH + HEADER_LENGTH) return null;
-        try (DataInputStream stream = new DataInputStream(new BufferedInputStream(new java.io.FileInputStream(file)))) {
-            if (stream.readInt() != MAGIC || stream.readInt() != FORMAT) return null;
+    private SlotRead readRecord(File file, String gameId, int index) {
+        final BasicFileAttributes attributes;
+        try {
+            attributes = Files.readAttributes(file.toPath(), BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+        } catch (NoSuchFileException absent) {
+            return SlotRead.ABSENT;
+        } catch (IOException unavailable) {
+            return new SlotRead(null, true, unavailable);
+        }
+        long extent = attributes.size();
+        if (!attributes.isRegularFile() || extent < HEADER_LENGTH + 1 || extent > MAX_LENGTH + HEADER_LENGTH)
+            return SlotRead.INVALID;
+        try (DataInputStream stream = new DataInputStream(new BufferedInputStream(slotReader.open(file)))) {
+            if (stream.readInt() != MAGIC || stream.readInt() != FORMAT) return SlotRead.INVALID;
             long generation = stream.readLong();
             int length = stream.readInt();
-            if (generation <= 0 || length <= 0 || length > MAX_LENGTH) return null;
+            if (generation <= 0 || length <= 0 || length > MAX_LENGTH || HEADER_LENGTH + length != extent)
+                return SlotRead.INVALID;
             byte[] embeddedIdentity = new byte[32];
             stream.readFully(embeddedIdentity);
-            if (!MessageDigest.isEqual(embeddedIdentity, gameDigest(gameId))) return null;
+            if (!MessageDigest.isEqual(embeddedIdentity, gameDigest(gameId))) return SlotRead.INVALID;
             byte[] expected = new byte[32];
             stream.readFully(expected);
             byte[] payload = new byte[length];
             stream.readFully(payload);
-            if (stream.read() != -1 || !MessageDigest.isEqual(expected, sha256(payload))) return null;
-            return new Record(index, generation, payload);
-        } catch (IOException exception) {
-            return null; // Invalid/truncated generation; never copy it into emulator memory.
+            if (stream.read() != -1 || !MessageDigest.isEqual(expected, sha256(payload))) return SlotRead.INVALID;
+            return new SlotRead(new Record(index, generation, payload), true, null);
+        } catch (IOException unavailable) {
+            // An existing slot we could not read is not a verified bad slot or an empty destination.
+            return new SlotRead(null, true, unavailable);
         }
     }
 
@@ -376,6 +411,9 @@ public final class GameSaveStore {
     public synchronized Recovery load(String gameId) {
         validateGameId(gameId);
         Scan scan = scan(gameId);
+        if (scan.unreadable() != null)
+            return new Recovery(null, "An existing native-save generation could not be verified.",
+                    0, Status.UNREADABLE);
         Record selected;
         try {
             selected = scan.newest();
@@ -403,6 +441,15 @@ public final class GameSaveStore {
     }
 
     public synchronized void write(String gameId, byte[] bytes) throws IOException {
+        write(gameId, bytes, null, null);
+    }
+
+    synchronized void writeBound(String gameId, byte[] bytes, long generation, String digest) throws IOException {
+        if (generation < 0 || digest == null) throw new IllegalArgumentException("Expected save binding is missing");
+        write(gameId, bytes, generation, digest);
+    }
+
+    private void write(String gameId, byte[] bytes, Long expectedGeneration, String expectedDigest) throws IOException {
         validateGameId(gameId);
         if (hasUnsafePaths(gameId))
             throw new SaveFailure(FailureReason.RECOVERY_REQUIRED,
@@ -411,6 +458,10 @@ public final class GameSaveStore {
             throw new SaveFailure(FailureReason.INVALID_LENGTH, "Core returned invalid SRAM length");
 
         Scan scan = scan(gameId);
+        IOException unavailable = scan.unreadable();
+        if (unavailable != null)
+            throw new SaveFailure(FailureReason.SLOT_UNREADABLE,
+                    "An existing native save could not be read; neither copy was overwritten.", unavailable, true);
         Record newest = scan.newest();
         boolean receiptExists = historyReceipt(gameId).exists();
         boolean validReceipt = hasValidHistoryReceipt(gameId);
@@ -425,6 +476,10 @@ public final class GameSaveStore {
                     "The native-save history receipt is invalid; refusing to overwrite recovery evidence");
         }
         long previousGeneration = newest == null ? 0 : newest.generation;
+        if (expectedGeneration != null && (previousGeneration != expectedGeneration ||
+                !expectedDigest.equals(newest == null ? "-" : hex(sha256(newest.bytes)))))
+            throw new SaveFailure(FailureReason.WRITE_BINDING_CHANGED,
+                    "Existing cartridge save changed before publication; neither copy was overwritten", null, true);
         if (previousGeneration == Long.MAX_VALUE)
             throw new SaveFailure(FailureReason.GENERATION_EXHAUSTED, "Save generation number exhausted");
 

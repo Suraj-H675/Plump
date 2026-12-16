@@ -447,4 +447,51 @@ public class GameSaveStoreTest {
         assertArrayEquals(data(1), store.load(A).bytes);
         assertArrayEquals(data(2), store.load(B).bytes);
     }
+
+    @Test public void transientReadDoesNotReplaceAnUnreadableExistingSlot() throws Exception {
+        File dir = root.newFolder();
+        GameSaveStore normal = new GameSaveStore(dir, ignored -> {});
+        normal.write(A, data(1));
+        normal.write(A, data(2));
+        assertEquals(2, normal.load(A).generation);
+        byte[] slot0 = Files.readAllBytes(slot(dir, 0).toPath());
+        byte[] slot1 = Files.readAllBytes(slot(dir, 1).toPath());
+        byte[] receipt = Files.readAllBytes(dir.toPath().resolve(A + ".history"));
+        AtomicInteger readFaults = new AtomicInteger(), moves = new AtomicInteger();
+        GameSaveStore failedRead = new GameSaveStore(dir, ignored -> {}, point -> {
+            if (point == GameSaveStore.WritePoint.BEFORE_RECORD_MOVE) moves.incrementAndGet();
+        }, false, file -> {
+            if (file.equals(slot(dir, 0)) && readFaults.getAndIncrement() == 0)
+                throw new IOException("inert selected-slot read unavailable");
+            return new java.io.FileInputStream(file);
+        });
+        boolean wrote = true;
+        try { failedRead.write(A, data(3)); }
+        catch (IOException expected) { wrote = false; }
+        assertEquals(1, readFaults.get());
+        assertEquals("unreadable is not disposable", 0, moves.get());
+        assertFalse("write must return a storage refusal", wrote);
+        assertArrayEquals(slot0, Files.readAllBytes(slot(dir, 0).toPath()));
+        assertArrayEquals(slot1, Files.readAllBytes(slot(dir, 1).toPath()));
+        assertArrayEquals(receipt, Files.readAllBytes(dir.toPath().resolve(A + ".history")));
+    }
+
+    @Test public void unreadableSlotIsNotChecksumCorruptionOrAUsableFallback() throws Exception {
+        File dir=root.newFolder();
+        GameSaveStore normal=new GameSaveStore(dir,ignored->{});
+        normal.write(A,data(1));
+        normal.write(A,data(2));
+        var unreadable=new GameSaveStore(dir,ignored->{},ignored->{},false,file->{
+            if(file.equals(slot(dir,0))) throw new IOException("inert slot read error");
+            return new java.io.FileInputStream(file);
+        });
+        assertEquals(GameSaveStore.Status.UNREADABLE,unreadable.load(A).status);
+        assertNull(unreadable.load(A).bytes);
+        assertTrue(writeExpectingFailure(unreadable,data(3)).isUnpublishedSlotReadFailure());
+        corrupt(slot(dir,0));
+        var strictCorrupt=normal.load(A);
+        assertEquals(GameSaveStore.Status.AVAILABLE, strictCorrupt.status);
+        assertArrayEquals(data(1),strictCorrupt.bytes);
+        assertNotNull(strictCorrupt.warning);
+    }
 }

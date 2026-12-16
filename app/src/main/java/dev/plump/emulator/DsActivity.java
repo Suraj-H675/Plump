@@ -586,8 +586,8 @@ public final class DsActivity extends Activity {
                     return true;
                 }
                 @Override public boolean stopAndSave() { return DsActivity.this.stopAndSave(); }
-                @Override public EmulatorSessionOwner.StopResult stopAndSaveResult() {
-                    return DsActivity.this.stopAndSaveResult();
+                @Override public EmulatorSessionOwner.StopResult stopAndSaveResult(boolean explicitRetry) {
+                    return DsActivity.this.stopAndSaveResult(explicitRetry);
                 }
                 @Override public EmulatorSessionOwner.StopResult finalizeStorageBeforeUnload() {
                     if (!BuildConfig.E4_SLICE) return EmulatorSessionOwner.StopResult.legacy(true);
@@ -2188,9 +2188,10 @@ public final class DsActivity extends Activity {
             userPaused = true;
             long pauseStart=SystemClock.elapsedRealtimeNanos();
             final EmulatorSessionOwner.HostToken pauseHost = hostToken;
-            EmulatorSessionOwner.PauseDetails details = ordinary ? sessionOwner.pauseWithDetails(pauseHost, "pause") : null;
+            EmulatorSessionOwner.PauseDetails details = ordinary ? sessionOwner.pauseFromButton(pauseHost) : null;
             boolean saved = details != null ? details.saved() : sessionOwner.pause(pauseHost);
-            pauseButton.setText(ordinary && !saved ? R.string.pause_retry : R.string.pause_resume);
+            pauseButton.setText(ordinary && !saved && sessionOwner.needsPauseRetry(pauseHost) ?
+                    R.string.pause_retry : R.string.pause_resume);
             if(BuildConfig.E4M_RUNTIME) E4JourneyEvidence.record(this,"E4P_PAUSE success="+saved+" frames="+frames+" ms="+((SystemClock.elapsedRealtimeNanos()-pauseStart)/1000000));
             if (BuildConfig.E4_SLICE && (!BuildConfig.E4L_GENERAL || e4Active!=null))
                 e4Update(new E4JourneyStatus(saved ? E4JourneyStatus.State.PAUSED_UNSAVED :
@@ -2229,6 +2230,8 @@ public final class DsActivity extends Activity {
         switch (warning) {
             case AUTOSAVE_UNRESOLVED -> message("DS autosave is unresolved. Switching games and resume are blocked.");
             case SAVE_MEMORY_UNAVAILABLE -> message("Not enough memory to verify the DS save. The game is still held.");
+            case SAVE_READ_UNAVAILABLE -> message("Save not written. Plump could not verify the existing save.");
+            case SAVE_PUBLICATION_UNCERTAIN -> message("Save completion could not be verified. The game is held for recovery.");
         }
     }
 
@@ -2315,14 +2318,22 @@ public final class DsActivity extends Activity {
                     if ("production".equals(BuildConfig.FLAVOR) && activeBranch == null &&
                             activeSaveStore == saveStore) {
                         final EmulatorSessionOwner.HostToken saveHost = hostToken;
-                        submitted = periodicSave.capture(activeIdentity, gameId, saveStore, timelineStore, () -> {
-                            if (sessionOwner.noteSaveFailure(saveHost, token))
+                        final var saveIdentity = activeIdentity;
+                        final var saveJournal = saveStore;
+                        final var saveTimeline = timelineStore;
+                        submitted = periodicSave.capture(saveIdentity, gameId, saveJournal, saveTimeline, () -> {
+                            boolean manualReadRetry=saveTimeline!=null && saveTimeline.needsManualSaveReadRetry(saveIdentity,saveJournal);
+                            if (sessionOwner.noteSaveFailure(saveHost, token, manualReadRetry))
                                 runOnUiThread(() -> {
                                     if (!e4Destroyed && periodicSave.needsAttention() &&
-                                            sessionOwner.takeSaveFailureNotice(saveHost, token))
+                                            sessionOwner.takeSaveFailureNotice(saveHost, token)) {
+                                        if (manualReadRetry && hostToken==saveHost && pauseButton!=null)
+                                            pauseButton.setText(R.string.pause_retry);
                                         message(periodicSave.publicationUncertain() ?
-                                                "Save completion unknown. Switching games is blocked." :
+                                                "Save completion unknown. Switching games is blocked." : manualReadRetry ?
+                                                "Autosave was not written. Tap Retry after storage is available." :
                                                 "Autosave was not verified. Pause to retry with current progress.");
+                                    }
                                 });
                         });
                     } else save(false, token);
@@ -2515,9 +2526,9 @@ public final class DsActivity extends Activity {
         }));
     }
 
-    private boolean stopAndSave() { return stopAndSaveResult().permitsRetirement(); }
+    private boolean stopAndSave() { return stopAndSaveResult(false).permitsRetirement(); }
 
-    private EmulatorSessionOwner.StopResult stopAndSaveResult() {
+    private EmulatorSessionOwner.StopResult stopAndSaveResult(boolean explicitRetry) {
         running.set(false);
         frameCheckpointMailbox.cancelPending();
         nextCaptureGapFrame=0;
@@ -2536,12 +2547,12 @@ public final class DsActivity extends Activity {
         emulatorThread = audioThread = null;
         if (!periodicSave.drain()) return EmulatorSessionOwner.StopResult.AUTOSAVE_UNRESOLVED;
         if (coreReady) NativeDs.clearAudio();
-        final boolean saved;
-        try { saved = save(true, 0); }
-        catch (OutOfMemoryError unavailable) {
+        try {
+            return "production".equals(BuildConfig.FLAVOR) ?
+                    saveCartridgeResult(true, 0, explicitRetry) : EmulatorSessionOwner.StopResult.legacy(save(true, 0));
+        } catch (OutOfMemoryError unavailable) {
             return EmulatorSessionOwner.StopResult.SAVE_MEMORY_UNAVAILABLE;
         }
-        return EmulatorSessionOwner.StopResult.legacy(saved);
     }
 
     private boolean save(boolean report, long callbackRun) {
@@ -2571,20 +2582,25 @@ public final class DsActivity extends Activity {
     }
 
     private boolean saveCartridge(boolean report,long callbackRun) {
+        return saveCartridgeResult(report,callbackRun,false).permitsRetirement();
+    }
+
+    private EmulatorSessionOwner.StopResult saveCartridgeResult(boolean report,long callbackRun,boolean explicitRetry) {
         GameSaveStore destination = activeSaveStore == null ? saveStore : activeSaveStore;
-        if (!loaded || frames == 0 || gameId == null || destination == null) return true;
+        if (!loaded || frames == 0 || gameId == null || destination == null) return EmulatorSessionOwner.StopResult.legacy(true);
         String branchId = activeBranch == null ? null : activeBranch.id;
         boolean writeAttempted = false;
         try {
             if (activeIdentity == null || timelineStore == null)
                 throw new IOException("Active timeline identity is unavailable; cartridge save blocked");
+            timelineStore.checkSaveAdmission(activeIdentity,destination,explicitRetry);
             long verifyStart=System.nanoTime();
             int size = NativeDs.saveSize();
             if (size == 0) {
                 // Zero can also mean the core's SRAM is unavailable. It may
                 // skip capture only if the verified timeline has no native save.
                 timelineStore.assertNoNativeSave(activeIdentity, branchId, destination);
-                return true;
+                return EmulatorSessionOwner.StopResult.legacy(true);
             }
             if (size < 0 || size > 1024 * 1024)
                 throw new IOException("Unsupported DS SRAM size " + size + "; existing progress not flushed");
@@ -2598,6 +2614,10 @@ public final class DsActivity extends Activity {
             if (data == null || data.length != size)
                 throw new IOException("DS cartridge SRAM returned no complete snapshot");
             long extractEnd = System.nanoTime();
+            if ("production".equals(BuildConfig.FLAVOR)) {
+                timelineStore.flushNativeIfChanged(activeIdentity,branchId,destination,data,explicitRetry);
+                return EmulatorSessionOwner.StopResult.legacy(true);
+            }
             // This verifies the committed owner before either reusing or writing the journal.
             // Do not let an idle flush replace the last different, older generation.
             boolean unchanged = timelineStore.matchesVerifiedNative(activeIdentity, branchId, destination, data);
@@ -2607,7 +2627,7 @@ public final class DsActivity extends Activity {
             if (unchanged) {
                 if (BuildConfig.E4M_RUNTIME) E4JourneyEvidence.record(this,"E4M_CARTRIDGE_UNCHANGED rom="+gameId+" sha256="+ActiveTimelineStore.sha256(data)+
                         " branch="+(branchId==null?"canonical":branchId)+" ms="+(android.os.SystemClock.elapsedRealtime()-saveStart));
-                return true;
+                return EmulatorSessionOwner.StopResult.legacy(true);
             }
             writeAttempted = true;
             long journalStart=System.nanoTime();
@@ -2627,17 +2647,22 @@ public final class DsActivity extends Activity {
                         " generation="+pointer.nativeGeneration+" sha256="+pointer.nativeSha256+
                         (BuildConfig.E4M_RUNTIME?" branch="+(branchId==null?"canonical":branchId):"")+
                         (BuildConfig.E4M_RUNTIME?" ms="+(android.os.SystemClock.elapsedRealtime()-saveStart):""));
-            return true;
+            return EmulatorSessionOwner.StopResult.legacy(true);
         } catch (IOException failure) {
             if (writeAttempted && activeIdentity != null && timelineStore != null)
                 timelineStore.recordNativeFlushFailure(activeIdentity, branchId, destination, failure);
-            boolean admitted = callbackRun != 0 && sessionOwner.noteSaveFailure(hostToken, callbackRun);
-            if (report) message("DS cartridge SRAM NOT saved: " + failure.getMessage());
+            boolean manualReadRetry=failure instanceof ActiveTimelineStore.SaveReadRefused;
+            boolean uncertain=failure instanceof ActiveTimelineStore.SavePublicationUnresolved;
+            boolean admitted = callbackRun != 0 && sessionOwner.noteSaveFailure(hostToken, callbackRun, manualReadRetry);
+            if (report) message(manualReadRetry || uncertain ? failure.getMessage() :
+                    "DS cartridge SRAM NOT saved: " + failure.getMessage());
             else if (admitted) runOnUiThread(() -> {
                 if (sessionOwner.takeSaveFailureNotice(hostToken, callbackRun))
                     message("DS periodic cartridge save failed: " + failure.getMessage());
             });
-            return false;
+            if (uncertain) return EmulatorSessionOwner.StopResult.SAVE_PUBLICATION_UNCERTAIN;
+            if (manualReadRetry) return EmulatorSessionOwner.StopResult.SAVE_READ_UNAVAILABLE;
+            return EmulatorSessionOwner.StopResult.legacy(false);
         }
     }
 

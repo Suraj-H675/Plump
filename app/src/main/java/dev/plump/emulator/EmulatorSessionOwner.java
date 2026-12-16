@@ -16,6 +16,7 @@ final class EmulatorSessionOwner {
             boolean stopped = stopAndSave();
             return StopResult.legacy(stopped);
         }
+        default StopResult stopAndSaveResult(boolean explicitRetry) { return stopAndSaveResult(); }
         /**
          * Called only after frame/audio quiescence, immediately before native
          * unload. An experimental DLDI host closes and commits its disk here,
@@ -75,13 +76,17 @@ final class EmulatorSessionOwner {
 
     }
 
-    enum StopWarning { AUTOSAVE_UNRESOLVED, SAVE_MEMORY_UNAVAILABLE }
+    enum StopWarning { AUTOSAVE_UNRESOLVED, SAVE_MEMORY_UNAVAILABLE, SAVE_READ_UNAVAILABLE, SAVE_PUBLICATION_UNCERTAIN }
 
     static final class StopResult {
         static final StopResult AUTOSAVE_UNRESOLVED =
                 new StopResult(null, false, false, StopWarning.AUTOSAVE_UNRESOLVED);
         static final StopResult SAVE_MEMORY_UNAVAILABLE =
                 new StopResult(null, false, false, StopWarning.SAVE_MEMORY_UNAVAILABLE);
+        static final StopResult SAVE_READ_UNAVAILABLE =
+                new StopResult(null, false, false, StopWarning.SAVE_READ_UNAVAILABLE);
+        static final StopResult SAVE_PUBLICATION_UNCERTAIN =
+                new StopResult(null, false, false, StopWarning.SAVE_PUBLICATION_UNCERTAIN);
 
         final VirtualSdGenerationStore.Outcome outcome;
         final boolean quiesced;
@@ -247,6 +252,8 @@ final class EmulatorSessionOwner {
         StopResult finalizationResult;
         boolean gameUnloaded;
         boolean pauseUnresolved;
+        boolean manualReadRetry;
+        boolean savePublicationUncertain;
         boolean pausedReceiptUnresolved;
         FailureNotice pendingFailureNotice;
 
@@ -675,7 +682,8 @@ final class EmulatorSessionOwner {
     /** UI hint only. A retry must still pass the entire pause transaction. */
     synchronized boolean needsPauseRetry(HostToken token) {
         Session current = sessionFor(token);
-        return current != null && (current.phase == Phase.RECOVERY_REQUIRED && current.pauseUnresolved ||
+        return current != null && (current.phase == Phase.RECOVERY_REQUIRED && !current.savePublicationUncertain &&
+                (current.pauseUnresolved || current.manualReadRetry) ||
                 current.phase == Phase.PAUSED && current.pausedReceiptUnresolved);
     }
 
@@ -706,7 +714,18 @@ final class EmulatorSessionOwner {
         return pauseInternal(token, reason, captureAuto, null);
     }
 
+    PauseDetails pauseFromButton(HostToken token) {
+        PauseDetails details=new PauseDetails(token);
+        details.saved=pauseInternal(token,"pause",true,details,true);
+        return details;
+    }
+
     private boolean pauseInternal(HostToken token, String reason, boolean captureAuto, PauseDetails details) {
+        return pauseInternal(token,reason,captureAuto,details,false);
+    }
+
+    private boolean pauseInternal(HostToken token, String reason, boolean captureAuto, PauseDetails details,
+                                  boolean fromButton) {
         transitions.lock();
         try {
             HostEntry entry = currentHost(token);
@@ -715,9 +734,12 @@ final class EmulatorSessionOwner {
             if (entry.failedLoadCleanup || entry.failedShutdown) return false;
             if (session == null) return true;
             final boolean receiptOnly;
+            final boolean explicitRetry;
             synchronized (this) {
                 if (session.finalizationResult!=null) return true;
                 receiptOnly = session.phase == Phase.PAUSED;
+                explicitRetry = fromButton && session.phase == Phase.RECOVERY_REQUIRED &&
+                        !session.savePublicationUncertain && (session.pauseUnresolved || session.manualReadRetry);
                 if (receiptOnly) {
                     if (!session.pausedReceiptUnresolved) return true;
                 } else {
@@ -733,7 +755,7 @@ final class EmulatorSessionOwner {
                 try { return publish(session, SessionReceiptStore.State.PAUSED); }
                 catch (IOException failure) { return false; }
             }
-            StopResult stopped = stopSession(entry, session);
+            StopResult stopped = stopSession(entry, session, explicitRetry);
             if (stopped == null || !stopped.permitsRetirement() ||
                     (stopped.outcome != null &&
                             stopped.outcome != VirtualSdGenerationStore.Outcome.COMMITTED)) {
@@ -869,14 +891,18 @@ final class EmulatorSessionOwner {
     }
 
     boolean noteSaveFailure(HostToken token, long runToken) {
-        return noteRunFailure(token, runToken, FailureNotice.SAVE);
+        return noteSaveFailure(token,runToken,false);
+    }
+
+    boolean noteSaveFailure(HostToken token, long runToken, boolean manualReadRetry) {
+        return noteRunFailure(token, runToken, FailureNotice.SAVE, manualReadRetry);
     }
 
     boolean noteAudioFailure(HostToken token, long runToken) {
-        return noteRunFailure(token, runToken, FailureNotice.AUDIO);
+        return noteRunFailure(token, runToken, FailureNotice.AUDIO, false);
     }
 
-    private boolean noteRunFailure(HostToken token, long runToken, FailureNotice kind) {
+    private boolean noteRunFailure(HostToken token, long runToken, FailureNotice kind, boolean manualReadRetry) {
         synchronized (this) {
             HostEntry host = token == null ? null : hosts.get(token.console);
             Session session = token == null ? null : sessions.get(token.console);
@@ -884,6 +910,7 @@ final class EmulatorSessionOwner {
                     session.phase != Phase.RUNNING || session.runToken != runToken) return false;
             session.transitionTo(Phase.RECOVERY_REQUIRED);
             session.pendingFailureNotice = kind;
+            if (manualReadRetry) session.manualReadRetry = true;
             exclusiveConsole = token.console;
             return true;
         }
@@ -1464,18 +1491,32 @@ final class EmulatorSessionOwner {
     }
 
     private StopResult stopSession(HostEntry entry, Session session) {
+        return stopSession(entry,session,false);
+    }
+
+    private StopResult stopSession(HostEntry entry, Session session, boolean explicitRetry) {
         synchronized (this) {
             if (session.stopResult != null &&
                     (session.stopResult.terminal || session.finalizationResult!=null)) return session.stopResult;
         }
         StopResult result;
-        try { result = entry.host.stopAndSaveResult(); }
+        try { result = entry.host.stopAndSaveResult(explicitRetry); }
         catch (RuntimeException failure) {
             result = StopResult.legacy(false);
         }
         if (result == null)
             result = new StopResult(VirtualSdGenerationStore.Outcome.RECOVERY_REQUIRED, false, true);
-        synchronized (this) { session.stopResult = result; }
+        synchronized (this) {
+            session.stopResult = result;
+            if (result.warning == StopWarning.SAVE_PUBLICATION_UNCERTAIN) {
+                session.manualReadRetry = false;
+                session.savePublicationUncertain = true;
+            } else if (result.warning == StopWarning.SAVE_READ_UNAVAILABLE) session.manualReadRetry = true;
+            else if (result.permitsRetirement()) {
+                session.manualReadRetry = false;
+                session.savePublicationUncertain = false;
+            }
+        }
         return result;
     }
 

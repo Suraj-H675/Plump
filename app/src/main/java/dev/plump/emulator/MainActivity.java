@@ -208,7 +208,10 @@ public final class MainActivity extends Activity {
                     nativeReady = coreInitialized = true;
                     return true;
                 }
-                @Override public boolean stopAndSave() { return stopLoopsAndSave(); }
+                @Override public boolean stopAndSave() { return stopLoopsAndSave(false).permitsRetirement(); }
+                @Override public EmulatorSessionOwner.StopResult stopAndSaveResult(boolean explicitRetry) {
+                    return stopLoopsAndSave(explicitRetry);
+                }
                 @Override public boolean startLoops(long token) { return startOwnedLoops(token); }
                 @Override public CheckpointStore checkpointStore() { return checkpointStore; }
                 @Override public HistoricalBranchStore historicalBranchStore() { return branchStore; }
@@ -532,10 +535,19 @@ public final class MainActivity extends Activity {
         if (!gameLoaded) { message("Choose a Game Boy-family ROM first"); return; }
         if (!userPaused || sessionOwner.needsPauseRetry(hostToken)) {
             userPaused = true;
-            boolean paused = sessionOwner.pause(hostToken);
-            pauseButton.setText(paused ? R.string.pause_resume : R.string.pause_retry);
+            var details = sessionOwner.pauseFromButton(hostToken);
+            boolean paused=details.saved();
+            pauseButton.setText(!paused && sessionOwner.needsPauseRetry(hostToken) ?
+                    R.string.pause_retry : R.string.pause_resume);
             if (paused) message("Paused — cartridge save and session receipt flushed");
-            else message("Pause is unresolved — save or receipt failed; switching and resume are blocked");
+            else {
+                var warning=sessionOwner.takePauseWarning(details);
+                if (warning==EmulatorSessionOwner.StopWarning.SAVE_READ_UNAVAILABLE)
+                    message("Save not written. Plump could not verify the existing save.");
+                else if (warning==EmulatorSessionOwner.StopWarning.SAVE_PUBLICATION_UNCERTAIN)
+                    message("Save completion could not be verified. The game is held for recovery.");
+                else message("Pause is unresolved — save or receipt failed; switching and resume are blocked");
+            }
         } else {
             if (!activityResumed) return;
             userPaused = false;
@@ -576,7 +588,7 @@ public final class MainActivity extends Activity {
                     });
                 }
                 if (now - lastSave >= 30000) {
-                    flushNativeSave(false, token);
+                    flushNativeSave(false, token, false);
                     lastSave = now;
                 }
                 next += period;
@@ -650,7 +662,7 @@ public final class MainActivity extends Activity {
         }
     }
 
-    private boolean stopLoopsAndSave() {
+    private EmulatorSessionOwner.StopResult stopLoopsAndSave(boolean explicitRetry) {
         running.set(false);
         if (controls != null && nativeReady) controls.releaseAll();
         if (nativeReady) NativeCore.setButtons(0);
@@ -658,20 +670,21 @@ public final class MainActivity extends Activity {
         boolean audioStopped = GameplayThreads.joinAudio(audioThread);
         if (!coreStopped || !audioStopped) {
             message("Core or audio still stopping — no save was attempted");
-            return false;
+            return EmulatorSessionOwner.StopResult.legacy(false);
         }
         coreThread = audioThread = null;
         if (coreInitialized) NativeCore.discardAudio();
-        return flushNativeSave(true, 0);
+        return flushNativeSave(true, 0, explicitRetry);
     }
 
-    private boolean flushNativeSave(boolean reportFailure, long callbackRun) {
+    private EmulatorSessionOwner.StopResult flushNativeSave(boolean reportFailure, long callbackRun, boolean explicitRetry) {
         GameSaveStore destination = activeSaveStore == null ? saveStore : activeSaveStore;
-        if (!gameLoaded || framesRun == 0 || destination == null || gameId == null) return true;
+        if (!gameLoaded || framesRun == 0 || destination == null || gameId == null) return EmulatorSessionOwner.StopResult.legacy(true);
         try {
             if (activeIdentity == null || !gameId.equals(activeIdentity.romSha256) || timelineStore == null)
                 throw new IOException("Active timeline identity is unavailable; native write blocked");
             String branchId = activeBranch == null ? null : activeBranch.id;
+            timelineStore.checkSaveAdmission(activeIdentity,destination,explicitRetry);
             byte[] data;
             try {
                 data = NativeCore.snapshotSaveRam();
@@ -680,22 +693,33 @@ public final class MainActivity extends Activity {
                 throw new IOException("Insufficient memory for a complete cartridge SRAM snapshot");
             }
             if (data == null) {
+                if (timelineStore.needsManualSaveReadRetry(activeIdentity,destination))
+                    throw new ActiveTimelineStore.SaveReadRefused();
                 if (branchId == null && NativeCore.hasNoBattery()) {
                     GameSaveStore.Recovery verified = timelineStore.verifiedCanonical(activeIdentity, destination);
-                    if (verified.generation == 0 && verified.bytes == null) return true;
+                    if (verified.generation == 0 && verified.bytes == null) return EmulatorSessionOwner.StopResult.legacy(true);
                 }
                 throw new IOException("Native cartridge save is unavailable");
             }
-            timelineStore.flushNativeIfChanged(activeIdentity, branchId, destination, data);
-            return true;
+            timelineStore.flushNativeIfChanged(activeIdentity, branchId, destination, data, explicitRetry);
+            return EmulatorSessionOwner.StopResult.legacy(true);
         } catch (IOException exception) {
-            boolean admitted = callbackRun != 0 && sessionOwner.noteSaveFailure(hostToken, callbackRun);
-            if (reportFailure) message("Native save NOT written: " + exception.getMessage());
+            boolean manualReadRetry=exception instanceof ActiveTimelineStore.SaveReadRefused;
+            boolean uncertain=exception instanceof ActiveTimelineStore.SavePublicationUnresolved;
+            var owner=hostToken;
+            boolean admitted = callbackRun != 0 && sessionOwner.noteSaveFailure(owner, callbackRun, manualReadRetry);
+            if (reportFailure) message(manualReadRetry || uncertain ? exception.getMessage() :
+                    "Native save NOT written: " + exception.getMessage());
             else if (admitted) runOnUiThread(() -> {
-                if (sessionOwner.takeSaveFailureNotice(hostToken, callbackRun))
+                if (sessionOwner.takeSaveFailureNotice(owner, callbackRun)) {
+                    if (manualReadRetry && hostToken==owner && pauseButton!=null)
+                        pauseButton.setText(R.string.pause_retry);
                     message("Periodic native save failed: " + exception.getMessage());
+                }
             });
-            return false;
+            if (uncertain) return EmulatorSessionOwner.StopResult.SAVE_PUBLICATION_UNCERTAIN;
+            if (manualReadRetry) return EmulatorSessionOwner.StopResult.SAVE_READ_UNAVAILABLE;
+            return EmulatorSessionOwner.StopResult.legacy(false);
         }
     }
 

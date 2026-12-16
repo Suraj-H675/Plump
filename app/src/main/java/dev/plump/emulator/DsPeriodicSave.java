@@ -56,6 +56,9 @@ final class DsPeriodicSave {
                             throw new IOException("DS save readback failed");
                     }
                     verified = !unpublishedRetry;
+                } catch (ActiveTimelineStore.SaveReadRefused unavailable) {
+                    // No record was attempted; the timeline holds the exact binding for the manual retry.
+                    unpublishedRetry = true;
                 } catch (IOException | RuntimeException | OutOfMemoryError failure) {
                     // Preserve the exact recovery boundary in the finally block.
                 } finally {
