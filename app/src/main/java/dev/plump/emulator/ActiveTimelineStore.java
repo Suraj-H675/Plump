@@ -1068,7 +1068,7 @@ final class ActiveTimelineStore {
             writeNext(committed);
             verifyWritten(committed);
             hit(FaultPoint.AFTER_COMMIT);
-            Read result = read(prepared.identity);
+            Read result = readRaw(prepared.identity);
             if (result.failure != null || result.latest == null || result.latest.state != State.COMMITTED ||
                     !sameSelection(result.latest, committed))
                 throw new IOException("Committed active timeline pointer failed readback validation");
