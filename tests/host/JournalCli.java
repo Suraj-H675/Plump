@@ -2,7 +2,6 @@ package dev.plump.emulator;
 import java.nio.file.*;
 import java.nio.channels.FileChannel;
 import java.io.File;
-import java.security.MessageDigest;
 public final class JournalCli {
  public static void main(String[] a) throws Exception {
    if(a.length!=4) throw new IllegalArgumentException("write|read directory sha input_or_output");
