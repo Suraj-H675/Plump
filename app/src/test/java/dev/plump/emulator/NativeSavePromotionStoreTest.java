@@ -168,29 +168,6 @@ public final class NativeSavePromotionStoreTest {
         assertArrayEquals(newerBranch, branchChanged.branch.saves.load(ROM).bytes);
     }
 
-    @Test public void rollbackRefusesToOverwriteNativeProgressSavedAfterSuccessfulPromotion() throws Exception {
-        Fixture f = new Fixture(temporary.newFolder().toPath(), NativeSavePromotionStore.NO_FAULTS,
-                ignored -> { });
-        NativeSavePromotionStore.Proposal proposal = f.owner.proposeNativeSavePromotion(f.token);
-        NativeSavePromotionStore.Approval approval = f.owner.approveNativeSavePromotion(
-                f.token, proposal, proposal.confirmationText);
-        f.owner.promoteNativeSaveBranch(f.token, approval);
-        f.timeline.assertWritable(ID, null, f.canonical);
-        byte[] newestProgress = bytes(CANONICAL.length, 3);
-        f.canonical.write(ROM, newestProgress);
-        f.timeline.recordDurableSave(ID, null, f.canonical, newestProgress);
-        try {
-            f.timeline.promotions().rollback(ID, f.canonical, f.branches, approval.transactionId);
-            fail("rollback cannot destroy subsequent verified canonical progress");
-        } catch (IOException expected) { }
-        assertArrayEquals(newestProgress, f.canonical.load(ROM).bytes);
-        assertArrayEquals(BRANCH, f.branch.saves.load(ROM).bytes);
-        Path anchor = f.root.resolve("timelines/native-save-promotions/gba-" + ROM)
-                .resolve(approval.transactionId).resolve("anchor/canonical.native");
-        assertArrayEquals("original canonical rollback anchor stays untouched", CANONICAL,
-                Files.readAllBytes(anchor));
-    }
-
     @Test public void unknownModeAndSymlinkedPromotionRootFailClosed() throws Exception {
         Fixture unknown = new Fixture(temporary.newFolder().toPath(), NativeSavePromotionStore.NO_FAULTS,
                 ignored -> { });

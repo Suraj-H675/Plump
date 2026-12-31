@@ -7,18 +7,11 @@ import static org.junit.Assert.*;
 /** E4A device-cap admission must not count its newly created inode twice. */
 public final class E4SdImageBudgetTest {
     @Test public void capIncludesExistingGenerationsQuarantineAndSeed() {
+        // The newly created inode counts once: 9 existing + 1 new, or 10 already present.
         assertTrue(E4SdBridge.permitsImageCount(9, true));
         assertTrue(E4SdBridge.permitsImageCount(10, false));
         assertFalse(E4SdBridge.permitsImageCount(10, true));
         assertFalse(E4SdBridge.permitsImageCount(11, false));
-    }
-
-    @Test public void newEmptyInodeCountsExactlyOnceAcrossAdmissionAndAllocation() {
-        int alreadyPresent = 9;
-        assertTrue(E4SdBridge.permitsImageCount(alreadyPresent, true));
-        int openedByCreateNew = alreadyPresent + 1;
-        assertTrue(E4SdBridge.permitsImageCount(openedByCreateNew, false));
-        assertFalse(E4SdBridge.permitsImageCount(openedByCreateNew, true));
     }
 
     @Test public void negativeImageCountsAreNotPermitted() {
