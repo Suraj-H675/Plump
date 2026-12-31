@@ -276,7 +276,6 @@ bool symbol(Function& output, const char* name) {
     output = reinterpret_cast<Function>(dlsym(api.handle, name));
     return output != nullptr;
 }
-[[maybe_unused]] jstring problem(JNIEnv* env, const std::string& message) { return env->ExceptionCheck()?nullptr:env->NewStringUTF(message.c_str()); }
 jstring problem(JNIEnv* env,const char* message) { return env->ExceptionCheck()?nullptr:env->NewStringUTF(message); }
 void unload() {
     if (loaded) api.unload();

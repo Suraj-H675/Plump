@@ -1651,10 +1651,6 @@ final class VirtualSdGenerationStore {
             throw new IOException("Invalid virtual-SD parent generation reference");
     }
 
-    private static void copyAndForce(Path source, Path destination) throws IOException {
-        copyAndForce(source, destination, NO_CANCELLATION, NO_ALLOCATION);
-    }
-
     static void copyAndForce(Path source, Path destination,
                                      TransactionControl control, ImageAllocation allocation) throws IOException {
         requireRegularFile(source);

@@ -784,20 +784,6 @@ public final class E3TestActivity extends Activity {
         }
     }
 
-    private static String sha256(Path path) throws IOException {
-        try (InputStream input = new FileInputStream(path.toFile())) {
-            MessageDigest digest = MessageDigest.getInstance("SHA-256");
-            byte[] buffer = new byte[65536];
-            for (int n; (n = input.read(buffer)) != -1;) digest.update(buffer, 0, n);
-            StringBuilder hex = new StringBuilder(64);
-            for (byte b : digest.digest())
-                hex.append(String.format(java.util.Locale.ROOT, "%02x", b & 255));
-            return hex.toString();
-        } catch (java.security.NoSuchAlgorithmException impossible) {
-            throw new IOException("SHA-256 unavailable", impossible);
-        }
-    }
-
     private static String sha256(Path path, E3DiagnosticRunCoordinator.RunControl control)
             throws IOException {
         try (InputStream input = new FileInputStream(path.toFile())) {
