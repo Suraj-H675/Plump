@@ -15,7 +15,7 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  build-and-test:
+  android-build:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     env:
@@ -92,15 +92,7 @@ jobs:
           python3 -B scripts/test-p4-c-packaged-core-identity.py --negative-test --check-save-library-reopen "${expected[@]}"
           python3 -m unittest discover -s tests/host -p 'test_*.py'
 
-      - name: Run original Game Boy and Color fixtures on the pinned Linux core
-        shell: bash
-        run: ./scripts/test-mgba-handheld-route.sh
-
-      - name: Verify DS family handling before native game replacement
-        shell: bash
-        run: ./scripts/test-ds-cartridge-family.sh
-
-      - name: Save public Gradle dependencies after all checks pass
+      - name: Save public Gradle dependencies after Android build checks pass
         continue-on-error: true
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.gradle-modules.outputs.cache-primary-key != '' && steps.gradle-modules.outputs.cache-hit != 'true'
         uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
@@ -109,3 +101,68 @@ jobs:
             ${{ env.GRADLE_USER_HOME }}/caches/modules-2/files-2.1
             ${{ env.GRADLE_USER_HOME }}/caches/modules-2/metadata-2.107
           key: ${{ steps.gradle-modules.outputs.cache-primary-key }}
+
+  host-behavior:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      GIT_TERMINAL_PROMPT: '0'
+    steps:
+      - name: Check out the exact source
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+
+      - name: Select JDK 17 and pinned host CMake
+        shell: bash
+        run: |
+          set -euo pipefail
+          : "${JAVA_HOME_17_X64:?The Linux runner must provide a JDK 17}"
+          : "${ANDROID_HOME:?The Linux runner must provide an Android SDK}"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          export JAVA_HOME="$JAVA_HOME_17_X64"
+          export PATH="$JAVA_HOME/bin:$PATH"
+          java -version
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          test -x "$sdkmanager"
+          "$sdkmanager" --sdk_root="$ANDROID_HOME" 'cmake;3.22.1' </dev/null
+          test -x "$ANDROID_HOME/cmake/3.22.1/bin/cmake"
+          grep -Eq '^Pkg[.]Revision[[:space:]]*=[[:space:]]*3[.]22[.]1[[:space:]]*$' "$ANDROID_HOME/cmake/3.22.1/source.properties"
+          grep -Eq '^Pkg[.]Path[[:space:]]*=[[:space:]]*cmake;3[.]22[.]1[[:space:]]*$' "$ANDROID_HOME/cmake/3.22.1/source.properties"
+          "$ANDROID_HOME/cmake/3.22.1/bin/cmake" --version | grep -E '^cmake version 3[.]22[.]1(-[[:alnum:].-]+)?$'
+          test -x "$ANDROID_HOME/cmake/3.22.1/bin/ninja"
+          printf 'JAVA_HOME=%s\nANDROID_SDK_ROOT=%s\n' "$JAVA_HOME" "$ANDROID_HOME" >> "$GITHUB_ENV"
+          printf '%s\n' "$JAVA_HOME/bin" >> "$GITHUB_PATH"
+
+      - name: Prepare the exact pinned mGBA host source
+        shell: bash
+        run: |
+          set -euo pipefail
+          source scripts/pinned-source.sh
+          source_dir="$RUNNER_TEMP/plump-host-source/mgba"
+          build_source="$GITHUB_WORKSPACE/app/build/upstream/mgba-source"
+          plump_prepare_checkout mGBA "$source_dir" "$plump_pinned_mgba" https://github.com/mgba-emu/mgba.git src include res
+          plump_prepare_mgba_build_source "$source_dir" "$build_source" "$plump_pinned_mgba"
+
+      - name: Run original Game Boy and Color fixtures on the pinned Linux core
+        shell: bash
+        run: ./scripts/test-mgba-handheld-route.sh
+
+      - name: Verify DS family handling before native game replacement
+        shell: bash
+        run: ./scripts/test-ds-cartridge-family.sh
+
+  build-and-test:
+    needs: [android-build, host-behavior]
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Require both Android and host checks to pass
+        shell: bash
+        env:
+          ANDROID_RESULT: ${{ needs.android-build.result }}
+          HOST_RESULT: ${{ needs.host-behavior.result }}
+        run: |
+          set -euo pipefail
+          [[ "$ANDROID_RESULT" == success && "$HOST_RESULT" == success ]]
