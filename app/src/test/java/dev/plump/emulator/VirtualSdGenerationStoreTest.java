@@ -605,7 +605,8 @@ public final class VirtualSdGenerationStoreTest {
         var active=parent.openSession();
         try {
             assertEquals("CHILD_STORE_DENIED",childResult(root));
-            assertThrows(IOException.class,()->BranchLeaseProcessProbe.store(root).openSession());
+            IOException denied = assertThrows(IOException.class,()->BranchLeaseProcessProbe.store(root).openSession());
+            assertTrue(denied.getMessage().contains("active writer"));
             System.out.println("SAME_JVM_STORE_DENIED");
             assertTrue(VirtualSdRetentionPlanner.inspect(game).busy);
             System.out.println("RETENTION_BUSY");
@@ -659,22 +660,6 @@ public final class VirtualSdGenerationStoreTest {
             assertEquals(result,0,child.exitValue());
             return result;
         } finally { if(child.isAlive()) child.destroyForcibly(); }
-    }
-
-    @Test public void secondWriterCannotAcquireTheSameBranchLock() throws Exception {
-        Path root = temporary.newFolder().toPath();
-        Path storeRoot = root.resolve("canonical");
-        VirtualSdGenerationStore first = store(storeRoot, "canonical", ignored -> { });
-        first.initialize(createImage(root.resolve("base.img"), 71));
-        VirtualSdGenerationStore.WorkingSession active = first.openSession();
-        VirtualSdGenerationStore second = store(storeRoot, "canonical", ignored -> { });
-        try {
-            second.openSession();
-            fail("a second active writer must be rejected");
-        } catch (IOException expected) {
-            assertTrue(expected.getMessage().contains("active writer"));
-        }
-        first.abort(active);
     }
 
     @Test public void symlinkedWorkingImageCannotBePublishedOrModifyItsTarget() throws Exception {
@@ -1076,21 +1061,6 @@ public final class VirtualSdGenerationStoreTest {
         }
         if (!Arrays.equals(header, "PLUMPFAT".getBytes(java.nio.charset.StandardCharsets.US_ASCII)))
             throw new IOException("test image validator rejected the volume header");
-    }
-
-    private static void validateFatWithFsck(Path image) throws IOException {
-        Process process = new ProcessBuilder("fsck.fat", "-vn", image.toString())
-                .redirectErrorStream(true).start();
-        byte[] output;
-        try (var stream = process.getInputStream()) { output = stream.readAllBytes(); }
-        try {
-            int exit = process.waitFor();
-            if (exit != 0) throw new IOException("Read-only fsck.fat rejected image: " +
-                    new String(output, java.nio.charset.StandardCharsets.UTF_8));
-        } catch (InterruptedException interrupted) {
-            Thread.currentThread().interrupt();
-            throw new IOException("Interrupted while validating FAT image", interrupted);
-        }
     }
 
     private static void syncDirectory(Path directory) throws IOException {
