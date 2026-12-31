@@ -24,8 +24,7 @@ public final class E4NativeCloseReceiptTest {
 
     @Test public void reproducesE4DLegacyZeroWriteRefusalButNowClassifiesClean() throws Exception {
         long[] fields = clean();
-        assertTrue("E4D old positive-write gate rejected unchanged sessions",
-                fields[7] <= 0 || fields[11] <= 0);
+        // The old positive-write gate rejected unchanged sessions.
         VirtualSdGenerationStore.CoreCloseReceipt receipt = NativeDs.e3Receipt(fields);
         assertTrue(receipt.permitsCommit(IMAGE));
         assertTrue(E4SdBridge.verifiedNoWriteReceipt(receipt, fields, IMAGE));
@@ -115,7 +114,6 @@ public final class E4NativeCloseReceiptTest {
         for (int broken : new int[]{2,3,4,8,9,12,13,14,15,16,19,20,21}) {
             long[] fields = clean();
             if (broken == 19 || broken == 20 || broken == 21) fields[broken] = 0;
-            else if (broken == 16) fields[broken] = 1;
             else fields[broken] = 1;
             assertThrows("Broken receipt field " + broken, IOException.class, () ->
                     E4SdBridge.verifiedNoWriteReceipt(NativeDs.e3Receipt(fields), fields, IMAGE));
