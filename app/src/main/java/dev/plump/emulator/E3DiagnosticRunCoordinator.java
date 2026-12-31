@@ -173,7 +173,6 @@ final class E3DiagnosticRunCoordinator {
         }
         Run admitted = run;
         Thread thread = new Thread(() -> execute(admitted, worker), "E3-host-run-" + admitted.id);
-        admitted.workerThread = thread;
         try {
             thread.start();
             return new StartResult(admitted.handle, true);
@@ -216,19 +215,16 @@ final class E3DiagnosticRunCoordinator {
 
     private static final class Run {
         final UUID id;
-        final E3DiagnosticRunCoordinator coordinator;
         final RunControl control;
         final RunHandle handle;
         volatile Phase phase = Phase.RESERVED;
         volatile String candidateGenerationId;
         volatile String message;
         volatile RunResult result;
-        volatile Thread workerThread;
         private final AtomicReference<Observer> observer = new AtomicReference<>();
 
         Run(UUID id, E3DiagnosticRunCoordinator coordinator) {
             this.id = id;
-            this.coordinator = coordinator;
             this.control = new RunControl(this);
             this.handle = coordinator.new RunHandle(this);
         }

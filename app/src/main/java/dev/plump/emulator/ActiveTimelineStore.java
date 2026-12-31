@@ -337,7 +337,7 @@ final class ActiveTimelineStore {
         if (canonical == null || branches == null)
             return unresolved(Classification.INVALID_TARGET, "Timeline storage is unavailable");
 
-        Read read = read(identity);
+        Read read = readRaw(identity);
         if (read.failure != null)
             return unresolved(read.failure, read.failure == Classification.CORE_BUILD_REVIEW_REQUIRED
                     ? read.detail : "Active timeline metadata is unreadable; choose a preserved history explicitly");
@@ -682,7 +682,7 @@ final class ActiveTimelineStore {
 
     synchronized PromotionSelection promotionSelection(CheckpointStore.Identity identity) throws IOException {
         if (identity == null) throw new IOException("Promotion selector identity is unavailable");
-        Read read = read(identity);
+        Read read = readRaw(identity);
         if (read.failure != null || read.latest == null || read.latest.state != State.COMMITTED)
             throw new IOException("Promotion requires a committed active selector");
         return new PromotionSelection(read.latest);
@@ -1084,7 +1084,7 @@ final class ActiveTimelineStore {
 
 
     private Entry requireCommitted(CheckpointStore.Identity identity) throws IOException {
-        Read result = read(identity);
+        Read result = readRaw(identity);
         if (result.failure != null || result.latest == null || result.latest.state != State.COMMITTED)
             throw new IOException("Active timeline is ambiguous; native writes are blocked");
         return result.latest;
@@ -1217,13 +1217,6 @@ final class ActiveTimelineStore {
         boolean found = false;
         for (Slot slot : slots) if (slot != null && sameRecord(expected, slot.entry)) found = true;
         if (!found) throw new IOException("Timeline generation was not found after durable readback");
-    }
-
-    private Read read(CheckpointStore.Identity identity) {
-        Read raw = readRaw(identity);
-        if (raw.failure != null) return raw;
-        if (raw.latest != null && raw.latest.state != State.COMMITTED) return raw;
-        return raw;
     }
 
     private Read readRaw(CheckpointStore.Identity identity) {
@@ -1491,7 +1484,4 @@ final class ActiveTimelineStore {
         } catch (NoSuchAlgorithmException impossible) { throw new AssertionError(impossible); }
     }
 
-    private static void syncDirectory(Path path) throws IOException {
-        try (FileChannel channel = FileChannel.open(path, StandardOpenOption.READ)) { channel.force(true); }
-    }
 }
