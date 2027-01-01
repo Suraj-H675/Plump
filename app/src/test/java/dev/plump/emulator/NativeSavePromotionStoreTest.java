@@ -26,6 +26,63 @@ public final class NativeSavePromotionStoreTest {
 
     @Rule public final TemporaryFolder temporary = new TemporaryFolder();
 
+    @Test public void committedPromotionPreservesExclusiveRecoveryFence() throws Exception {
+        Fixture f = new Fixture(temporary.newFolder().toPath(), NativeSavePromotionStore.NO_FAULTS,
+                ignored -> { });
+        NativeSavePromotionStore.Proposal proposal = f.owner.proposeNativeSavePromotion(f.token);
+        NativeSavePromotionStore.Approval approval = f.owner.approveNativeSavePromotion(
+                f.token, proposal, proposal.confirmationText);
+        assertEquals(NativeSavePromotionStore.Classification.COMMITTED,
+                f.owner.promoteNativeSaveBranch(f.token, approval).classification);
+        assertArrayEquals(BRANCH, f.canonical.load(ROM).bytes);
+        assertFalse(f.owner.resume(f.token));
+        assertOtherConsoleBlocked(f);
+        // A later refused promotion of the unreconciled host cannot release its fence, either.
+        try {
+            f.owner.proposeNativeSavePromotion(f.token);
+            fail("committed promotion requires recovery");
+        } catch (IOException expected) {
+            assertTrue(expected.getMessage().contains("live owned game session"));
+        }
+        assertOtherConsoleBlocked(f);
+    }
+
+    @Test public void committedPromotionCallbackFailurePreservesExclusiveRecoveryFence() throws Exception {
+        Fixture f = new Fixture(temporary.newFolder().toPath(), NativeSavePromotionStore.NO_FAULTS,
+                ignored -> { });
+        NativeSavePromotionStore.Proposal proposal = f.owner.proposeNativeSavePromotion(f.token);
+        NativeSavePromotionStore.Approval approval = f.owner.approveNativeSavePromotion(
+                f.token, proposal, proposal.confirmationText);
+        f.host.failPromotionCommit = true;
+        try {
+            f.owner.promoteNativeSaveBranch(f.token, approval);
+            fail("failed host adoption must report committed recovery");
+        } catch (IOException expected) {
+            assertTrue(expected.getMessage().contains("Promotion committed, but"));
+        }
+        assertEquals(NativeSavePromotionStore.Classification.COMMITTED,
+                f.timeline.promotions().inspect(ID).classification);
+        assertArrayEquals(BRANCH, f.canonical.load(ROM).bytes);
+        assertFalse(f.owner.resume(f.token));
+        assertOtherConsoleBlocked(f);
+    }
+
+    private static void assertOtherConsoleBlocked(Fixture f) {
+        var other = f.owner.attach(EmulatorSessionOwner.Console.DS, new FakeHost(f),
+                new SessionReceiptStore(f.root.resolve("receipts")));
+        assertTrue(f.owner.initialize(other));
+        AtomicBoolean loadCalled = new AtomicBoolean();
+        EmulatorSessionOwner.OpenResult opened = f.owner.open(other, repeat('c'),
+                new EmulatorSessionOwner.GameLoader() {
+                    @Override public String loadAndRestore() { loadCalled.set(true); return null; }
+                    @Override public void discardFailedLoad() { fail("other console must never load"); }
+                });
+        assertFalse("unreconciled committed promotion owns the console fence", opened.opened);
+        assertTrue(opened.error.contains("Another console has an unresolved session"));
+        assertFalse("second core must not reach its loader", loadCalled.get());
+        assertTrue(f.owner.closeHost(other));
+    }
+
     @Test public void explicitApprovalPromotesVerifiedBranchAndExplicitRollbackRestoresOriginal() throws Exception {
         Fixture f = new Fixture(temporary.newFolder().toPath(), NativeSavePromotionStore.NO_FAULTS,
                 ignored -> { });
@@ -174,6 +231,9 @@ public final class NativeSavePromotionStoreTest {
         unknown.host.mode = NativeSavePromotionStore.NativeSaveMode.UNKNOWN;
         try { unknown.owner.proposeNativeSavePromotion(unknown.token); fail("unknown mode must be rejected"); }
         catch (IOException expected) { }
+        unknown.host.mode = NativeSavePromotionStore.NativeSaveMode.GBA_CARTRIDGE_SRAM_32K;
+        assertEquals("a refused proposal releases only its own paused reservation",
+                unknown.branch.id, unknown.owner.proposeNativeSavePromotion(unknown.token).branchId);
 
         Fixture f = new Fixture(temporary.newFolder().toPath(), NativeSavePromotionStore.NO_FAULTS,
                 ignored -> { });
@@ -366,6 +426,7 @@ public final class NativeSavePromotionStoreTest {
         final Fixture fixture;
         final ActiveTimelineStore timeline;
         NativeSavePromotionStore.NativeSaveMode mode = NativeSavePromotionStore.NativeSaveMode.GBA_CARTRIDGE_SRAM_32K;
+        boolean failPromotionCommit;
         FakeHost(Fixture fixture) { this(fixture, fixture.timeline); }
         FakeHost(Fixture fixture, ActiveTimelineStore timeline) { this.fixture = fixture; this.timeline = timeline; }
         @Override public boolean initializeCore() { return true; }
@@ -378,6 +439,9 @@ public final class NativeSavePromotionStoreTest {
         @Override public GameSaveStore canonicalGameSaveStore() { return fixture.canonical; }
         @Override public HistoricalBranchStore historicalBranchStore() { return fixture.branches; }
         @Override public NativeSavePromotionStore.NativeSaveMode nativeSavePromotionMode() { return mode; }
+        @Override public void nativeSavePromotionCommitted() {
+            if (failPromotionCommit) throw new IllegalStateException("injected host adoption failure");
+        }
     }
 
     private static String repeat(char value) {

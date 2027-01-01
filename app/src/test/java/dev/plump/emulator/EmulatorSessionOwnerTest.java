@@ -28,6 +28,67 @@ public final class EmulatorSessionOwnerTest {
 
     @Rule public final TemporaryFolder temporary = new TemporaryFolder();
 
+    @Test public void rejectedPromotionDoesNotReleaseRunningConsoleOrItsCallbacks() throws Exception {
+        Path root = temporary.newFolder().toPath();
+        EmulatorSessionOwner owner = new EmulatorSessionOwner();
+        FakeHost gba = new FakeHost();
+        FakeHost ds = new FakeHost();
+        var gbaToken = attach(owner, root, EmulatorSessionOwner.Console.GBA, gba);
+        var dsToken = attach(owner, root, EmulatorSessionOwner.Console.DS, ds);
+        assertTrue(owner.initialize(gbaToken));
+        assertTrue(owner.initialize(dsToken));
+        assertTrue(open(owner, gbaToken, GAME_A).opened);
+        assertTrue(open(owner, dsToken, GAME_B).opened);
+        assertTrue(owner.resume(gbaToken));
+        long run = gba.lastRunToken;
+        assertTrue(owner.isCurrentRun(gbaToken, run));
+        int starts = gba.starts.get(), stops = gba.stops.get(), saves = gba.successfulSaves.get();
+        try {
+            owner.proposeNativeSavePromotion(gbaToken);
+            fail("a running game must refuse promotion");
+        } catch (IOException expected) {
+            assertTrue(expected.getMessage().contains("exclusive paused historical branch"));
+        }
+        assertTrue("rejected promotion must not revoke the current run", owner.isCurrentRun(gbaToken, run));
+        assertEquals(starts, gba.starts.get());
+        assertEquals(stops, gba.stops.get());
+        assertEquals(saves, gba.successfulSaves.get());
+        assertEquals(0, gba.unloads.get());
+        assertFalse("a second console cannot acquire the incumbent's slot", owner.resume(dsToken));
+        assertEquals(0, ds.starts.get());
+        assertTrue(owner.pause(gbaToken));
+        assertTrue(owner.resume(dsToken));
+        assertTrue(owner.closeHost(dsToken));
+        assertTrue(owner.closeHost(gbaToken));
+    }
+
+    @Test public void stalePromotionTokenDoesNotReleaseSuccessorConsole() throws Exception {
+        Path root = temporary.newFolder().toPath();
+        EmulatorSessionOwner owner = new EmulatorSessionOwner();
+        FakeHost oldHost = new FakeHost();
+        var oldToken = attach(owner, root, EmulatorSessionOwner.Console.GBA, oldHost);
+        assertTrue(owner.initialize(oldToken));
+        assertTrue(open(owner, oldToken, GAME_A).opened);
+        assertTrue(owner.closeHost(oldToken));
+        FakeHost successor = new FakeHost();
+        var token = attach(owner, root, EmulatorSessionOwner.Console.GBA, successor);
+        assertTrue(owner.initialize(token));
+        assertTrue(open(owner, token, GAME_B).opened);
+        assertTrue(owner.resume(token));
+        long run = successor.lastRunToken;
+        assertTrue(owner.isCurrentRun(token, run));
+        try {
+            owner.proposeNativeSavePromotion(oldToken);
+            fail("a retired token must refuse promotion");
+        } catch (IOException expected) {
+            assertTrue(expected.getMessage().contains("live owned game session"));
+        }
+        assertTrue("stale promotion must not revoke the successor", owner.isCurrentRun(token, run));
+        assertEquals(0, successor.stops.get());
+        assertEquals(0, successor.unloads.get());
+        assertTrue(owner.closeHost(token));
+    }
+
     @Test public void sharedGameBoyHostKeepsPerConsoleReceiptsAndChecksBeforeRetiring() throws Exception {
         SessionReceiptStore receipts = new SessionReceiptStore(temporary.newFolder().toPath());
         EmulatorSessionOwner owner = new EmulatorSessionOwner();
