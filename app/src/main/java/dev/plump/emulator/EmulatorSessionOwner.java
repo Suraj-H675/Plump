@@ -470,6 +470,7 @@ final class EmulatorSessionOwner {
         transitions.lock();
         PromotionLease lease = null;
         Session session = null;
+        boolean reserved = false;
         try {
             HostEntry entry = currentHost(token);
             session = sessionFor(token);
@@ -482,6 +483,7 @@ final class EmulatorSessionOwner {
                 if (requiredBranch != null && !requiredBranch.equals(session.branchId))
                     throw new IOException("Promotion branch no longer matches the owned session");
                 exclusiveConsole = token.console;
+                reserved = true;
             }
             CheckpointStore.Identity identity;
             ActiveTimelineStore timelines;
@@ -517,7 +519,11 @@ final class EmulatorSessionOwner {
         } finally {
             if (lease != null) lease.active = false;
             synchronized (this) {
-                if (token != null && exclusiveConsole == token.console) exclusiveConsole = null;
+                // Release only this invocation's temporary paused reservation.
+                // Rejection must not revoke an incumbent; committed recovery keeps its fence.
+                if (reserved && currentHost(token) != null && sessionFor(token) == session &&
+                        session.phase == Phase.PAUSED && exclusiveConsole == token.console)
+                    exclusiveConsole = null;
             }
             transitions.unlock();
         }
