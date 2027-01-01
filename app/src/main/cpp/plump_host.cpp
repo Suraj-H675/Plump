@@ -219,11 +219,48 @@ bool validRomSize(jsize count) {
     return count >= MIN_ROM_BYTES && count <= MAX_ROM_BYTES;
 }
 
-// The first GB route admits only two verified cartridge layouts. A later, separate
-// mapper/RTC implementation must not silently borrow MBC1's save contract.
+// Pinned mGBA d58ea8a GBMBCInit and _detectUnlMBC (src/gb/mbc.c)
+// can select a different mapper than the first cartridge header. Limit raw
+// admission to one explicit non-RTC MBC5 battery class and reject competing
+// detectors conservatively, even if a particular ROM would be recognized.
+static bool isRawMbc5Battery(const uint8_t* bytes, size_t size) {
+    if (size != 1024 * 1024 || bytes[0x143] != 0x80 ||
+        bytes[0x147] != 0x1b || bytes[0x148] != 5 || bytes[0x149] != 3 ||
+        std::memcmp(bytes + 0x104, "\xce\xed\x66\x66", 4) ||
+        !std::memcmp(bytes + size - 4, "GBX!", 4)) return false;
+    const auto* footer = bytes + size - 0x7f00;
+    if (footer[0x47] >= 0x0b && footer[0x47] <= 0x0d &&
+        core.checksum(footer + 4, 0x30) == 0x46195417u) return false;
+    switch (core.checksum(bytes + 0x184, 0x30)) {
+    case 0x4fdab691u: case 0xc7d8c1dfu: case 0x6d1ea662u:
+    case 0x79f34594u: case 0x7e8c539bu: case 0x20d092e2u:
+    case 0xd2b57657u: case 0x6c1dcf2du: case 0x99e3449du:
+        return false;
+    default:
+        break;
+    }
+    if ((bytes[0x104] == 0xce && bytes[0x144] == 0xed && bytes[0x114] == 0x66) ||
+        (bytes[0x184] == 0xce && bytes[0x1c4] == 0xed && bytes[0x194] == 0x66))
+        return false;
+    return true;
+}
+
+// The two GBX layouts and the bounded raw MBC5 class have distinct save
+// contracts. Mappers with clocks must not silently borrow an SRAM-only contract.
 static int expectedGbSaveBytes(const uint8_t* bytes, size_t size) {
-    // Without an explicit GBX mapper, mGBA may prefer an embedded, multicart
-    // or unlicensed mapper to the normal header. No raw GB/GBC admission yet.
+    if (size == 1024 * 1024 && std::memcmp(bytes + size - 4, "GBX!", 4)) {
+        if (!isRawMbc5Battery(bytes, size)) return -1;
+        uint8_t headerCheck = 0;
+        for (size_t i = 0x134; i <= 0x14c; ++i)
+            headerCheck = static_cast<uint8_t>(headerCheck - bytes[i] - 1);
+        if (headerCheck != bytes[0x14d]) return -1;
+        GBCartridgeOverride override{};
+        override.headerCrc32 = static_cast<int>(core.checksum(bytes + 0x100, 0x50));
+        if (core.findGbOverride(nullptr, &override) &&
+            (override.mbc != GB_MBC_AUTODETECT || override.model != GB_MODEL_AUTODETECT)) return -1;
+        return 32 * 1024;
+    }
+    // Explicit footer still required for the existing GBX routes.
     if (size < 32768 + 64 || std::memcmp(bytes + size - 4, "GBX!", 4)) return -1;
     const bool plain = bytes[0x147] == 0 && bytes[0x149] == 0;
     const bool mbc1 = bytes[0x147] == 3 && bytes[0x149] == 2;

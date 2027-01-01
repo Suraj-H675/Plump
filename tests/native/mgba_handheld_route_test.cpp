@@ -120,6 +120,43 @@ int main(int argc, char** argv) {
     { auto b=plain; const uint8_t entry[] = {0x55,0xe1,0x67,0x2};
       std::copy(std::begin(entry),std::end(entry),b.begin()+0x100);
       assert(core.checksum(b.data()+0x100,0x50)==0x232a067d); reject(b); }
+    const auto rawMbc5 = file(root+"gbc-raw-mbc5.rom");
+    assert(rawMbc5.size()==1024*1024);
+    // All raw rejections must occur before retiring the active GBA core.
+    { auto b=rawMbc5; b.pop_back(); reject(b); }
+    { auto b=rawMbc5; b.push_back(0); reject(b); }
+    { auto b=rawMbc5; b[0x104]^=1; reject(b); }
+    { auto b=rawMbc5; b[0x134]^=1; reject(b); }
+    for (unsigned type : {0x03,0x10,0x13,0x19,0x1a,0x1e}) {
+        auto b=rawMbc5; b[0x147]=type; headerChecksum(b); reject(b);
+    }
+    { auto b=rawMbc5; b[0x143]=0xc0; headerChecksum(b); reject(b); }
+    { auto b=rawMbc5; b[0x148]=4; headerChecksum(b); reject(b); }
+    { auto b=rawMbc5; b[0x149]=2; headerChecksum(b); reject(b); }
+    { auto b=rawMbc5; b[3]=0xea; b[0xb2]=0x96; reject(b); }
+    { auto b=rawMbc5; std::memcpy(b.data()+b.size()-4,"GBX!",4); reject(b); }
+    { auto b=rawMbc5; std::copy(plain.end()-64,plain.end(),b.end()-64); reject(b); }
+    { auto b=rawMbc5; b[0x144]=0xed; b[0x114]=0x66; headerChecksum(b); reject(b); } // Sachen MMC1
+    { auto b=rawMbc5; b[0x184]=0xce; b[0x1c4]=0xed; b[0x194]=0x66; reject(b); } // MMC2
+    for (uint32_t checksum : {0x4fdab691u,0xc7d8c1dfu,0x6d1ea662u,0x79f34594u,0x7e8c539bu,
+                             0x20d092e2u,0xd2b57657u,0x6c1dcf2du,0x99e3449du}) {
+        char name[40]; std::snprintf(name,sizeof(name),"raw-secondary-%08x.bin",checksum);
+        const auto detector=file(root+name);
+        assert(detector.size()==48 && core.checksum(detector.data(),detector.size())==checksum);
+        auto b=rawMbc5; std::copy(detector.begin(),detector.end(),b.begin()+0x184); reject(b);
+    }
+    {
+        const auto detector=file(root+"raw-embedded-logo.bin");
+        assert(detector.size()==48 && core.checksum(detector.data(),detector.size())==0x46195417u);
+        auto b=rawMbc5; const auto footer=b.size()-0x7f00;
+        std::copy(detector.begin(),detector.end(),b.begin()+footer+4);
+        b[footer+0x47]=0x0d; reject(b);
+    }
+    {
+        const auto detector=file(root+"raw-override-header.bin");
+        assert(detector.size()==80 && core.checksum(detector.data(),detector.size())==0x232a067du);
+        auto b=rawMbc5; std::copy(detector.begin(),detector.end(),b.begin()+0x100); reject(b);
+    }
     assert(!N(classifyRom)(e,nullptr,nullptr) && N(loadClassifiedGame)(e,nullptr,nullptr,2));
     auto d=array(e,plain);
     assert(N(loadGame)(e,nullptr,d) && N(loadClassifiedGame)(e,nullptr,d,3));
@@ -153,6 +190,36 @@ int main(int argc, char** argv) {
             } else assert(!save);
         }
     }
+    // Real pinned raw MBC5, not GBX and not a title allowlist. All four bank
+    // counters must survive an exact whole-RAM restore after a fresh core init.
+    const auto raw=array(e,rawMbc5);
+    assert(N(classifyRom)(e,nullptr,raw)==3);
+    observeRomCopy(e->GetArrayLength(raw));
+    assert(!N(loadClassifiedGame)(e,nullptr,raw,3) && romCopyIsReleased());
+    assert(surface.w==160 && surface.h==144 && !N(hasNoBattery)(e,nullptr));
+    assert(N(saveRamSize)(e,nullptr)==32768 && core.memorySize(1)==0);
+    const auto released=frames(e), pressed=frames(e,true);
+    assert(released!=pressed && frames(e)==released);
+    const auto rawSave=N(snapshotSaveRam)(e,nullptr);
+    assert(rawSave && e->GetArrayLength(rawSave)==32768);
+    Bytes saved(32768);
+    e->GetByteArrayRegion(rawSave,0,saved.size(),reinterpret_cast<jbyte*>(saved.data()));
+    for (int bank=0;bank<4;++bank) assert(saved[bank*8192]==bank*16+1);
+    assert(N(restoreSaveRamChecked)(e,nullptr,e->NewByteArray(8192)));
+    assert(N(restoreSaveRamChecked)(e,nullptr,e->NewByteArray(65536)));
+    assert(std::memcmp(core.memoryData(0),saved.data(),saved.size())==0);
+    N(unloadGame)(e,nullptr); N(shutdown)(e,nullptr);
+    assert(!N(initialize)(e,nullptr)); N(setSurface)(e,nullptr,attached);
+    assert(!N(loadClassifiedGame)(e,nullptr,raw,3));
+    assert(!N(restoreSaveRamChecked)(e,nullptr,rawSave));
+    assert(std::memcmp(core.memoryData(0),saved.data(),saved.size())==0);
+    frames(e);
+    const auto reopened=N(snapshotSaveRam)(e,nullptr);
+    assert(reopened && e->GetArrayLength(reopened)==32768);
+    Bytes again(32768);
+    e->GetByteArrayRegion(reopened,0,again.size(),reinterpret_cast<jbyte*>(again.data()));
+    for (int bank=0;bank<4;++bank) ++saved[bank*8192];
+    assert(again==saved);
     // Valid source with invalid destination must never affect its bytes or post counter.
     std::vector<uint16_t> pixel(160*144,0xffff);
     auto prior=submittedVideo.load(); auto pixels=surface.pixels;
@@ -169,6 +236,6 @@ int main(int argc, char** argv) {
     frames(e);
     N(unloadGame)(e,nullptr); assert(!N(hasNoBattery)(e,nullptr));
     N(shutdown)(e,nullptr); assert(!e->ExceptionCheck());
-    puts("PASS JNI: GBA/GB/GBC admission, rejected candidates preserve active GBA; GB/GBC input pixels and 8-KiB save reopen; mode/surface guards");
+    puts("PASS JNI: GBA/GB/GBC admission, rejected candidates preserve active GBA; GB/GBC input pixels and GBX 8-KiB plus raw MBC5 32-KiB save reopen; mode/surface guards");
     return vm->DestroyJavaVM()!=JNI_OK;
 }
