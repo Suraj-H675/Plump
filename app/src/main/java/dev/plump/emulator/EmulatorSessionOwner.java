@@ -299,6 +299,217 @@ final class EmulatorSessionOwner {
     private final EnumMap<Console, Session> sessions = new EnumMap<>(Console.class);
     private SessionReceiptStore receipts;
     private Console exclusiveConsole;
+    private RtcEntry rtc;
+
+    /** Separate type: no RTC token can enter a stock replacement or checkpoint operation. */
+    static final class RtcToken {
+        final long generation;
+        final String core,rom;
+        private RtcToken(long generation,String core,String rom) {
+            this.generation=generation;this.core=core;this.rom=rom;
+        }
+    }
+
+    /**
+     * RTC-only port. The implementation must acquire the bound lease before native
+     * admission and verify actual disk receipts/pairs, not report cached success.
+     * This owner neither acquires storage nor initializes a core by itself.
+     */
+    interface RtcPort {
+        RtcLifecycleReceipt.Receipt admitAndLoad(RtcToken token) throws IOException;
+        void requireHeld(RtcToken token) throws IOException;
+        void requireBound(RtcToken token,RtcLifecycleReceipt.Receipt expected) throws IOException;
+        boolean currentInMemory(RtcToken token);
+        RtcLifecycleReceipt.Receipt running(RtcToken token,RtcLifecycleReceipt.Receipt expected) throws IOException;
+        void startLoops(RtcToken token,long runToken) throws IOException;
+        RtcLifecycleReceipt.Receipt joinAndPublishPaused(RtcToken token,RtcLifecycleReceipt.Receipt expected) throws IOException;
+        void unload(RtcToken token) throws IOException;
+        void shutdown(RtcToken token) throws IOException;
+        RtcLifecycleReceipt.Receipt closed(RtcToken token,RtcLifecycleReceipt.Receipt expected) throws IOException;
+        void releaseAfterClosed(RtcToken token,RtcLifecycleReceipt.Receipt expected) throws IOException;
+    }
+
+    private enum RtcPhase { RESERVED, ADMITTING, PAUSED, STARTING, RUNNING, QUIESCING, RETIRING, RELEASING, FROZEN }
+    private static final class RtcEntry {
+        final RtcToken token;
+        RtcPhase phase=RtcPhase.RESERVED;
+        RtcPort port;
+        RtcLifecycleReceipt.Receipt receipt;
+        long run;
+        boolean transitioning;
+        RtcEntry(RtcToken token){this.token=token;}
+    }
+
+    /** An RTC reservation and all stock attachments use exactly the same process transition lock. */
+    RtcToken reserveRtc(String core,String rom) throws IOException {
+        RtcSavePair.identity(core);RtcSavePair.identity(rom);
+        transitions.lock();
+        try {
+            synchronized(this) {
+                if(rtc!=null || !hosts.isEmpty() || !sessions.isEmpty() || exclusiveConsole!=null)return null;
+                long generation=IDS.incrementAndGet();
+                if(generation<=0)throw new IOException("RTC owner generation exhausted");
+                RtcToken token=new RtcToken(generation,core,rom);
+                rtc=new RtcEntry(token);return token;
+            }
+        } finally {transitions.unlock();}
+    }
+
+    /** Only a never-activated reservation may be abandoned without native or disk callbacks. */
+    boolean cancelRtcReservation(RtcToken token) {
+        transitions.lock();
+        try {
+            synchronized(this) {
+                if(rtc==null || rtc.token!=token || rtc.phase!=RtcPhase.RESERVED || rtc.transitioning)return false;
+                rtc=null;return true;
+            }
+        } finally {transitions.unlock();}
+    }
+
+    private synchronized RtcEntry enterRtc(RtcToken token,RtcPhase... allowed) {
+        if(rtc==null || rtc.token!=token || rtc.transitioning)return null;
+        for(RtcPhase phase:allowed)if(rtc.phase==phase){rtc.transitioning=true;return rtc;}
+        return null;
+    }
+    private synchronized void leaveRtc(RtcEntry entry){entry.transitioning=false;}
+    private synchronized void freezeRtc(RtcEntry entry){if(rtc==entry)entry.phase=RtcPhase.FROZEN;}
+    private synchronized void phaseRtc(RtcEntry entry,RtcPhase phase){
+        if(rtc!=entry || entry.phase==RtcPhase.FROZEN)throw new IllegalStateException("RTC reservation no longer current");
+        entry.phase=phase;
+    }
+    private static void requireTuple(RtcLifecycleReceipt.Receipt receipt)throws IOException {
+        if(receipt==null || receipt.state()==null || receipt.generation()<=0 || receipt.pairGeneration()<=0 ||
+                receipt.pairGeneration()>receipt.generation() ||
+                receipt.generation()==1 && (receipt.state()!=RtcLifecycleReceipt.State.PAUSED || receipt.pairGeneration()!=1))
+            throw new IOException("RTC receipt tuple is unavailable");
+        RtcSavePair.identity(receipt.pairDigest());
+        if(receipt.pairGeneration()==1) {
+            if(!"-".equals(receipt.previousPairDigest()))throw new IOException("RTC initial pair history is invalid");
+        } else RtcSavePair.identity(receipt.previousPairDigest());
+    }
+    private static boolean samePair(RtcLifecycleReceipt.Receipt a,RtcLifecycleReceipt.Receipt b){
+        return a.pairGeneration()==b.pairGeneration() && a.pairDigest().equals(b.pairDigest()) &&
+                a.previousPairDigest().equals(b.previousPairDigest());
+    }
+    private static void requireNext(RtcLifecycleReceipt.Receipt prior,RtcLifecycleReceipt.Receipt next,
+                                    RtcLifecycleReceipt.State state,boolean advancePair)throws IOException {
+        requireTuple(next);
+        if(next.state()!=state || prior.generation()==Long.MAX_VALUE || next.generation()!=prior.generation()+1 ||
+                (advancePair ? prior.pairGeneration()==Long.MAX_VALUE ||
+                        next.pairGeneration()!=prior.pairGeneration()+1 || !next.previousPairDigest().equals(prior.pairDigest())
+                        : !samePair(prior,next)))
+            throw new IOException("RTC lifecycle receipt transition is not bound to the expected pair");
+    }
+    private static void requireRtcBound(RtcEntry entry)throws IOException {
+        entry.port.requireHeld(entry.token);
+        entry.port.requireBound(entry.token,entry.receipt);
+    }
+
+    boolean activateRtc(RtcToken token,RtcPort port) {
+        if(port==null)return false;
+        transitions.lock();
+        RtcEntry entry=enterRtc(token,RtcPhase.RESERVED);
+        try {
+            if(entry==null)return false;
+            phaseRtc(entry,RtcPhase.ADMITTING);entry.port=port;
+            RtcLifecycleReceipt.Receipt admitted=port.admitAndLoad(token);
+            requireTuple(admitted);
+            if(admitted.state()!=RtcLifecycleReceipt.State.PAUSED && admitted.state()!=RtcLifecycleReceipt.State.CLOSED)
+                throw new IOException("RTC admission has no verified paused or closed pair");
+            entry.receipt=admitted;requireRtcBound(entry);
+            phaseRtc(entry,RtcPhase.PAUSED);return true;
+        } catch(IOException | RuntimeException | OutOfMemoryError failure) {
+            if(entry!=null)freezeRtc(entry);return false;
+        } finally {if(entry!=null)leaveRtc(entry);transitions.unlock();}
+    }
+
+    boolean resumeRtc(RtcToken token) {
+        transitions.lock();
+        RtcEntry entry=enterRtc(token,RtcPhase.PAUSED);
+        try {
+            if(entry==null)return false;
+            phaseRtc(entry,RtcPhase.STARTING);requireRtcBound(entry);
+            RtcLifecycleReceipt.Receipt next=entry.port.running(token,entry.receipt);
+            requireNext(entry.receipt,next,RtcLifecycleReceipt.State.RUNNING,false);
+            entry.receipt=next;requireRtcBound(entry);
+            synchronized(this){
+                entry.run=IDS.incrementAndGet();
+                if(entry.run<=0)throw new IOException("RTC run generation exhausted");
+            }
+            phaseRtc(entry,RtcPhase.RUNNING); // durable before the run is exposed to either worker
+            entry.port.startLoops(token,entry.run);
+            synchronized(this){return rtc==entry && entry.phase==RtcPhase.RUNNING;}
+        } catch(IOException | RuntimeException | OutOfMemoryError failure) {
+            if(entry!=null)freezeRtc(entry);return false;
+        } finally {if(entry!=null)leaveRtc(entry);transitions.unlock();}
+    }
+
+    /** Frame side: no transition lock (the owning transition may be joining this worker). */
+    boolean isCurrentRtcRun(RtcToken token,long run) {
+        final RtcEntry entry;
+        synchronized(this) {
+            entry=rtc;
+            if(entry==null || entry.token!=token || entry.phase!=RtcPhase.RUNNING || entry.run!=run)return false;
+        }
+        boolean held;
+        try {held=entry.port.currentInMemory(token);}
+        catch(RuntimeException | OutOfMemoryError failure){held=false;}
+        if(!held){noteRtcRunFailure(token,run);return false;}
+        synchronized(this){return rtc==entry && entry.phase==RtcPhase.RUNNING && entry.run==run;}
+    }
+
+    synchronized boolean noteRtcRunFailure(RtcToken token,long run) {
+        if(rtc==null || rtc.token!=token || rtc.phase!=RtcPhase.RUNNING || rtc.run!=run)return false;
+        rtc.phase=RtcPhase.FROZEN;return true;
+    }
+
+    private void pauseRtcEntry(RtcEntry entry)throws IOException {
+        if(entry.phase==RtcPhase.PAUSED){requireRtcBound(entry);return;}
+        phaseRtc(entry,RtcPhase.QUIESCING); // prevent new worker dispatch before joining
+        requireRtcBound(entry);
+        RtcLifecycleReceipt.Receipt next=entry.port.joinAndPublishPaused(entry.token,entry.receipt);
+        requireNext(entry.receipt,next,RtcLifecycleReceipt.State.PAUSED,true);
+        entry.receipt=next;requireRtcBound(entry);
+        phaseRtc(entry,RtcPhase.PAUSED);
+    }
+
+    boolean pauseRtc(RtcToken token) {
+        transitions.lock();
+        RtcEntry entry=enterRtc(token,RtcPhase.RUNNING,RtcPhase.PAUSED);
+        try {
+            if(entry==null)return false;
+            pauseRtcEntry(entry);return true;
+        } catch(IOException | RuntimeException | OutOfMemoryError failure) {
+            if(entry!=null)freezeRtc(entry);return false;
+        } finally {if(entry!=null)leaveRtc(entry);transitions.unlock();}
+    }
+
+    boolean closeRtc(RtcToken token) {
+        transitions.lock();
+        RtcEntry entry=enterRtc(token,RtcPhase.RUNNING,RtcPhase.PAUSED);
+        try {
+            if(entry==null)return false;
+            pauseRtcEntry(entry);
+            phaseRtc(entry,RtcPhase.RETIRING);requireRtcBound(entry);
+            entry.port.unload(token);entry.port.requireHeld(token);
+            entry.port.shutdown(token);requireRtcBound(entry);
+            // A cold CLOSED receipt can be adopted and safely closed without a run.
+            // It is already the durable exact pair boundary; do not republish it.
+            if(entry.receipt.state()!=RtcLifecycleReceipt.State.CLOSED){
+                RtcLifecycleReceipt.Receipt next=entry.port.closed(token,entry.receipt);
+                requireNext(entry.receipt,next,RtcLifecycleReceipt.State.CLOSED,false);
+                entry.receipt=next;requireRtcBound(entry);
+            }
+            phaseRtc(entry,RtcPhase.RELEASING);
+            entry.port.releaseAfterClosed(token,entry.receipt);
+            synchronized(this){
+                if(rtc!=entry || entry.phase!=RtcPhase.RELEASING)throw new IOException("RTC release authority changed");
+                rtc=null;return true;
+            }
+        } catch(IOException | RuntimeException | OutOfMemoryError failure) {
+            if(entry!=null)freezeRtc(entry);return false;
+        } finally {if(entry!=null)leaveRtc(entry);transitions.unlock();}
+    }
 
     EmulatorSessionOwner() { }
 
@@ -307,6 +518,7 @@ final class EmulatorSessionOwner {
         transitions.lock();
         try {
             synchronized (this) {
+                if (rtc != null) throw new IllegalStateException("An RTC owner reservation remains active");
                 HostEntry old = hosts.get(console);
                 if (old != null) throw new IllegalStateException("Prior " + console + " host is unresolved");
                 if (receipts == null || (hosts.isEmpty() && sessions.isEmpty())) receipts = receiptStore;
